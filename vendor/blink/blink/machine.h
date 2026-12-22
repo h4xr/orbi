@@ -363,6 +363,8 @@ struct JitPath {
 struct MachineTlb {
   i64 page;
   u64 entry;
+  u8 *host;
+  u64 gen;
 };
 
 struct Machine {               //
@@ -471,7 +473,8 @@ struct Machine {               //
   i8 trapno;                             //
   i8 segvcode;                           //
   bool faultwrite;                       // segfault was caused by write
-  struct MachineTlb tlb[32];             //
+  u64 tlb_gen;                           // O(1) generation counter for TLB flush
+  struct MachineTlb tlb[4096];           // 16 MB L1 software TLB (4096 x 4KB)
   sigjmp_buf onhalt;                     //
   struct sigaltstack_linux sigaltstack;  //
   i64 robust_list;                       //

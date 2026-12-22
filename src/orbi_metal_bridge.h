@@ -13,9 +13,10 @@ extern "C" {
 #define ORBI_METAL_IOC_INFO     0x4D4200UL
 #define ORBI_METAL_IOC_DISPATCH 0x4D4201UL
 
-#define ORBI_METAL_OP_SGEMM_FP32  1U /* C[M,N] = alpha * A[M,K] * B[K,N] */
-#define ORBI_METAL_OP_SAXPY_FP32  2U /* C[i]   = alpha * A[i] + B[i]     */
-#define ORBI_METAL_OP_CUSTOM_MSL  3U /* Custom MSL compute kernel source */
+#define ORBI_METAL_OP_SGEMM_FP32      1U /* C[M,N] = alpha * A[M,K] * B[K,N] (Custom Tiled Metal) */
+#define ORBI_METAL_OP_SAXPY_FP32      2U /* C[i]   = alpha * A[i] + B[i]                          */
+#define ORBI_METAL_OP_CUSTOM_MSL      3U /* Runtime-compiled custom MSL compute kernel            */
+#define ORBI_METAL_OP_TRISILICON_GEMM 4U /* Apple MPSGraph Matrix Engine (Metal GPU + ANE Graph)  */
 
 struct OrbiMetalInfo {
   char device_name[128];

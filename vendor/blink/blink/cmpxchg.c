@@ -25,6 +25,7 @@
 #include "log.h"
 #include "machine.h"
 #include "modrm.h"
+#include "orbi_sandbox.h"
 #include "thread.h"
 
 void OpCmpxchgEbAlGb(P) {
@@ -46,6 +47,7 @@ static void LockCmpxchgMem32(struct Machine *m, u64 rde, u8 *p) {
   bool didit;
   q = RegRexrReg(m, rde);
   if (!((uintptr_t)p & 3)) {
+    if (__builtin_expect(g_orbi_chaos, 0)) OrbiChaosPoint();
     x = atomic_load_explicit((_Atomic(u32) *)m->ax, memory_order_relaxed);
     didit = atomic_compare_exchange_strong_explicit(
         (_Atomic(u32) *)p, &x,
@@ -77,6 +79,7 @@ static void Cmpxchg(struct Machine *m, u64 rde, u8 *p) {
     u64 x;
 #if CAN_64BIT
     if (Lock(rde) && !((uintptr_t)p & 7)) {
+      if (__builtin_expect(g_orbi_chaos, 0)) OrbiChaosPoint();
       x = atomic_load_explicit((_Atomic(u64) *)m->ax, memory_order_relaxed);
       atomic_compare_exchange_strong_explicit(
           (_Atomic(u64) *)p, &x,
@@ -108,6 +111,7 @@ static void Cmpxchg(struct Machine *m, u64 rde, u8 *p) {
     }
   } else if (!Osz(rde)) {
     if (Lock(rde) && !((uintptr_t)p & 3)) {
+      if (__builtin_expect(g_orbi_chaos, 0)) OrbiChaosPoint();
       u32 ax =
           atomic_load_explicit((_Atomic(u32) *)m->ax, memory_order_relaxed);
       didit = atomic_compare_exchange_strong_explicit(

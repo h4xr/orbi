@@ -39,6 +39,9 @@ extern void sandbox_free_error(char *errorbuf);
 
 #define IPA_BASE          0x0000000100000000ULL
 #define RAM_BYTES         (128ULL * 1024ULL * 1024ULL)
+#define POD_SHM_IPA       (IPA_BASE + 0x40000000ULL)
+#define POD_SHM_BYTES     65536ULL
+#define WIN_POD_SHM_VA    0x0000000300000000ULL
 #define PT_POOL_OFFSET    0x00010000ULL
 #define DATA_POOL_OFFSET  0x00400000ULL
 #define VBAR_VA           0x00007fff00000000ULL
@@ -52,6 +55,7 @@ extern void sandbox_free_error(char *errorbuf);
 #define WIN_STACK_STRIDE  0x0000000000400000ULL /* 4 MB per thread */
 
 static uint8_t *g_ram = NULL;
+static uint8_t *g_pod_shm = NULL;
 static uint64_t g_l0_ipa = 0;
 static uint64_t g_pt_cur = PT_POOL_OFFSET;
 static uint64_t g_frame_cur = DATA_POOL_OFFSET;
@@ -79,6 +83,7 @@ static void ShutdownHvfWin(hv_vcpu_t vcpu, bool has_vcpu) {
   static atomic_flag done = ATOMIC_FLAG_INIT;
   if (atomic_flag_test_and_set(&done)) return;
   if (has_vcpu) (void)hv_vcpu_destroy(vcpu);
+  if (g_pod_shm) (void)hv_vm_unmap(POD_SHM_IPA, POD_SHM_BYTES);
   (void)hv_vm_unmap(IPA_BASE, RAM_BYTES);
   (void)hv_vm_destroy();
 }
@@ -265,6 +270,22 @@ static uint64_t DispatchWinArm64Thunk(hv_vcpu_t vcpu, struct WinArm64ThreadArgs 
     if (x0 >= 0x100 && x0 < 0x1000) close((int)(x0 - 0x100));
     return 1;
   }
+  if (strcmp(fn, "OpenFileMappingA") == 0 || strcmp(fn, "CreateFileMappingA") == 0) {
+    return g_pod_shm ? 0x7777ULL : 0ULL;
+  }
+  if (strcmp(fn, "MapViewOfFile") == 0) {
+    if (x0 == 0x7777ULL && g_pod_shm) {
+      pthread_mutex_lock(&g_mu);
+      for (uint64_t off = 0; off < POD_SHM_BYTES; off += 4096) {
+        uint64_t *s = GetPteSlotLocked(WIN_POD_SHM_VA + off, true);
+        *s = (POD_SHM_IPA + off) | 3ULL | (3ULL << 8) | (1ULL << 10) | (1ULL << 6) | (1ULL << 53) | (1ULL << 54);
+      }
+      pthread_mutex_unlock(&g_mu);
+      return WIN_POD_SHM_VA;
+    }
+    return 0;
+  }
+  if (strcmp(fn, "UnmapViewOfFile") == 0) return 1;
   if (strcmp(fn, "GetProcessHeap") == 0) return 0xdead0001ULL;
   if (strcmp(fn, "HeapAlloc") == 0 || strcmp(fn, "malloc") == 0 || strcmp(fn, "calloc") == 0) {
     size_t sz = (strcmp(fn, "HeapAlloc") == 0) ? (size_t)x2 :
@@ -562,6 +583,23 @@ int main(int argc, char **argv) {
   (void)minherit(g_ram, RAM_BYTES, VM_INHERIT_NONE);
   if (hv_vm_create(NULL) != HV_SUCCESS) return 1;
   if (hv_vm_map(g_ram, IPA_BASE, RAM_BYTES, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC) != HV_SUCCESS) return 1;
+
+  const char *pod_path = getenv("ORBI_POD_SHM");
+  if (pod_path && pod_path[0]) {
+    int pfd = open(pod_path, O_RDWR | O_CREAT, 0600);
+    if (pfd >= 0) {
+      (void)ftruncate(pfd, POD_SHM_BYTES);
+      void *pm = mmap(NULL, POD_SHM_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, pfd, 0);
+      close(pfd);
+      if (pm != MAP_FAILED) {
+        (void)minherit(pm, POD_SHM_BYTES, VM_INHERIT_NONE);
+        if (hv_vm_map(pm, POD_SHM_IPA, POD_SHM_BYTES, HV_MEMORY_READ | HV_MEMORY_WRITE) == HV_SUCCESS) {
+          g_pod_shm = (uint8_t *)pm;
+        }
+      }
+    }
+    unsetenv("ORBI_POD_SHM");
+  }
 
   g_l0_ipa = AllocPtLocked();
   uint64_t *vp = GetPteSlotLocked(VBAR_VA, true);

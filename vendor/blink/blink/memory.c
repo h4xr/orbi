@@ -193,8 +193,12 @@ u64 FindPageTableEntry(struct Machine *m, u64 page) {
     ResetTlb(m);
     atomic_store_explicit(&m->invalidated, false, memory_order_relaxed);
   }
+  if (UNLIKELY(!m->tlb_gen)) {
+    m->tlb_gen = 1;
+  }
   tlbkey = (page >> 12) & (ARRAYLEN(m->tlb) - 1);
-  if (LIKELY(m->tlb[tlbkey].page == page &&
+  if (LIKELY(!m->insyscall && m->tlb[tlbkey].gen == m->tlb_gen &&
+             m->tlb[tlbkey].page == page &&
              ((entry = m->tlb[tlbkey].entry) & PAGE_V))) {
     STATISTIC(++tlb_hits);
     return entry;
@@ -259,8 +263,12 @@ TryAgain:
       return 0;
     }
   }
-  m->tlb[tlbkey].page = page;
-  m->tlb[tlbkey].entry = entry;
+  if (!m->insyscall) {
+    m->tlb[tlbkey].page = page;
+    m->tlb[tlbkey].entry = entry;
+    m->tlb[tlbkey].host = GetPageAddress(m->system, entry, false);
+    m->tlb[tlbkey].gen = m->tlb_gen;
+  }
   return entry;
 MapError:
   m->segvcode = SEGV_MAPERR_LINUX;
@@ -270,6 +278,20 @@ MapError:
 u8 *LookupAddress2(struct Machine *m, i64 virt, u64 mask, u64 need) {
   u8 *host;
   u64 entry;
+  if (LIKELY(!m->insyscall && !m->metal && m->mode.omode == XED_MODE_LONG &&
+             !atomic_load_explicit(&m->invalidated, memory_order_relaxed))) {
+    i64 vpage = virt & -4096;
+    struct MachineTlb *te = &m->tlb[(vpage >> 12) & (ARRAYLEN(m->tlb) - 1)];
+    if (LIKELY(te->gen == m->tlb_gen && te->page == vpage && te->host != NULL)) {
+      if (!(need & PAGE_RW)) {
+        if (LIKELY((te->entry & mask) == need)) return te->host + (virt & 4095);
+      } else {
+        if (LIKELY((te->entry & (mask | PAGE_XD)) == (need | PAGE_XD))) {
+          return te->host + (virt & 4095);
+        }
+      }
+    }
+  }
   m->faultwrite = !!(need & PAGE_RW);
   if (!m->metal || m->mode.omode == XED_MODE_LONG ||
       (m->mode.genmode != XED_GEN_MODE_REAL && (m->system->cr0 & CR0_PG))) {
@@ -442,15 +464,33 @@ u8 *ReserveAddress(struct Machine *m, i64 v, size_t n, bool writable) {
   long k;
   u64 mask, need;
   u8 *res, *p1, *p2;
+  if (HasLinearMapping()) {
+    return ToHost(v);
+  }
+  m->reserving = true;
+  /* Ultra-fast inline L1 TLB hit path for 64-bit user-mode non-overlapping accesses */
+  if (LIKELY(!m->insyscall && !m->metal && Cpl(m) == 3 && ((v & 4095) + n <= 4096) &&
+             !atomic_load_explicit(&m->invalidated, memory_order_relaxed))) {
+    i64 vpage = v & -4096;
+    struct MachineTlb *te = &m->tlb[(vpage >> 12) & (ARRAYLEN(m->tlb) - 1)];
+    if (LIKELY(te->gen == m->tlb_gen && te->page == vpage && te->host != NULL)) {
+      if (!writable) {
+        if (LIKELY(te->entry & PAGE_U)) {
+          return te->host + (v & 4095);
+        }
+      } else {
+        /* PAGE_XD set -> data/stack/heap page (no self-modifying JIT code to flush!) */
+        if (LIKELY((te->entry & (PAGE_U | PAGE_RW | PAGE_XD)) == (PAGE_U | PAGE_RW | PAGE_XD))) {
+          return te->host + (v & 4095);
+        }
+      }
+    }
+  }
   if (writable) {
     SetWriteAddr(m, v, n);
   } else {
     SetReadAddr(m, v, n);
   }
-  if (HasLinearMapping()) {
-    return ToHost(v);
-  }
-  m->reserving = true;
   if (Cpl(m) == 3) {
     if (!writable) {
       mask = PAGE_U;

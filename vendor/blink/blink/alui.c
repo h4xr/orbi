@@ -22,6 +22,7 @@
 #include "flags.h"
 #include "machine.h"
 #include "modrm.h"
+#include "orbi_sandbox.h"
 #include "rde.h"
 #include "stats.h"
 
@@ -94,6 +95,7 @@ static void AluiUnlocked(P, u8 *p, aluop_f op) {
 }
 
 static void AluiLocked(P, u8 *p, aluop_f op) {
+  if (__builtin_expect(g_orbi_chaos, 0)) OrbiChaosPoint();
   switch (RegLog2(rde)) {
     case 3:
 #if CAN_64BIT

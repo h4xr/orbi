@@ -7,7 +7,9 @@
 /bin/LICENSE.blink
 
 # Local container rootfs images & active container instances
+/images
 /images/
+/containers
 /containers/
 
 # Vendored Blink generated artifacts

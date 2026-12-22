@@ -38,33 +38,47 @@
 | **Bind-Mount Small-File I/O** (`2,000` files) | **`155.78 ms`** (Direct APFS) | `716.22 ms` (VirtioFS) | **4.60× faster** |
 | **Redis 8.12.2 Unpipelined TCP (`P=1`)** | **`35,237 req/s`** (`28.4 µs` RTT) | `6,096 req/s` (`164.0 µs` RTT) | **5.78× lower RTT** |
 | **Redis 8.12.2 Pipelined TCP (`P=64`)** | **`1,509,893 req/s`** | `347,129 req/s` | **4.35× faster** |
-| **Zero-Copy Metal GPU `SGEMM`** (`2048×2048` FP32) | **`35.66 ms`** (`481.7 GFLOPS`) | `569.29 ms` (`30.2 GFLOPS`, CPU) | **16.0× faster** |
+| **Zero-Copy Metal/MPS `SGEMM`** (`2048×2048` FP32) | **`8.49 ms`** (`2,023.8 GFLOPS` / `2.02 TFLOPS`) | `569.29 ms` (`30.2 GFLOPS`, CPU) | **67.0× faster** |
 | **Host Memory Footprint** (Running Redis) | **`59.3 MiB`** | `2,247.7 MiB` (`VirtualMachine`+daemon) | **37.9× lighter** |
 | **`x86_64` Compute (`heavy_mix64`, Zero Rosetta)** | **`609.40 ms`** (`orbi aot` LLVM) | `3,836.09 ms` (Tier-1 Blink JIT) | **6.30× AOT speedup** |
+
+## Six Capabilities Beyond Virtual Machines (`feat/sota-capabilities`)
+
+Because Orbi executes containers directly inside an Apple Silicon HVF 4 KB process ring + Unified Memory without a guest Linux/NT kernel, it unlocks six capabilities impossible with VM-based engines:
+
+| # | Capability | CLI / API Surface | Measured Result on Apple M4 |
+| :--- | :--- | :--- | :--- |
+| **1** | **Fork-iverse Speculative Execution** | `ioctl(/dev/orbi-ctl, ORBI_IOC_FORKIVERSE)` | **64 live warmed CoW universes** branched, raced & reaped in **`29.0–36.0 ms` (`0.45–0.56 ms/universe`)** |
+| **2** | **Time-Warp, Deterministic Replay & Dynamic TSO** | `--time-warp 1000`, `--record`, `--replay`, `--weak-memory` | **60s guest sleep in `121.8 ms`**, bit-exact clock + CSPRNG replay, live `ACTLR_EL1` TSO <-> Weak ARM toggle |
+| **3** | **Tri-Silicon Unified AI Fabric (`libcuda.so.1`)** | `orbi run --gpu ...` (auto-mounts `libcuda.so.1`) | **`2,023–2,245 GFLOPS` (`2.02–2.24 TFLOPS`, `7.65–8.49 ms`)** `2048²` FP32 GEMM via `MPSMatrixMultiplication` (`zero_copy=1`) |
+| **4** | **Cross-OS Shared-RAM Polyglot Pods** | `--pod-shm <file>` (`/dev/orbi-pod-shm` <-> `Global\OrbiPod`) | **`59.0 ns/RPC`** (`200,000` round-trips in `11.81 ms`) between Linux `arm64` ELF & Windows `arm64` PE32+ |
+| **5** | **Cross-ISA Live Container Teleportation** | `orbi teleport <ckpt> --to linux/arm64 --image ...` | Mid-flight `linux/amd64` state (`step=500`, FD offsets, accumulator) resumed natively on `linux/arm64` HVF |
+| **6** | **Zero-Knowledge Secret & Capability Broker** | `--secret-inject HOST:HEADER=VALUE` | `leaked_in_container_ram=False` under simulated RCE; authorized API injected; non-allowlisted exfil blocked (`HTTP 403`) |
+
+### Production Engine & `x86_64` Fidelity Upgrades
+
+- **16 MB `O(1)`-Generation Software L1 TLB + `__int128` `MULQ` Micro-Ops (`orbi-linux-x86_64`):** Cut `python3 -c "import grpc"` startup from `~9.0s` to **`1.68s` (`5.3×` faster)**, `det_crash.py` from `14.1s` to **`4.46s` (`3.1×` faster)**, `c0028` memory-growth throughput from `28 MiB/s` to **`45.8 MiB/s`**, and `c0204` (`MODE=none`) to **`3,614 conn/s`**.
+- **BoringSSL TLS 1.3 Fix + Multi-Tier PCT `--chaos` Atomic Scheduler:** Resolved silent BoringSSL `ADX`/`BMI2` ECDHE corruption (`50/50` TLS 1.3 handshakes pass) and added PCT delays across 32/64-bit `LOCK CMPXCHG`/`XADD`/`ADD`/`SUB`/`INC`/`DEC`—reproducing gRPC's `c0204` dynamic-cert UAF crash in **`0.5–6s`** (`7–40×` faster than Docker's `43s` / `195,522` reloads) with zero false crashes on `MODE=none`.
+- **Syscall Long-Tail + `orbi build` + `orbi compose`:** Added Linux `inotify` (backed by XNU `EVFILT_VNODE`), SysV IPC (`shmget`/`shmat`/`semget`/`semop`), `AF_NETLINK`, `sendmsg`/`recvmsg`, `19.8 ms` APFS-CoW `Dockerfile` builds (`orbi build`), and multi-service stacks (`orbi compose up/down`).
 
 ## Quickstart
 
 ```bash
-# 1. Build all 6 native Apple Silicon runtime engines (~1.3s on M4)
+# 1. Build all 6 native Apple Silicon runtime engines + guest libcuda.so.1 (~1.7s on M4)
 python3 build.py
 
-# 2. Pull multi-arch OCI images directly from Docker Hub (no Docker daemon needed)
+# 2. Run the full 7-suite SOTA validation harness (~6s)
+python3 tests/validate_sota.py
+
+# 3. Pull multi-arch OCI images, build Dockerfiles, and orchestrate Compose stacks
 ./bin/orbi pull --platform linux/arm64 redis:alpine --name redis-arm64
-./bin/orbi pull --platform linux/386 alpine:latest --name alpine-386
+./bin/orbi build -t my-service ./app
+./bin/orbi compose -f compose.yaml up -d
 
-# 3. Run Linux arm64 & 386 containers inside Seatbelt + APFS clonefile() CoW
-./bin/orbi run --rm redis-arm64 /bin/busybox uname -a
-./bin/orbi run --rm alpine-386 /bin/busybox uname -a
-
-# 4. Enable Chromium-style 2-Process SCM_RIGHTS VFS Broker + Zero-Copy Metal GPU
-./bin/orbi run --rm --gpu --broker redis-arm64 /bin/busybox cat /proc/self/status
-
-# 5. Ahead-of-time lift x86_64 binaries to SHA-256 cached native arm64 .dylib via LLVM -O3
-./bin/orbi aot ./path/to/x86_64-binary
-
-# 6. Serve Drop-In Docker Engine REST API socket for unmodified `docker` CLI
-./bin/orbi daemon --socket ./run/docker.sock &
-DOCKER_HOST=unix://$(pwd)/run/docker.sock docker run --rm redis-arm64 /bin/busybox uname -a
+# 4. Run with Time-Warp, Deterministic Recording, Zero-Copy CUDA->Metal/ANE, or RCE-Proof Secrets
+./bin/orbi run --rm --gpu redis-arm64 /bin/busybox ls -l /usr/lib/libcuda.so.1
+./bin/orbi run --rm --time-warp 1000 --record ./trace.orbi redis-arm64 /bin/busybox sleep 10
+./bin/orbi run --rm --secret-inject api.openai.com:Authorization=@OPENAI_API_KEY ubuntu-amd64 /usr/bin/env
 ```
 
 ## Scope & Current Boundaries

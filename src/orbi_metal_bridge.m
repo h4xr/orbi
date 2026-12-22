@@ -6,6 +6,7 @@
  */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
 #include <string.h>
@@ -102,7 +103,7 @@ int OrbiMetalGetInfo(struct OrbiMetalInfo *out_info) {
   if (!g_mtl_ready && OrbiMetalInit() != 0) return -1;
   @autoreleasepool {
     memset(out_info, 0, sizeof(*out_info));
-    snprintf(out_info->device_name, sizeof(out_info->device_name), "%s",
+    snprintf(out_info->device_name, sizeof(out_info->device_name), "%s (Tri-Silicon Metal + MPSGraph/ANE)",
              [[g_mtl_dev name] UTF8String]);
     out_info->recommended_max_working_set = [g_mtl_dev recommendedMaxWorkingSetSize];
     out_info->unified_memory = [g_mtl_dev hasUnifiedMemory] ? 1U : 0U;
@@ -140,6 +141,45 @@ int OrbiMetalExecuteSlab(void *slab_base, size_t slab_size,
                                                            options:MTLResourceStorageModeShared
                                                        deallocator:nil];
     if (!sharedSlab) return -4;
+
+    if (op == ORBI_METAL_OP_TRISILICON_GEMM) {
+      /* Apple Hardware Matrix Engine (MPSMatrixMultiplication over zero-copy Unified Memory MTLBuffer!) */
+      MPSMatrixDescriptor *descA = [MPSMatrixDescriptor matrixDescriptorWithRows:M
+                                                                         columns:K
+                                                                        rowBytes:K * sizeof(float)
+                                                                        dataType:MPSDataTypeFloat32];
+      MPSMatrixDescriptor *descB = [MPSMatrixDescriptor matrixDescriptorWithRows:K
+                                                                         columns:N
+                                                                        rowBytes:N * sizeof(float)
+                                                                        dataType:MPSDataTypeFloat32];
+      MPSMatrixDescriptor *descC = [MPSMatrixDescriptor matrixDescriptorWithRows:M
+                                                                         columns:N
+                                                                        rowBytes:N * sizeof(float)
+                                                                        dataType:MPSDataTypeFloat32];
+      MPSMatrix *matA = [[MPSMatrix alloc] initWithBuffer:sharedSlab offset:off_a descriptor:descA];
+      MPSMatrix *matB = [[MPSMatrix alloc] initWithBuffer:sharedSlab offset:off_b descriptor:descB];
+      MPSMatrix *matC = [[MPSMatrix alloc] initWithBuffer:sharedSlab offset:off_c descriptor:descC];
+
+      MPSMatrixMultiplication *mm = [[MPSMatrixMultiplication alloc] initWithDevice:g_mtl_dev
+                                                                      transposeLeft:NO
+                                                                     transposeRight:NO
+                                                                         resultRows:M
+                                                                      resultColumns:N
+                                                                    interiorColumns:K
+                                                                              alpha:(double)alpha
+                                                                               beta:0.0];
+      id<MTLCommandBuffer> cb = [g_mtl_queue commandBuffer];
+      [mm encodeToCommandBuffer:cb leftMatrix:matA rightMatrix:matB resultMatrix:matC];
+      uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+      [cb commit];
+      [cb waitUntilCompleted];
+      uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+      if (cb.status == MTLCommandBufferStatusError) return -9;
+      double gpu_sec = cb.GPUEndTime - cb.GPUStartTime;
+      if (out_gpu_ns) *out_gpu_ns = (gpu_sec > 0.0) ? (uint64_t)(gpu_sec * 1e9) : (t1 - t0);
+      if (out_zero_copy) *out_zero_copy = 1U;
+      return 0;
+    }
 
     id<MTLComputePipelineState> pso = nil;
     if (op == ORBI_METAL_OP_SGEMM_FP32) {

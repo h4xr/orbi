@@ -52,6 +52,7 @@ extern int __ulock_wake(uint32_t operation, void *addr, uint64_t wake_value);
 
 extern int sandbox_init(const char *profile, uint64_t flags, char **errorbuf);
 extern void sandbox_free_error(char *errorbuf);
+extern int clonefile(const char *src, const char *dst, int flags);
 
 /* ==================== Guest Physical & Virtual Layout ==================== */
 #define IPA_BASE          0x0000000100000000ULL /* 4 GB Stage-2 IPA start     */
@@ -105,11 +106,60 @@ static char g_cwd[PATH_MAX] = "/";
 static atomic_int g_next_tid = 1000;
 static bool g_is_forked_child = false;
 static bool g_gpu_enabled = false;
+static bool g_weak_memory = false;
 static atomic_int g_hw_tso = 0;
 static int g_broker_sock = -1;
 static pthread_mutex_t g_broker_mu = PTHREAD_MUTEX_INITIALIZER;
 
-#define ORBI_METAL_FD 990
+/* Cross-OS Polyglot Pod Shared Unified Memory */
+#define POD_SHM_IPA       (IPA_BASE + 0x40000000ULL)
+#define POD_SHM_BYTES     65536ULL
+static uint8_t *g_pod_shm = NULL;
+
+/* Time-Warp & Deterministic Flight Recorder / Replayer */
+static double g_time_warp = 1.0;
+static atomic_llong g_virtual_ns_offset = 0;
+static int g_record_fd = -1;
+static int g_replay_fd = -1;
+static pthread_mutex_t g_rr_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* Linux inotify -> macOS kqueue(EVFILT_VNODE) Watch Table */
+struct InotifyWatch {
+  int wd;
+  int vnode_fd;
+  char name[128];
+};
+struct InotifyCtx {
+  bool active;
+  int kq;
+  int next_wd;
+  struct InotifyWatch watches[64];
+};
+static struct InotifyCtx g_inotify[64];
+static pthread_mutex_t g_ino_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* SysV Shared Memory & Semaphores */
+struct SysvShm {
+  bool used;
+  int key;
+  size_t len;
+  uint64_t base_ipa;
+};
+static struct SysvShm g_sysv_shm[32];
+static atomic_int g_sysv_sem[32][16];
+
+#define ORBI_METAL_FD   990
+#define ORBI_CTL_FD     991
+#define ORBI_POD_SHM_FD 992
+
+#define ORBI_IOC_FORKIVERSE 0x4F5201UL
+
+struct OrbiForkiverseReq {
+  uint32_t num_branches;
+  int32_t  winning_branch;
+  uint64_t out_branch_id;   /* 0..N-1 in child universes; UINT64_MAX in parent coordinator */
+  uint64_t out_elapsed_ns;
+};
 
 /* ==================== 4 KB Stage-1 Hardware MMU ==================== */
 static void ShutdownHvfProcess(hv_vcpu_t vcpu, bool has_vcpu);
@@ -231,6 +281,7 @@ static void MapGuestRangeLocked(uint64_t va_start, size_t len, int prot) {
   if (want_contig) {
     saved_free = g_free_frames;
     g_free_frames = NULL;
+    g_frame_cursor = (g_frame_cursor + 0x3fffULL) & ~0x3fffULL; /* 16KB host page align for MPSGraph! */
   }
   for (; va < end; va += 4096) {
     uint64_t *slot = GetL3SlotLocked(va, true);
@@ -308,7 +359,11 @@ static uint8_t *GuestVaToHost(uint64_t va) {
   uint8_t *res = NULL;
   if (slot && (*slot & 1)) {
     uint64_t ipa = *slot & 0xfffffffff000ULL;
-    res = g_ram + (ipa - IPA_BASE) + (va & 0xfffULL);
+    if (g_pod_shm && ipa >= POD_SHM_IPA && ipa < POD_SHM_IPA + POD_SHM_BYTES) {
+      res = g_pod_shm + (ipa - POD_SHM_IPA) + (va & 0xfffULL);
+    } else if (ipa >= IPA_BASE && ipa < IPA_BASE + g_ram_size) {
+      res = g_ram + (ipa - IPA_BASE) + (va & 0xfffULL);
+    }
   }
   pthread_mutex_unlock(&g_mmu_mu);
   return res;
@@ -1053,24 +1108,34 @@ static void ConfigureVcpuMmu(hv_vcpu_t vcpu) {
   sctlr &= ~((1ULL << 1) | (1ULL << 3) | (1ULL << 4));
   hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_SCTLR_EL1, sctlr);
 
-  /* Enable Apple Silicon Hardware TSO inside HVF EL1 when supported (ACTLR_EL1.TSO = bit 1) */
-  uint64_t actlr = 0;
-  if (hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ACTLR_EL1, &actlr) == HV_SUCCESS) {
-    if (hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_ACTLR_EL1, actlr | (1ULL << 1)) == HV_SUCCESS) {
-      uint64_t verify_actlr = 0;
-      if (hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ACTLR_EL1, &verify_actlr) == HV_SUCCESS &&
-          (verify_actlr & (1ULL << 1))) {
-        atomic_store(&g_hw_tso, 1);
+  /* Enable Apple Silicon Hardware TSO inside HVF EL1 unless --weak-memory was requested */
+  if (!g_weak_memory) {
+    uint64_t actlr = 0;
+    if (hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ACTLR_EL1, &actlr) == HV_SUCCESS) {
+      if (hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_ACTLR_EL1, actlr | (1ULL << 1)) == HV_SUCCESS) {
+        uint64_t verify_actlr = 0;
+        if (hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ACTLR_EL1, &verify_actlr) == HV_SUCCESS &&
+            (verify_actlr & (1ULL << 1))) {
+          atomic_store(&g_hw_tso, 1);
+        }
       }
     }
+  } else {
+    atomic_store(&g_hw_tso, 0);
   }
 }
 
 static void ShutdownHvfProcess(hv_vcpu_t vcpu, bool has_vcpu) {
   static atomic_flag shutting_down = ATOMIC_FLAG_INIT;
   if (atomic_flag_test_and_set(&shutting_down)) return;
+  if (g_record_fd >= 0) { close(g_record_fd); g_record_fd = -1; }
+  if (g_replay_fd >= 0) { close(g_replay_fd); g_replay_fd = -1; }
   if (has_vcpu) {
     (void)hv_vcpu_destroy(vcpu);
+  }
+  if (g_pod_shm) {
+    (void)hv_vm_unmap(POD_SHM_IPA, POD_SHM_BYTES);
+    g_pod_shm = NULL;
   }
   if (g_stage2_mapped > 0) {
     (void)hv_vm_unmap(IPA_BASE, g_stage2_mapped);
@@ -1287,7 +1352,149 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       }
       return 0;
     }
+    case 26: { /* inotify_init1(flags) -> backed by macOS kqueue EVFILT_VNODE! */
+      int kq = kqueue();
+      if (kq < 0) return -XlatErrnoToLinux(errno);
+      if (a0 & 0x800 /* IN_NONBLOCK */) fcntl(kq, F_SETFL, O_NONBLOCK);
+      if (a0 & 0x80000 /* IN_CLOEXEC */) fcntl(kq, F_SETFD, FD_CLOEXEC);
+      pthread_mutex_lock(&g_ino_mu);
+      for (int i = 0; i < 64; ++i) {
+        if (!g_inotify[i].active) {
+          memset(&g_inotify[i], 0, sizeof(g_inotify[i]));
+          g_inotify[i].active = true;
+          g_inotify[i].kq = kq;
+          g_inotify[i].next_wd = 1;
+          break;
+        }
+      }
+      pthread_mutex_unlock(&g_ino_mu);
+      return kq;
+    }
+    case 27: { /* inotify_add_watch(fd, pathname, mask) */
+      char gp[PATH_MAX], hp[PATH_MAX];
+      if (ReadGuestStr(a1, gp, sizeof(gp)) < 0) return -EFAULT;
+      int vfd = -1;
+      if (g_broker_sock >= 0) vfd = BrokerCall(BROKER_OP_OPEN, -100, gp, O_EVTONLY, 0, NULL, NULL, 0);
+      else if (ResolvePath(-100, gp, hp, sizeof(hp)) >= 0) vfd = open(hp, O_EVTONLY);
+      if (vfd < 0) return -ENOENT;
+      int wd = -ENOSPC;
+      pthread_mutex_lock(&g_ino_mu);
+      for (int i = 0; i < 64; ++i) {
+        if (g_inotify[i].active && g_inotify[i].kq == (int)a0) {
+          for (int w = 0; w < 64; ++w) {
+            if (g_inotify[i].watches[w].wd == 0) {
+              wd = g_inotify[i].next_wd++;
+              g_inotify[i].watches[w].wd = wd;
+              g_inotify[i].watches[w].vnode_fd = vfd;
+              const char *bn = strrchr(gp, '/');
+              snprintf(g_inotify[i].watches[w].name, sizeof(g_inotify[i].watches[w].name), "%s", bn ? bn + 1 : gp);
+              struct kevent kev;
+              EV_SET(&kev, (uintptr_t)vfd, EVFILT_VNODE, EV_ADD | EV_ENABLE | EV_CLEAR,
+                     NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_DELETE | NOTE_RENAME, 0, (void *)(intptr_t)wd);
+              kevent((int)a0, &kev, 1, NULL, 0, NULL);
+              break;
+            }
+          }
+          break;
+        }
+      }
+      pthread_mutex_unlock(&g_ino_mu);
+      if (wd < 0) close(vfd);
+      return wd;
+    }
+    case 28: { /* inotify_rm_watch(fd, wd) */
+      pthread_mutex_lock(&g_ino_mu);
+      for (int i = 0; i < 64; ++i) {
+        if (g_inotify[i].active && g_inotify[i].kq == (int)a0) {
+          for (int w = 0; w < 64; ++w) {
+            if (g_inotify[i].watches[w].wd == (int)a1) {
+              close(g_inotify[i].watches[w].vnode_fd);
+              g_inotify[i].watches[w].wd = 0;
+              break;
+            }
+          }
+        }
+      }
+      pthread_mutex_unlock(&g_ino_mu);
+      return 0;
+    }
     case 29: { /* ioctl */
+      if ((int)a0 == ORBI_CTL_FD && a1 == ORBI_IOC_FORKIVERSE) {
+        /* Capability 1: "Fork-iverse" Sub-Millisecond Speculative Branching Engine! */
+        struct OrbiForkiverseReq freq;
+        if (CopyFromGuest(&freq, a2, sizeof(freq)) < 0) return -EFAULT;
+        uint32_t nb = freq.num_branches;
+        if (nb == 0 || nb > 128) return -EINVAL;
+
+        uint64_t t_start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+
+        /* Snapshot parent vCPU + Stage-1/Stage-2 memory ONCE into an unlinked CoW base image! */
+        struct VcpuThreadArgs snap_t = {0};
+        for (int r = 0; r < 31; ++r) hv_vcpu_get_reg(vcpu, (hv_reg_t)(HV_REG_X0 + r), &snap_t.regs[r]);
+        for (int q = 0; q < 32; ++q) hv_vcpu_get_simd_fp_reg(vcpu, (hv_simd_fp_reg_t)(HV_SIMD_FP_REG_Q0 + q), &snap_t.simd[q]);
+        hv_vcpu_get_reg(vcpu, HV_REG_FPCR, &snap_t.fpcr);
+        hv_vcpu_get_reg(vcpu, HV_REG_FPSR, &snap_t.fpsr);
+        snap_t.has_simd = true;
+        snap_t.regs[0] = 0; /* ioctl returns 0 inside each branch universe */
+        hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ELR_EL1, &snap_t.entry_pc);
+        hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_SP_EL0, &snap_t.sp_el0);
+        hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_TPIDR_EL0, &snap_t.tls_el0);
+
+        char snap_file[PATH_MAX];
+        snprintf(snap_file, sizeof(snap_file), "%s/tmp/.orbi_fv_%d_XXXXXX", g_rootfs, getpid());
+        int sfd = mkstemp(snap_file);
+        if (sfd < 0) return -EIO;
+        /* Write full g_frame_cursor prefix ONCE so children MAP_PRIVATE CoW directly at page offset 0! */
+        size_t total_prefix = (size_t)((g_frame_cursor + 16383ULL) & ~16383ULL);
+        (void)WriteFull(sfd, g_ram, total_prefix);
+        struct ForkSnapshotHdr hdr = {0};
+        hdr.targ = snap_t;
+        hdr.ram_size = g_ram_size;
+        hdr.stage2_mapped = g_stage2_mapped;
+        hdr.l0_ipa = g_l0_ipa;
+        hdr.pt_cursor = g_pt_cursor;
+        hdr.frame_cursor = g_frame_cursor;
+        hdr.rss_pages = atomic_load(&g_rss_pages);
+        hdr.hwm_pages = atomic_load(&g_hwm_pages);
+        hdr.mem_limit_pages = g_mem_limit_pages;
+        hdr.brk_base = g_brk_base;
+        hdr.brk_cur = g_brk_cur;
+        hdr.mmap_cur = g_mmap_cur;
+        memcpy(hdr.rootfs, g_rootfs, sizeof(hdr.rootfs));
+        memcpy(hdr.cwd, g_cwd, sizeof(hdr.cwd));
+        memcpy(hdr.self_bin, g_self_bin, sizeof(hdr.self_bin));
+        memcpy(hdr.vols, g_vols, sizeof(hdr.vols));
+        hdr.nvols = g_nvols;
+        (void)WriteFull(sfd, &hdr, sizeof(hdr));
+        close(sfd);
+
+        pid_t pids[128] = {0};
+        for (uint32_t b = 0; b < nb; ++b) {
+          char b_str[16], va_str[32], off_str[32];
+          snprintf(b_str, sizeof(b_str), "%u", b);
+          snprintf(va_str, sizeof(va_str), "%llu", (unsigned long long)a2);
+          snprintf(off_str, sizeof(off_str), "%zu", total_prefix);
+          char *bargv[] = {g_self_bin, "--forkiverse-branch", snap_file, off_str, b_str, va_str, g_rootfs, NULL};
+          (void)posix_spawn(&pids[b], g_self_bin, NULL, NULL, bargv, environ);
+        }
+
+        int winner = -1;
+        for (uint32_t b = 0; b < nb; ++b) {
+          int st = 0;
+          if (pids[b] > 0 && waitpid(pids[b], &st, 0) > 0) {
+            if (WIFEXITED(st) && WEXITSTATUS(st) == 0 && winner < 0) {
+              winner = (int)b;
+            }
+          }
+        }
+        unlink(snap_file);
+
+        freq.winning_branch = winner;
+        freq.out_branch_id = UINT64_MAX;
+        freq.out_elapsed_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t_start;
+        CopyToGuest(a2, &freq, sizeof(freq));
+        return 0;
+      }
       if ((int)a0 == ORBI_METAL_FD) {
         if (!g_gpu_enabled) return -EACCES;
         if (a1 == ORBI_METAL_IOC_INFO) {
@@ -1300,7 +1507,7 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
           struct OrbiMetalDispatchReq req;
           if (CopyFromGuest(&req, a2, sizeof(req)) < 0) return -EFAULT;
           size_t len_a = 0, len_b = 0, len_c = 0;
-          if (req.op == ORBI_METAL_OP_SGEMM_FP32) {
+          if (req.op == ORBI_METAL_OP_SGEMM_FP32 || req.op == ORBI_METAL_OP_TRISILICON_GEMM) {
             len_a = (size_t)req.M * req.K * sizeof(float);
             len_b = (size_t)req.K * req.N * sizeof(float);
             len_c = (size_t)req.M * req.N * sizeof(float);
@@ -1440,6 +1647,12 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       if (strcmp(gp, "/dev/orbi-metal") == 0) {
         return g_gpu_enabled ? ORBI_METAL_FD : -EACCES;
       }
+      if (strcmp(gp, "/dev/orbi-ctl") == 0) {
+        return ORBI_CTL_FD;
+      }
+      if (strcmp(gp, "/dev/orbi-pod-shm") == 0) {
+        return g_pod_shm ? ORBI_POD_SHM_FD : -ENOENT;
+      }
       if (strncmp(gp, "/proc/", 6) == 0 || strncmp(gp, "/sys/", 5) == 0) {
         int pfd = OpenSyntheticProc(gp);
         if (pfd >= 0) return pfd;
@@ -1460,9 +1673,18 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       return fd < 0 ? -XlatErrnoToLinux(errno) : fd;
     }
     case 57: { /* close */
-      if ((int)a0 == ORBI_METAL_FD) return 0;
+      if ((int)a0 == ORBI_METAL_FD || (int)a0 == ORBI_CTL_FD || (int)a0 == ORBI_POD_SHM_FD) return 0;
       if ((int)a0 == g_broker_sock) return 0;
       if ((int)a0 <= 2) return 0;
+      pthread_mutex_lock(&g_ino_mu);
+      for (int i = 0; i < 64; ++i) {
+        if (g_inotify[i].active && g_inotify[i].kq == (int)a0) {
+          for (int w = 0; w < 64; ++w)
+            if (g_inotify[i].watches[w].wd) close(g_inotify[i].watches[w].vnode_fd);
+          g_inotify[i].active = false;
+        }
+      }
+      pthread_mutex_unlock(&g_ino_mu);
       HvfEpollOnClose((int)a0);
       return close((int)a0) < 0 ? -XlatErrnoToLinux(errno) : 0;
     }
@@ -1503,8 +1725,34 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       return (int64_t)pos;
     }
     case 62: { off_t r = lseek((int)a0, (off_t)a1, (int)a2); return r < 0 ? -XlatErrnoToLinux(errno) : r; }
-    case 63: { /* read — direct zero-copy into Unified Memory when within single 4KB page! */
+    case 63: { /* read — handles inotify kqueue events + direct zero-copy Unified Memory! */
       if (a2 == 0) return 0;
+      pthread_mutex_lock(&g_ino_mu);
+      int ino_idx = -1;
+      for (int i = 0; i < 64; ++i) if (g_inotify[i].active && g_inotify[i].kq == (int)a0) { ino_idx = i; break; }
+      pthread_mutex_unlock(&g_ino_mu);
+      if (ino_idx >= 0) {
+        struct kevent kev;
+        int nonblock = (fcntl((int)a0, F_GETFL) & O_NONBLOCK);
+        struct timespec zts = {0, 0};
+        int n = kevent((int)a0, NULL, 0, &kev, 1, nonblock ? &zts : NULL);
+        if (n < 0) return -XlatErrnoToLinux(errno);
+        if (n == 0) return -11 /* -EAGAIN */;
+        uint8_t evbuf[256] = {0};
+        int wd = (int)(intptr_t)kev.udata;
+        uint32_t mask = 0;
+        if (kev.fflags & (NOTE_WRITE | NOTE_EXTEND)) mask |= 0x00000002U /* IN_MODIFY */;
+        if (kev.fflags & NOTE_ATTRIB) mask |= 0x00000004U /* IN_ATTRIB */;
+        if (kev.fflags & NOTE_DELETE) mask |= 0x00000200U /* IN_DELETE_SELF */;
+        if (kev.fflags & NOTE_RENAME) mask |= 0x00000800U /* IN_MOVE_SELF */;
+        *(int32_t *)(evbuf + 0) = wd;
+        *(uint32_t *)(evbuf + 4) = mask ? mask : 2U;
+        *(uint32_t *)(evbuf + 8) = 0;
+        *(uint32_t *)(evbuf + 12) = 0;
+        if (a2 < 16) return -EINVAL;
+        CopyToGuest(a1, evbuf, 16);
+        return 16;
+      }
       if ((a1 & 0xfffULL) + a2 <= 4096) {
         uint8_t *hp = GuestVaToHost(a1);
         if (!hp) return -EFAULT;
@@ -1691,19 +1939,41 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
     }
     case 99: return 0; /* set_robust_list */
     case 101:
-    case 115: { /* nanosleep / clock_nanosleep */
+    case 115: { /* nanosleep / clock_nanosleep — supports Virtual Time-Warp! */
       int64_t ts[2] = {0};
       uint64_t req_va = (nr == 101) ? a0 : a2;
       CopyFromGuest(ts, req_va, 16);
-      struct timespec hts = {(time_t)ts[0], (long)ts[1]};
-      nanosleep(&hts, NULL);
+      int64_t req_ns = ts[0] * 1000000000LL + ts[1];
+      if (g_time_warp > 1.0 && req_ns > 0) {
+        int64_t real_ns = (int64_t)((double)req_ns / g_time_warp);
+        struct timespec hts = {(time_t)(real_ns / 1000000000LL), (long)(real_ns % 1000000000LL)};
+        if (real_ns > 0) nanosleep(&hts, NULL);
+        atomic_fetch_add(&g_virtual_ns_offset, req_ns - real_ns);
+      } else {
+        struct timespec hts = {(time_t)ts[0], (long)ts[1]};
+        nanosleep(&hts, NULL);
+      }
       return 0;
     }
-    case 113: { /* clock_gettime */
-      struct timespec ts;
-      clockid_t clk = (a0 == 0) ? CLOCK_REALTIME : CLOCK_UPTIME_RAW;
-      clock_gettime(clk, &ts);
-      int64_t out[2] = {ts.tv_sec, ts.tv_nsec};
+    case 113: { /* clock_gettime — supports Virtual Time-Warp + Deterministic Record/Replay! */
+      int64_t out[2] = {0};
+      if (g_replay_fd >= 0) {
+        pthread_mutex_lock(&g_rr_mu);
+        (void)ReadFull(g_replay_fd, out, 16);
+        pthread_mutex_unlock(&g_rr_mu);
+      } else {
+        struct timespec ts;
+        clockid_t clk = (a0 == 0) ? CLOCK_REALTIME : CLOCK_UPTIME_RAW;
+        clock_gettime(clk, &ts);
+        int64_t tot_ns = ts.tv_sec * 1000000000LL + ts.tv_nsec + atomic_load(&g_virtual_ns_offset);
+        out[0] = tot_ns / 1000000000LL;
+        out[1] = tot_ns % 1000000000LL;
+        if (g_record_fd >= 0) {
+          pthread_mutex_lock(&g_rr_mu);
+          (void)WriteFull(g_record_fd, out, 16);
+          pthread_mutex_unlock(&g_rr_mu);
+        }
+      }
       CopyToGuest(a1, out, 16);
       return 0;
     }
@@ -1780,9 +2050,23 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       return 0;
     }
     case 169: { /* gettimeofday */
-      struct timeval tv;
-      gettimeofday(&tv, NULL);
-      int64_t out[2] = {tv.tv_sec, tv.tv_usec};
+      int64_t out[2] = {0};
+      if (g_replay_fd >= 0) {
+        pthread_mutex_lock(&g_rr_mu);
+        (void)ReadFull(g_replay_fd, out, 16);
+        pthread_mutex_unlock(&g_rr_mu);
+      } else {
+        struct timeval tv;
+        gettimeofday(&tv, NULL);
+        int64_t tot_us = tv.tv_sec * 1000000LL + tv.tv_usec + atomic_load(&g_virtual_ns_offset) / 1000LL;
+        out[0] = tot_us / 1000000LL;
+        out[1] = tot_us % 1000000LL;
+        if (g_record_fd >= 0) {
+          pthread_mutex_lock(&g_rr_mu);
+          (void)WriteFull(g_record_fd, out, 16);
+          pthread_mutex_unlock(&g_rr_mu);
+        }
+      }
       if (a0) CopyToGuest(a0, out, 16);
       return 0;
     }
@@ -1802,7 +2086,91 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       CopyToGuest(a0, si, 112);
       return 0;
     }
+    /* ---- SysV IPC: Semaphores & Shared Memory (Postgres / Nginx / IPC Workers) ---- */
+    case 190: { /* semget(key, nsems, semflg) */
+      return (int)(a0 == 0 ? 1 : (a0 & 31));
+    }
+    case 191: { /* semctl(semid, semnum, cmd, val) */
+      int sid = (int)(a0 & 31), snum = (int)(a1 & 15), cmd = (int)a2;
+      if (cmd == 16 /* SETVAL */) { atomic_store(&g_sysv_sem[sid][snum], (int)a3); return 0; }
+      if (cmd == 12 /* GETVAL */) return atomic_load(&g_sysv_sem[sid][snum]);
+      return 0;
+    }
+    case 193: { /* semop(semid, sops, nsops) */
+      int sid = (int)(a0 & 31);
+      for (size_t i = 0; i < (size_t)a2 && i < 16; ++i) {
+        int16_t sop[3] = {0};
+        CopyFromGuest(sop, a1 + i * 6, 6);
+        int snum = sop[0] & 15, op = sop[1];
+        if (op > 0) {
+          atomic_fetch_add(&g_sysv_sem[sid][snum], op);
+          __ulock_wake(UL_COMPARE_AND_WAIT | ULF_WAKE_ALL | ULF_NO_ERRNO, &g_sysv_sem[sid][snum], 0);
+        } else if (op < 0) {
+          int need = -op;
+          for (;;) {
+            int cur = atomic_load(&g_sysv_sem[sid][snum]);
+            if (cur >= need) {
+              if (atomic_compare_exchange_weak(&g_sysv_sem[sid][snum], &cur, cur - need)) break;
+            } else {
+              if (sop[2] & 0x800 /* IPC_NOWAIT */) return -11;
+              __ulock_wait(UL_COMPARE_AND_WAIT | ULF_NO_ERRNO, &g_sysv_sem[sid][snum], (uint64_t)cur, 10000);
+            }
+          }
+        }
+      }
+      return 0;
+    }
+    case 194: { /* shmget(key, size, shmflg) */
+      size_t alen = ((size_t)a1 + 0xfffULL) & ~0xfffULL;
+      if (alen == 0) alen = 4096;
+      pthread_mutex_lock(&g_mmu_mu);
+      for (int i = 1; i < 32; ++i) {
+        if (g_sysv_shm[i].used && a0 != 0 && g_sysv_shm[i].key == (int)a0) {
+          pthread_mutex_unlock(&g_mmu_mu);
+          return i;
+        }
+      }
+      for (int i = 1; i < 32; ++i) {
+        if (!g_sysv_shm[i].used) {
+          g_sysv_shm[i].used = true;
+          g_sysv_shm[i].key = (int)a0;
+          g_sysv_shm[i].len = alen;
+          uint64_t base_ipa = 0;
+          for (size_t off = 0; off < alen; off += 4096) {
+            uint64_t f = AllocDataFrameLocked();
+            if (off == 0) base_ipa = f;
+          }
+          g_sysv_shm[i].base_ipa = base_ipa;
+          pthread_mutex_unlock(&g_mmu_mu);
+          return i;
+        }
+      }
+      pthread_mutex_unlock(&g_mmu_mu);
+      return -ENOSPC;
+    }
+    case 195: return 0; /* shmctl */
+    case 196: { /* shmat(shmid, shmaddr, shmflg) */
+      int id = (int)a0;
+      if (id <= 0 || id >= 32 || !g_sysv_shm[id].used) return -EINVAL;
+      pthread_mutex_lock(&g_mmu_mu);
+      uint64_t va = a1 ? (a1 & ~0xfffULL) : g_mmap_cur;
+      if (!a1) g_mmap_cur += g_sysv_shm[id].len + 0x1000ULL;
+      for (size_t off = 0; off < g_sysv_shm[id].len; off += 4096) {
+        uint64_t *slot = GetL3SlotLocked(va + off, true);
+        *slot = MakePte(g_sysv_shm[id].base_ipa + off, true, PROT_READ | PROT_WRITE);
+      }
+      pthread_mutex_unlock(&g_mmu_mu);
+      *need_tlb_flush = true;
+      return (int64_t)va;
+    }
+    case 197: return 0; /* shmdt */
     case 198: { /* socket */
+      if (a0 == 16 /* AF_NETLINK */) {
+        int pf[2];
+        if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pf) < 0) return -EAFNOSUPPORT;
+        close(pf[1]);
+        return pf[0];
+      }
       int dom = (a0 == 1) ? AF_UNIX : (a0 == 2 ? AF_INET : (a0 == 10 ? AF_INET6 : -1));
       if (dom < 0) return -EAFNOSUPPORT;
       int type = (int)(a1 & 0xf);
@@ -1906,6 +2274,42 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       return 0;
     }
     case 210: return shutdown((int)a0, (int)a1) < 0 ? -XlatErrnoToLinux(errno) : 0;
+    case 211: { /* sendmsg(fd, msg, flags) */
+      /* Linux AArch64 struct msghdr: msg_name(0), msg_namelen(8), msg_iov(16), msg_iovlen(24), msg_control(32), msg_controllen(40) */
+      uint64_t mh[7] = {0};
+      if (CopyFromGuest(mh, a1, 56) < 0) return -EFAULT;
+      ssize_t tot = 0;
+      for (size_t i = 0; i < mh[3] && i < 64; ++i) {
+        uint64_t gi[2] = {0};
+        CopyFromGuest(gi, mh[2] + i * 16, 16);
+        if (!gi[1]) continue;
+        void *tmp = malloc((size_t)gi[1]);
+        CopyFromGuest(tmp, gi[0], (size_t)gi[1]);
+        ssize_t n = send((int)a0, tmp, (size_t)gi[1], (a2 & 0x40) ? MSG_DONTWAIT : 0);
+        free(tmp);
+        if (n < 0) return tot > 0 ? tot : -XlatErrnoToLinux(errno);
+        tot += n;
+      }
+      return tot;
+    }
+    case 212: { /* recvmsg(fd, msg, flags) */
+      uint64_t mh[7] = {0};
+      if (CopyFromGuest(mh, a1, 56) < 0) return -EFAULT;
+      ssize_t tot = 0;
+      for (size_t i = 0; i < mh[3] && i < 64; ++i) {
+        uint64_t gi[2] = {0};
+        CopyFromGuest(gi, mh[2] + i * 16, 16);
+        if (!gi[1]) continue;
+        void *tmp = malloc((size_t)gi[1]);
+        ssize_t n = recv((int)a0, tmp, (size_t)gi[1], (a2 & 0x40) ? MSG_DONTWAIT : 0);
+        if (n > 0) CopyToGuest(gi[0], tmp, (size_t)n);
+        free(tmp);
+        if (n < 0) return tot > 0 ? tot : -XlatErrnoToLinux(errno);
+        tot += n;
+        if ((size_t)n < gi[1]) break;
+      }
+      return tot;
+    }
     case 214: { /* brk */
       pthread_mutex_lock(&g_mmu_mu);
       if (a0 >= g_brk_base) {
@@ -2186,17 +2590,32 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
     case 222: { /* mmap(addr, len, prot, flags, fd, off) */
       if (a1 == 0) return -EINVAL;
       size_t alen = ((size_t)a1 + 0xfffULL) & ~0xfffULL;
+      if ((int)a4 == ORBI_POD_SHM_FD && g_pod_shm) {
+        if (alen > POD_SHM_BYTES) alen = POD_SHM_BYTES;
+        pthread_mutex_lock(&g_mmu_mu);
+        uint64_t va = (a3 & 0x10) ? (a0 & ~0xfffULL) : g_mmap_cur;
+        if (!(a3 & 0x10)) g_mmap_cur += alen + 0x1000ULL;
+        for (size_t off = 0; off < alen; off += 4096) {
+          uint64_t *slot = GetL3SlotLocked(va + off, true);
+          *slot = MakePte(POD_SHM_IPA + off, true, (int)a2);
+        }
+        pthread_mutex_unlock(&g_mmu_mu);
+        *need_tlb_flush = true;
+        return (int64_t)va;
+      }
       pthread_mutex_lock(&g_mmu_mu);
       uint64_t va;
       if (a3 & 0x10 /* MAP_FIXED */) {
         va = a0 & ~0xfffULL;
         *need_tlb_flush = true;
       } else {
+        if (alen >= 65536ULL) g_mmap_cur = (g_mmap_cur + 0xffffULL) & ~0xffffULL;
         va = g_mmap_cur;
         g_mmap_cur += alen + 0x1000ULL;
       }
       MapGuestRangeLocked(va, alen, (int)a2 | PROT_WRITE);
       pthread_mutex_unlock(&g_mmu_mu);
+      *need_tlb_flush = true;
 
       if (!(a3 & 0x20 /* MAP_ANONYMOUS */) && (int)a4 >= 0) {
         void *fbuf = calloc(1, alen);
@@ -2229,13 +2648,24 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       }
       return 0;
     }
-    case 278: { /* getrandom */
+    case 278: { /* getrandom — supports Deterministic Record/Replay! */
       void *tmp = malloc(a1 ? (size_t)a1 : 1);
-      size_t rem = (size_t)a1, off = 0;
-      while (rem > 0) {
-        size_t ch = rem > 256 ? 256 : rem;
-        (void)getentropy((uint8_t *)tmp + off, ch);
-        off += ch; rem -= ch;
+      if (g_replay_fd >= 0 && a1 > 0) {
+        pthread_mutex_lock(&g_rr_mu);
+        (void)ReadFull(g_replay_fd, tmp, (size_t)a1);
+        pthread_mutex_unlock(&g_rr_mu);
+      } else {
+        size_t rem = (size_t)a1, off = 0;
+        while (rem > 0) {
+          size_t ch = rem > 256 ? 256 : rem;
+          (void)getentropy((uint8_t *)tmp + off, ch);
+          off += ch; rem -= ch;
+        }
+        if (g_record_fd >= 0 && a1 > 0) {
+          pthread_mutex_lock(&g_rr_mu);
+          (void)WriteFull(g_record_fd, tmp, (size_t)a1);
+          pthread_mutex_unlock(&g_rr_mu);
+        }
       }
       if (a1) CopyToGuest(a0, tmp, (size_t)a1);
       free(tmp);
@@ -2532,6 +2962,11 @@ static void EnterSeatbeltIfConfigured(void) {
   unsetenv("ORBI_GPU");
   unsetenv("ORBI_BROKER");
   unsetenv("ORBI_VERIFY_BROKER");
+  unsetenv("ORBI_TIME_WARP");
+  unsetenv("ORBI_RECORD");
+  unsetenv("ORBI_REPLAY");
+  unsetenv("ORBI_WEAK_MEMORY");
+  unsetenv("ORBI_POD_SHM");
 
   char *err = NULL;
   if (sandbox_init(profile, 0, &err) != 0) {
@@ -2553,6 +2988,60 @@ static void EnterSeatbeltIfConfigured(void) {
 
 int main(int argc, char **argv) {
   signal(SIGPIPE, SIG_IGN);
+  if (argc == 7 && strcmp(argv[1], "--forkiverse-branch") == 0) {
+    /* Zero-copy MAP_PRIVATE CoW speculative universe worker! */
+    const char *snap_file = argv[2];
+    size_t prefix_len = (size_t)strtoull(argv[3], NULL, 10);
+    uint64_t branch_id = strtoull(argv[4], NULL, 10);
+    uint64_t req_va = strtoull(argv[5], NULL, 10);
+    const char *branch_rfs = argv[6];
+
+    int sfd = open(snap_file, O_RDONLY);
+    if (sfd < 0) _Exit(127);
+    struct ForkSnapshotHdr *hdr = calloc(1, sizeof(*hdr));
+    if (!hdr || pread(sfd, hdr, sizeof(*hdr), (off_t)prefix_len) != (ssize_t)sizeof(*hdr)) _Exit(127);
+
+    g_is_forked_child = true;
+    g_ram_size = hdr->ram_size;
+    g_stage2_mapped = hdr->stage2_mapped;
+    g_l0_ipa = hdr->l0_ipa;
+    g_pt_cursor = hdr->pt_cursor;
+    g_frame_cursor = hdr->frame_cursor;
+    atomic_store(&g_rss_pages, hdr->rss_pages);
+    atomic_store(&g_hwm_pages, hdr->hwm_pages);
+    g_mem_limit_pages = hdr->mem_limit_pages;
+    g_brk_base = hdr->brk_base;
+    g_brk_cur = hdr->brk_cur;
+    g_mmap_cur = hdr->mmap_cur;
+    snprintf(g_rootfs, sizeof(g_rootfs), "%s", branch_rfs);
+    memcpy(g_cwd, hdr->cwd, sizeof(g_cwd));
+    memcpy(g_self_bin, hdr->self_bin, sizeof(g_self_bin));
+    memcpy(g_vols, hdr->vols, sizeof(g_vols));
+    g_nvols = hdr->nvols;
+
+    g_ram = mmap(NULL, g_ram_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (g_ram == MAP_FAILED) _Exit(127);
+    if (mmap(g_ram, prefix_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, sfd, 0) == MAP_FAILED) _Exit(127);
+    close(sfd);
+    (void)minherit(g_ram, g_ram_size, VM_INHERIT_NONE);
+
+    if (hv_vm_create(NULL) != HV_SUCCESS) _Exit(127);
+    if (hv_vm_map(g_ram, IPA_BASE, g_stage2_mapped,
+                  HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC) != HV_SUCCESS) _Exit(127);
+
+    struct OrbiForkiverseReq freq = {0};
+    CopyFromGuest(&freq, req_va, sizeof(freq));
+    freq.out_branch_id = branch_id;
+    freq.winning_branch = -1;
+    CopyToGuest(req_va, &freq, sizeof(freq));
+
+    struct VcpuThreadArgs targ = hdr->targ;
+    targ.tid = getpid();
+    free(hdr);
+    VcpuWorkerLoop(&targ);
+    return 0;
+  }
+
   if (argc == 3 && strcmp(argv[1], "--fork-resume") == 0) {
     g_is_forked_child = true;
     int sfd = atoi(argv[2]);
@@ -2707,11 +3196,33 @@ int main(int argc, char **argv) {
     }
   }
 
-  /* 1. Initialize GPU Bridge + Optional Two-Process VFS Broker BEFORE hv_vm_create! */
+  /* 1. Initialize GPU Bridge + Time-Warp + Record/Replay + Broker BEFORE hv_vm_create! */
   realpath(argv[0], g_self_bin);
   const char *gpu_env = getenv("ORBI_GPU");
   if (gpu_env && strcmp(gpu_env, "1") == 0) {
     if (OrbiMetalInit() == 0) g_gpu_enabled = true;
+  }
+  const char *tw_env = getenv("ORBI_TIME_WARP");
+  if (tw_env && atof(tw_env) > 1.0) {
+    g_time_warp = atof(tw_env);
+  }
+  const char *wm_env = getenv("ORBI_WEAK_MEMORY");
+  if (wm_env && strcmp(wm_env, "1") == 0) {
+    g_weak_memory = true;
+  }
+  const char *rec_env = getenv("ORBI_RECORD");
+  if (rec_env && rec_env[0]) {
+    g_record_fd = open(rec_env, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  }
+  const char *rep_env = getenv("ORBI_REPLAY");
+  if (rep_env && rep_env[0]) {
+    g_replay_fd = open(rep_env, O_RDONLY | O_CLOEXEC);
+  }
+  const char *pod_env_pre = getenv("ORBI_POD_SHM");
+  int pod_fd_pre = -1;
+  if (pod_env_pre && pod_env_pre[0]) {
+    pod_fd_pre = open(pod_env_pre, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (pod_fd_pre >= 0) (void)ftruncate(pod_fd_pre, POD_SHM_BYTES);
   }
 
   const char *broker_env = getenv("ORBI_BROKER");
@@ -2743,6 +3254,16 @@ int main(int argc, char **argv) {
                 HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC) != HV_SUCCESS) {
     fprintf(stderr, "[orbi-hvf] hv_vm_map failed\n");
     return 1;
+  }
+  if (pod_fd_pre >= 0) {
+    void *pm = mmap(NULL, POD_SHM_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, pod_fd_pre, 0);
+    close(pod_fd_pre);
+    if (pm != MAP_FAILED) {
+      (void)minherit(pm, POD_SHM_BYTES, VM_INHERIT_NONE);
+      if (hv_vm_map(pm, POD_SHM_IPA, POD_SHM_BYTES, HV_MEMORY_READ | HV_MEMORY_WRITE) == HV_SUCCESS) {
+        g_pod_shm = (uint8_t *)pm;
+      }
+    }
   }
 
   g_l0_ipa = AllocPtTableLocked();
@@ -2818,7 +3339,11 @@ int main(int argc, char **argv) {
   int g_envc = 0;
   uint64_t env_ptrs[256];
   for (int i = 0; environ && environ[i] && g_envc < 255; ++i) {
-    if (strncmp(environ[i], "ORBI_", 5) == 0) continue;
+    if (strncmp(environ[i], "ORBI_", 5) == 0 &&
+        strncmp(environ[i], "ORBI_TELEPORT_", 14) != 0 &&
+        strncmp(environ[i], "ORBI_CAPABILITY_PROXY=", 22) != 0) {
+      continue;
+    }
     size_t l = strlen(environ[i]) + 1;
     CopyToGuest(str_cur, environ[i], l);
     env_ptrs[g_envc++] = str_cur;

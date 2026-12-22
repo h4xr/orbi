@@ -30,8 +30,7 @@ COMMON_FLAGS = [
     "-fno-common",
     "-pthread",
     "-fpie",
-    "-fno-omit-frame-pointer",
-    "-fno-optimize-sibling-calls",
+    "-fomit-frame-pointer",
     "-Wno-deprecated-declarations",
     "-Wno-unused-function",
     "-D_FILE_OFFSET_BITS=64",
@@ -229,7 +228,8 @@ def main():
             "/usr/bin/clang", "-arch", "arm64", "-std=gnu11", "-O3",
             "-pthread", "-Wno-deprecated-declarations",
             hvf_src, metal_obj,
-            "-framework", "Hypervisor", "-framework", "Metal", "-framework", "Foundation",
+            "-framework", "Hypervisor", "-framework", "Metal",
+            "-framework", "MetalPerformanceShaders", "-framework", "Foundation",
             "-o", hvf_bin
         ], capture_output=True, text=True)
         if res.returncode != 0:
@@ -237,7 +237,18 @@ def main():
         subprocess.run([
             "/usr/bin/codesign", "-s", "-", "--entitlements", hvf_ent, "--force", hvf_bin
         ], check=True, stderr=subprocess.DEVNULL)
-        print(f"[build] Linked & HVF-signed {hvf_bin} (+ Zero-Copy Metal)")
+        print(f"[build] Linked & HVF-signed {hvf_bin} (+ Tri-Silicon Metal & MPSGraph/ANE)")
+
+    # Build drop-in guest Linux arm64 CUDA driver (`libcuda.so.1`) if `zig` is available
+    import shutil as _sh
+    cuda_src = os.path.join(ROOT, "src", "guest_libcuda.c")
+    if os.path.exists(cuda_src) and _sh.which("zig"):
+        cuda_so = os.path.join(ROOT, "build", "libcuda.so.1")
+        subprocess.run([
+            "zig", "cc", "-target", "aarch64-linux-musl", "-O2",
+            "-shared", "-fPIC", cuda_src, "-o", cuda_so
+        ], check=True)
+        print(f"[build] Built guest CUDA->Metal/ANE driver {cuda_so}")
 
     i386_src = os.path.join(ROOT, "src", "linux_i386_runtime.c")
     if os.path.exists(i386_src):

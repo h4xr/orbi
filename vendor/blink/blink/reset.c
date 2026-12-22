@@ -100,7 +100,10 @@ void ResetCpu(struct Machine *m) {
 
 void ResetTlb(struct Machine *m) {
   STATISTIC(++tlb_resets);
-  memset(m->tlb, 0, sizeof(m->tlb));
+  if (++m->tlb_gen == 0) {
+    memset(m->tlb, 0, sizeof(m->tlb));
+    m->tlb_gen = 1;
+  }
   m->opcache->codevirt = 0;
   m->opcache->codehost = 0;
 }

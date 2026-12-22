@@ -6679,7 +6679,12 @@ void OpSyscall(P) {
   // ensure any memory references the system call performs will tlb miss
   m->insyscall = true;
   if (!m->sysdepth++) {
-    atomic_store_explicit(&m->invalidated, true, memory_order_relaxed);
+    u64 snr = Get64(m->ax) & 0xfff;
+    /* Only invalidate the 16 MB user-space TLB on VM-mutating syscalls (mmap/mprotect/munmap/brk/mremap/madvise/shmat/clone/fork/vfork)! */
+    if (snr == 9 || snr == 10 || snr == 11 || snr == 12 || snr == 25 ||
+        snr == 28 || snr == 30 || snr == 56 || snr == 57 || snr == 58 || snr == 67) {
+      atomic_store_explicit(&m->invalidated, true, memory_order_relaxed);
+    }
   }
   // to make system calls simpler and safer, any temporary memory that's
   // allocated will be added to a free list to be collected later. since

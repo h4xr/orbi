@@ -27,6 +27,7 @@
 #include "modrm.h"
 #include "rde.h"
 #include "stats.h"
+#include "orbi_sandbox.h"
 #include "swap.h"
 #include "thread.h"
 
@@ -72,6 +73,7 @@ static void AluEvqp(P, const aluop_f ops[4]) {
     p = GetModrmRegisterWordPointerWrite8(A);
 #if CAN_64BIT
     if (Lock(rde) && !((uintptr_t)p & 7)) {
+      if (__builtin_expect(g_orbi_chaos, 0)) OrbiChaosPoint();
       u64 x, z;
       x = atomic_load_explicit((_Atomic(u64) *)p, memory_order_acquire);
       do {
@@ -93,6 +95,7 @@ static void AluEvqp(P, const aluop_f ops[4]) {
     u32 x, z;
     p = GetModrmRegisterWordPointerWrite4(A);
     if (Lock(rde) && !((uintptr_t)p & 3)) {
+      if (__builtin_expect(g_orbi_chaos, 0)) OrbiChaosPoint();
       x = atomic_load_explicit((_Atomic(u32) *)p, memory_order_acquire);
       do {
         z = Little32(f(m, Little32(x), 0));

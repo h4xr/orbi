@@ -29,6 +29,7 @@
 #include "modrm.h"
 #include "rde.h"
 #include "stats.h"
+#include "orbi_sandbox.h"
 #include "swap.h"
 #include "thread.h"
 
@@ -97,6 +98,7 @@ void OpAluw(P) {
     p = GetModrmRegisterWordPointerWrite8(A);
 #if CAN_64BIT
     if (Lock(rde) && !((uintptr_t)p & 7)) {
+      if (__builtin_expect(g_orbi_chaos, 0)) OrbiChaosPoint();
       u64 x, y, z;
       x = atomic_load_explicit((_Atomic(u64) *)p, memory_order_acquire);
       y = atomic_load_explicit((_Atomic(u64) *)q, memory_order_relaxed);
@@ -132,6 +134,7 @@ void OpAluw(P) {
       Put32(p + 4, 0);
     }
     if (Lock(rde) && !((uintptr_t)p & 3)) {
+      if (__builtin_expect(g_orbi_chaos, 0)) OrbiChaosPoint();
       x = atomic_load_explicit((_Atomic(u32) *)p, memory_order_acquire);
       y = atomic_load_explicit((_Atomic(u32) *)q, memory_order_relaxed);
       y = Little32(y);

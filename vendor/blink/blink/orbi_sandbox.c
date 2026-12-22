@@ -18,6 +18,28 @@ long g_orbi_mem_limit_pages = 0;
 atomic_long g_orbi_rss_hwm_pages = 0;
 bool g_orbi_chaos = false;
 
+#include <sched.h>
+
+void OrbiChaosPoint(void) {
+  if (!g_orbi_chaos) return;
+  /* Probabilistic Concurrency Testing (PCT) scheduler perturbation:
+     fast xorshift PRNG injects rare 60-200 us thread delays at C++ atomic/futex points
+     while sibling threads run unthrottled, opening narrow UAF/reload race windows. */
+  static _Thread_local uint32_t rng = 0;
+  if (!rng) rng = (uint32_t)(uintptr_t)&rng ^ 0x9e3779b9U;
+  rng ^= rng << 13;
+  rng ^= rng >> 17;
+  rng ^= rng << 5;
+  if ((rng & 0x7ffU) == 0) {
+    /* Multi-ms stall (~4ms) spans full SSL_CTX / allocator reload windows */
+    usleep(3500 + (rng & 0xfffU));
+  } else if ((rng & 0x3ffU) == 1) {
+    usleep(50 + (rng & 0x7fU));
+  } else if ((rng & 0x3fU) == 2) {
+    sched_yield();
+  }
+}
+
 void OrbiInitLimitsFromEnv(void) {
   const char *chaos_str = getenv("ORBI_CHAOS");
   if (chaos_str && strcmp(chaos_str, "1") == 0) {

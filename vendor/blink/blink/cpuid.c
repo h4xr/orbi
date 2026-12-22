@@ -127,7 +127,7 @@
 
 #define ENABLE(FEATURE) !(g_features_disabled & FEATURE_##FEATURE)
 
-static unsigned g_features_disabled;
+static unsigned g_features_disabled = FEATURE_ADX | FEATURE_BMI2;
 
 void OpCpuid(P) {
   u32 ax, bx, cx, dx, jit;

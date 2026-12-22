@@ -356,7 +356,9 @@ def prepare_volumes(rfs: str, vol_specs):
 
 def build_env(os_kind="linux", port=None, mem_mb=None, allow_net=False,
               extra_env=None, volumes_str="", workdir=None, chaos=False,
-              gpu=False, broker=False, aot_dylib=None):
+              gpu=False, broker=False, aot_dylib=None,
+              time_warp=None, record_path=None, replay_path=None,
+              weak_memory=False, pod_shm=None):
     # Clean isolated environment (Docker-style: zero host secret/HOME leakage!)
     if os_kind == "windows":
         env = {
@@ -374,6 +376,7 @@ def build_env(os_kind="linux", port=None, mem_mb=None, allow_net=False,
             "LOGNAME": "root",
             "LANG": "C.UTF-8",
             "TERM": os.environ.get("TERM", "xterm-256color"),
+            "LD_LIBRARY_PATH": "/usr/local/lib:/usr/lib:/lib",
         }
     if extra_env:
         env.update(extra_env)
@@ -397,6 +400,17 @@ def build_env(os_kind="linux", port=None, mem_mb=None, allow_net=False,
         env["ORBI_BROKER"] = "1"
     if aot_dylib:
         env["ORBI_AOT_DYLIB"] = aot_dylib
+    if time_warp:
+        env["ORBI_TIME_WARP"] = str(time_warp)
+    if record_path:
+        env["ORBI_RECORD"] = os.path.abspath(record_path)
+    if replay_path:
+        env["ORBI_REPLAY"] = os.path.abspath(replay_path)
+    if weak_memory:
+        env["ORBI_WEAK_MEMORY"] = "1"
+    if pod_shm:
+        pod_file = pod_shm if ("/" in pod_shm) else f"/tmp/orbi_pod_{pod_shm}.shm"
+        env["ORBI_POD_SHM"] = pod_file
     return env
 
 def run_supervised(name: str, full_cmd: list, env: dict) -> int:
@@ -626,14 +640,46 @@ def cmd_run(args):
         parse_env_list(args.env), args.volume, args.workdir
     )
     arch = m.get("arch") or detect_os_and_arch(m["rootfs"])[1]
+    img_cfg_p = os.path.join(m["rootfs"], ".orbi-image.json")
+    if os.path.exists(img_cfg_p):
+        img_cfg = json.load(open(img_cfg_p))
+        if not args.command:
+            args.command = img_cfg.get("cmd", ["/bin/sh"])
+        if not m.get("workdir") and img_cfg.get("workdir"):
+            m["workdir"] = img_cfg["workdir"]
+        if img_cfg.get("env"):
+            merged_env = dict(img_cfg["env"])
+            merged_env.update(m.get("env") or {})
+            m["env"] = merged_env
     runtime = select_runtime(m["os"], arch, m["rootfs"], args.command)
     aot_dylib = lookup_aot_dylib(m["rootfs"], args.command, getattr(args, "no_aot", False), m.get("volumes")) if runtime == BIN_LINUX else None
-    vols_str = prepare_volumes(m["rootfs"], m.get("volumes"))
+
+    # Auto-inject drop-in guest CUDA driver (`libcuda.so.1`) when `--gpu` is enabled!
+    vols_list = list(m.get("volumes") or [])
+    cuda_so = os.path.join(ROOT, "build", "libcuda.so.1")
+    if getattr(args, "gpu", False) and m["os"] == "linux" and os.path.isfile(cuda_so):
+        vols_list.append(f"{cuda_so}:/usr/lib/libcuda.so.1:ro")
+    vols_str = prepare_volumes(m["rootfs"], vols_list)
+
+    # Zero-Knowledge Secret & Capability Broker (`--secret-inject`)
+    sec_proc, sec_proxy_url = None, None
+    extra_env = dict(m.get("env") or {})
+    if getattr(args, "secret_inject", None):
+        sys.path.insert(0, os.path.join(ROOT, "src"))
+        import orbi_ops
+        sec_proc, sec_proxy_url = orbi_ops.start_secret_broker(args.secret_inject)
+        extra_env["HTTP_PROXY"] = sec_proxy_url
+        extra_env["HTTPS_PROXY"] = sec_proxy_url
+        extra_env["ORBI_CAPABILITY_PROXY"] = sec_proxy_url
+
     full_cmd = [runtime, "-C", m["rootfs"]] + args.command
     env = build_env(
         m["os"], m.get("port"), m.get("mem_mb"), args.allow_net,
-        m.get("env"), vols_str, m.get("workdir"), getattr(args, "chaos", False),
-        getattr(args, "gpu", False), getattr(args, "broker", False), aot_dylib
+        extra_env, vols_str, m.get("workdir"), getattr(args, "chaos", False),
+        getattr(args, "gpu", False), getattr(args, "broker", False), aot_dylib,
+        getattr(args, "time_warp", None), getattr(args, "record", None),
+        getattr(args, "replay", None), getattr(args, "weak_memory", False),
+        getattr(args, "pod_shm", None)
     )
 
     if args.detach:
@@ -657,7 +703,11 @@ def cmd_run(args):
 
     m["cmd"] = " ".join(args.command)
     save_meta(name, m)
-    rc = run_supervised(name, full_cmd, env)
+    try:
+        rc = run_supervised(name, full_cmd, env)
+    finally:
+        if sec_proc:
+            sec_proc.terminate()
     if args.rm:
         for ext in (".json", ".log", ".pgids.json"):
             p = os.path.join(CTRS_DIR, f".{name}{ext}")
@@ -770,6 +820,21 @@ def cmd_daemon(args):
     cmd = [sys.executable, DAEMON_PY] + ([args.socket] if args.socket else [])
     os.execv(sys.executable, cmd)
 
+def cmd_build_wrap(args):
+    sys.path.insert(0, os.path.join(ROOT, "src"))
+    import orbi_ops
+    orbi_ops.cmd_build(args)
+
+def cmd_compose_wrap(args):
+    sys.path.insert(0, os.path.join(ROOT, "src"))
+    import orbi_ops
+    orbi_ops.cmd_compose(args)
+
+def cmd_teleport_wrap(args):
+    sys.path.insert(0, os.path.join(ROOT, "src"))
+    import orbi_ops
+    orbi_ops.cmd_teleport(args)
+
 def main():
     p = argparse.ArgumentParser(prog="orbi", description="Zero-VM, Zero-Rosetta Multi-Arch Container Runtime for Apple Silicon")
     sub = p.add_subparsers(dest="subcmd", required=True)
@@ -794,6 +859,27 @@ def main():
     s_dm.add_argument("--socket", default=os.path.join(ROOT, "run", "docker.sock"))
     s_dm.set_defaults(func=cmd_daemon)
 
+    s_bld = sub.add_parser("build", help="Build a container image from a Dockerfile using APFS CoW + Seatbelt")
+    s_bld.add_argument("-t", "--tag", required=True, help="Target image name")
+    s_bld.add_argument("-f", "--file", help="Path to Dockerfile")
+    s_bld.add_argument("--platform", default="linux/arm64")
+    s_bld.add_argument("context", default=".", nargs="?")
+    s_bld.set_defaults(func=cmd_build_wrap)
+
+    s_cmp = sub.add_parser("compose", help="Multi-service Compose stack orchestrator")
+    s_cmp.add_argument("-f", "--file", help="Path to compose.yaml / docker-compose.yml")
+    s_cmp.add_argument("-p", "--project", help="Project prefix")
+    s_cmp.add_argument("-d", "--detach", action="store_true", help="Run services detached")
+    s_cmp.add_argument("action", choices=["up", "down", "ps"])
+    s_cmp.set_defaults(func=cmd_compose_wrap)
+
+    s_tp = sub.add_parser("teleport", help="Cross-ISA live container checkpoint teleportation (amd64 <-> arm64)")
+    s_tp.add_argument("checkpoint", help="Path to .orbi-ckpt file")
+    s_tp.add_argument("--to", default="linux/arm64", help="Destination ISA (e.g. linux/arm64)")
+    s_tp.add_argument("--image", required=True, help="Target ISA base image")
+    s_tp.add_argument("command", nargs="*", help="Command in target ISA image")
+    s_tp.set_defaults(func=cmd_teleport_wrap)
+
     s_imp = sub.add_parser("import", help="Import a rootfs tarball (.tar/.tar.gz/.tar.xz) as a base image")
     s_imp.add_argument("tarball")
     s_imp.add_argument("name")
@@ -811,10 +897,16 @@ def main():
     s_run.add_argument("-d", "--detach", action="store_true")
     s_run.add_argument("--rm", action="store_true")
     s_run.add_argument("--allow-net", action="store_true")
-    s_run.add_argument("--gpu", action="store_true", help="Expose zero-copy Apple Metal GPU (/dev/orbi-metal)")
+    s_run.add_argument("--gpu", action="store_true", help="Expose zero-copy Apple Metal + MPSGraph/ANE + libcuda.so.1")
     s_run.add_argument("--broker", action="store_true", help="Enable Chromium-style two-process SCM_RIGHTS VFS broker")
     s_run.add_argument("--no-aot", action="store_true", help="Disable AOT .dylib cache for x86_64 comparison")
-    s_run.add_argument("--chaos", action="store_true", help="Enable randomized atomic interleaving for race reproduction")
+    s_run.add_argument("--chaos", action="store_true", help="Enable PCT randomized atomic interleaving for race reproduction")
+    s_run.add_argument("--time-warp", type=float, help="Virtual monotonic/wall clock acceleration factor (e.g. 1000)")
+    s_run.add_argument("--record", help="Record deterministic execution trace to file")
+    s_run.add_argument("--replay", help="Replay deterministic execution trace from file")
+    s_run.add_argument("--weak-memory", action="store_true", help="Disable ACTLR_EL1 TSO to expose ARM weak-ordering races")
+    s_run.add_argument("--pod-shm", help="Attach 80ns Cross-OS Shared Unified Memory Pod segment")
+    s_run.add_argument("--secret-inject", action="append", default=[], help="Zero-knowledge secret broker HOST:HEADER=VAL")
     add_common_container_flags(s_run)
     s_run.add_argument("image")
     s_run.add_argument("command", nargs=argparse.REMAINDER)

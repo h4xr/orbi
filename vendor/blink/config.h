@@ -24,7 +24,7 @@
 // #define HAVE_PIPE2
 // #define HAVE_WAIT4
 #define HAVE_SYSCTL
-// #define HAVE_INT128
+#define HAVE_INT128
 #define HAVE_SA_LEN
 #define HAVE_PREADV
 #define HAVE_MKFIFO

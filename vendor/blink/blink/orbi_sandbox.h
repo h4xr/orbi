@@ -12,5 +12,6 @@ extern bool g_orbi_chaos;
 
 void OrbiInitLimitsFromEnv(void);
 void OrbiEnterSandboxIfConfigured(const char *rootfs_prefix);
+void OrbiChaosPoint(void);
 
 #endif /* BLINK_ORBI_SANDBOX_H_ */
