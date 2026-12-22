@@ -1,0 +1,854 @@
+#!/usr/bin/env python3
+"""
+orbi — Non-Virtualized, Rosetta-Free, XNU-Sandboxed Container CLI for Linux (x86_64) & Windows (PE32+) Apps on macOS
+"""
+import argparse
+import ctypes
+import hashlib
+import json
+import os
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BIN_LINUX = os.path.join(ROOT, "bin", "orbi-linux-x86_64")
+BIN_LINUX_ARM64 = os.path.join(ROOT, "bin", "orbi-linux-arm64")
+BIN_LINUX_I386 = os.path.join(ROOT, "bin", "orbi-linux-i386")
+BIN_WIN64 = os.path.join(ROOT, "bin", "orbi-win64")
+BIN_WIN_ARM64 = os.path.join(ROOT, "bin", "orbi-win-arm64")
+BIN_WIN32 = os.path.join(ROOT, "bin", "orbi-win32")
+BIN_AOT = os.path.join(ROOT, "bin", "orbi-aot")
+DAEMON_PY = os.path.join(ROOT, "src", "docker_sock_daemon.py")
+AOT_CACHE_DIR = os.path.join(ROOT, "aot-cache")
+IMAGES_DIR = os.path.join(ROOT, "images")
+CTRS_DIR = os.path.join(ROOT, "containers")
+
+libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+
+def apfs_clone(src: str, dst: str):
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    t0 = time.perf_counter()
+    rc = libc.clonefile(src.encode(), dst.encode(), 0)
+    if rc != 0:
+        shutil.copytree(src, dst, symlinks=True)
+    return (time.perf_counter() - t0) * 1000.0
+
+def meta_path(name: str) -> str:
+    return os.path.join(CTRS_DIR, f".{name}.json")
+
+def rootfs_path(name: str) -> str:
+    return os.path.join(CTRS_DIR, name)
+
+def load_meta(name: str):
+    p = meta_path(name)
+    if not os.path.exists(p):
+        return None
+    return json.load(open(p))
+
+def save_meta(name: str, data: dict):
+    os.makedirs(CTRS_DIR, exist_ok=True)
+    json.dump(data, open(meta_path(name), "w"), indent=2)
+
+def pid_alive(pid: int) -> bool:
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+def detect_os_and_arch(rootfs_or_image: str):
+    """Auto-detects ('windows', 'x86_64'), ('linux', 'arm64'), or ('linux', 'x86_64') from ELF/PE headers."""
+    p = rootfs_or_image
+    if not os.path.isdir(p):
+        cand = os.path.join(IMAGES_DIR, rootfs_or_image)
+        if os.path.isdir(cand):
+            p = cand
+        elif "win" in rootfs_or_image.lower():
+            return ("windows", "x86_64")
+        elif "arm64" in rootfs_or_image.lower() or "aarch64" in rootfs_or_image.lower():
+            return ("linux", "arm64")
+        else:
+            return ("linux", "x86_64")
+
+    if os.path.isdir(os.path.join(p, "bin")):
+        for fn in os.listdir(os.path.join(p, "bin")):
+            if fn.lower().endswith(".exe"):
+                try:
+                    raw = open(os.path.join(p, "bin", fn), "rb").read(512)
+                    if raw[:2] == b"MZ":
+                        pe_off = struct.unpack_from("<I", raw, 0x3c)[0]
+                        mach = struct.unpack_from("<H", raw, pe_off + 4)[0]
+                        if mach == 0xAA64:
+                            return ("windows", "arm64")
+                        if mach == 0x014c:
+                            return ("windows", "386")
+                except Exception:
+                    pass
+                return ("windows", "x86_64")
+
+    for probe in ("bin/sh", "bin/busybox", "bin/bash", "usr/bin/bash", "usr/bin/env", "usr/bin/redis-server"):
+        fp = os.path.join(p, probe)
+        if os.path.exists(fp):
+            try:
+                hdr = open(os.path.realpath(fp), "rb").read(20)
+                if len(hdr) >= 20 and hdr[:4] == b"\x7fELF":
+                    e_machine = struct.unpack_from("<H", hdr, 18)[0]
+                    if e_machine == 183:
+                        return ("linux", "arm64")
+                    if e_machine == 3:
+                        return ("linux", "386")
+                    return ("linux", "x86_64")
+            except Exception:
+                pass
+
+    if "win" in os.path.basename(p).lower():
+        return ("windows", "x86_64")
+    return ("linux", "x86_64")
+
+def detect_os(image_name: str) -> str:
+    return detect_os_and_arch(image_name)[0]
+
+def resolve_guest_cmd_host_path(rfs: str, cmd_args, vol_specs=None):
+    if not rfs or not cmd_args:
+        return None
+    c0 = cmd_args[0]
+    for spec in (vol_specs or []):
+        parts = spec.split(":")
+        if len(parts) >= 2:
+            hp = os.path.realpath(os.path.expanduser(parts[0]))
+            gp = parts[1] if parts[1].startswith("/") else ("/" + parts[1])
+            if c0 == gp and os.path.isfile(hp):
+                return hp
+            if c0.startswith(gp + "/") and os.path.isdir(hp):
+                cand = os.path.join(hp, c0[len(gp)+1:])
+                if os.path.isfile(cand):
+                    return cand
+    if os.path.isfile(c0):
+        return c0
+    if c0.startswith("C:\\") or c0.startswith("c:\\"):
+        rel = c0[3:].replace("\\", "/")
+        p = os.path.join(rfs, rel)
+        return p if os.path.isfile(p) else None
+    if c0.startswith("/"):
+        p = os.path.join(rfs, c0.lstrip("/"))
+        return os.path.realpath(p) if os.path.exists(p) else None
+    for sub in ("usr/local/bin", "usr/bin", "bin"):
+        p = os.path.join(rfs, sub, c0)
+        if os.path.exists(p):
+            return os.path.realpath(p)
+    return None
+
+def select_runtime(os_kind: str, arch: str, rfs: str = "", cmd_args=None) -> str:
+    target_fp = resolve_guest_cmd_host_path(rfs, cmd_args)
+    if target_fp and os.path.isfile(target_fp):
+        try:
+            raw = open(target_fp, "rb").read(512)
+            if raw[:2] == b"MZ" and len(raw) >= 0x40:
+                pe_off = struct.unpack_from("<I", raw, 0x3c)[0]
+                if pe_off + 6 <= len(raw) and raw[pe_off:pe_off+4] == b"PE\x00\x00":
+                    mach = struct.unpack_from("<H", raw, pe_off + 4)[0]
+                    if mach == 0xAA64 and os.path.exists(BIN_WIN_ARM64):
+                        return BIN_WIN_ARM64
+                    if mach == 0x014c and os.path.exists(BIN_WIN32):
+                        return BIN_WIN32
+                    return BIN_WIN64
+            if len(raw) >= 20 and raw[:4] == b"\x7fELF":
+                em = struct.unpack_from("<H", raw, 18)[0]
+                if em == 183 and os.path.exists(BIN_LINUX_ARM64):
+                    return BIN_LINUX_ARM64
+                if em == 3 and os.path.exists(BIN_LINUX_I386):
+                    return BIN_LINUX_I386
+                return BIN_LINUX
+        except Exception:
+            pass
+
+    if os_kind == "windows":
+        if arch == "arm64" and os.path.exists(BIN_WIN_ARM64):
+            return BIN_WIN_ARM64
+        if arch == "386" and os.path.exists(BIN_WIN32):
+            return BIN_WIN32
+        return BIN_WIN64
+    if arch == "arm64" and os.path.exists(BIN_LINUX_ARM64):
+        return BIN_LINUX_ARM64
+    if arch == "386" and os.path.exists(BIN_LINUX_I386):
+        return BIN_LINUX_I386
+    return BIN_LINUX
+
+def lookup_aot_dylib(rfs: str, cmd_args, disable_aot: bool = False, vol_specs=None):
+    if disable_aot:
+        return None
+    fp = resolve_guest_cmd_host_path(rfs, cmd_args, vol_specs)
+    if not fp or not os.path.isfile(fp):
+        return None
+    try:
+        data = open(fp, "rb").read()
+        if len(data) < 64 or data[:4] != b"\x7fELF":
+            return None
+        sha = hashlib.sha256(data).hexdigest()
+        cand = os.path.join(AOT_CACHE_DIR, f"{sha}.dylib")
+        return cand if os.path.isfile(cand) else None
+    except Exception:
+        return None
+
+def parse_mem_mb(val):
+    if val is None:
+        return None
+    s = str(val).strip().lower()
+    if s.endswith("mb"):
+        s = s[:-2]
+    elif s.endswith("m"):
+        s = s[:-1]
+    elif s.endswith("gb"):
+        return int(float(s[:-2]) * 1024)
+    elif s.endswith("g"):
+        return int(float(s[:-1]) * 1024)
+    elif s.endswith("kb"):
+        return max(1, int(float(s[:-2]) / 1024))
+    elif s.endswith("k"):
+        return max(1, int(float(s[:-1]) / 1024))
+    return int(float(s))
+
+def pgids_path(name: str) -> str:
+    return os.path.join(CTRS_DIR, f".{name}.pgids.json")
+
+def record_pgid(name: str, pgid: int):
+    p = pgids_path(name)
+    pgids = []
+    if os.path.exists(p):
+        try:
+            pgids = json.load(open(p))
+        except Exception:
+            pgids = []
+    pgids = [g for g in pgids if pid_alive(g)]
+    if pgid not in pgids:
+        pgids.append(pgid)
+    json.dump(pgids, open(p, "w"))
+
+def remove_pgid(name: str, pgid: int):
+    p = pgids_path(name)
+    if not os.path.exists(p):
+        return
+    try:
+        pgids = [g for g in json.load(open(p)) if g != pgid and pid_alive(g)]
+        json.dump(pgids, open(p, "w"))
+    except Exception:
+        pass
+
+def kill_pgid_tree(pgid: int):
+    if not pgid or pgid <= 0:
+        return
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError:
+        try:
+            os.kill(pgid, signal.SIGTERM)
+        except OSError:
+            return
+    for _ in range(15):
+        try:
+            os.killpg(pgid, 0)
+            time.sleep(0.02)
+        except OSError:
+            return
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        try:
+            os.kill(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+
+def kill_all_for_container(name: str, rfs: str, main_pid=None):
+    targets = set()
+    if main_pid:
+        targets.add(int(main_pid))
+    p = pgids_path(name)
+    if os.path.exists(p):
+        try:
+            for g in json.load(open(p)):
+                targets.add(int(g))
+        except Exception:
+            pass
+    for g in targets:
+        kill_pgid_tree(g)
+
+    # Belt-and-suspenders sweep for any process referencing this container rootfs
+    real_rfs = os.path.realpath(rfs) if os.path.exists(rfs) else rfs
+    for needle in {rfs, real_rfs}:
+        if not needle:
+            continue
+        try:
+            out = subprocess.check_output(["ps", "-axo", "pid=,pgid=,command="], text=True)
+            for line in out.splitlines():
+                parts = line.strip().split(None, 2)
+                if len(parts) < 3:
+                    continue
+                pid_i, pgid_i, cmd_s = int(parts[0]), int(parts[1]), parts[2]
+                if pid_i == os.getpid():
+                    continue
+                if f"-C {needle}" in cmd_s:
+                    kill_pgid_tree(pgid_i)
+                    try:
+                        os.kill(pid_i, signal.SIGKILL)
+                    except OSError:
+                        pass
+        except Exception:
+            pass
+    if os.path.exists(p):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+def parse_env_list(env_list):
+    out = {}
+    for item in (env_list or []):
+        if "=" in item:
+            k, v = item.split("=", 1)
+            out[k] = v
+        elif item in os.environ:
+            out[item] = os.environ[item]
+    return out
+
+def prepare_volumes(rfs: str, vol_specs):
+    """
+    Parses `-v host:guest[:ro|:rw]` (default `:ro`!).
+    Directories are mounted via VFS + Seatbelt; single files are cloned into rootfs.
+    Returns newline-delimited `real_host|guest|mode` string for ORBI_VOLUMES.
+    """
+    entries = []
+    for spec in (vol_specs or []):
+        parts = spec.split(":")
+        if len(parts) < 2:
+            sys.exit(f"[orbi] invalid volume spec '{spec}' (expected host:guest[:ro|:rw])")
+        hpath = os.path.realpath(os.path.expanduser(parts[0]))
+        gpath = parts[1]
+        mode = parts[2].lower() if len(parts) >= 3 else "ro"
+        if mode not in ("ro", "rw"):
+            sys.exit(f"[orbi] invalid volume mode '{mode}' in '{spec}' (use ro or rw)")
+        if not os.path.exists(hpath):
+            sys.exit(f"[orbi] volume host path does not exist: {parts[0]}")
+        if not gpath.startswith("/"):
+            gpath = "/" + gpath
+
+        if os.path.isdir(hpath):
+            entries.append(f"{hpath}|{gpath}|{mode}")
+        else:
+            # Single-file mount: APFS clonefile into container rootfs
+            dst = os.path.join(rfs, gpath.lstrip("/"))
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if os.path.lexists(dst):
+                os.unlink(dst)
+            if libc.clonefile(hpath.encode(), dst.encode(), 0) != 0:
+                shutil.copy2(hpath, dst)
+            if mode == "ro":
+                os.chmod(dst, 0o444)
+    return "\n".join(entries)
+
+def build_env(os_kind="linux", port=None, mem_mb=None, allow_net=False,
+              extra_env=None, volumes_str="", workdir=None, chaos=False,
+              gpu=False, broker=False, aot_dylib=None):
+    # Clean isolated environment (Docker-style: zero host secret/HOME leakage!)
+    if os_kind == "windows":
+        env = {
+            "PATH": "C:\\Windows\\System32;C:\\bin",
+            "USERPROFILE": "C:\\Users\\Container",
+            "HOME": "C:\\Users\\Container",
+            "TEMP": "C:\\Temp",
+            "TMP": "C:\\Temp",
+        }
+    else:
+        env = {
+            "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "HOME": "/root",
+            "USER": "root",
+            "LOGNAME": "root",
+            "LANG": "C.UTF-8",
+            "TERM": os.environ.get("TERM", "xterm-256color"),
+        }
+    if extra_env:
+        env.update(extra_env)
+
+    env["ORBI_SANDBOX"] = "1"
+    if port:
+        env["ORBI_PORT"] = str(port)
+    if mem_mb:
+        env["ORBI_MEM_MB"] = str(mem_mb)
+    if allow_net:
+        env["ORBI_ALLOW_NET"] = "1"
+    if volumes_str:
+        env["ORBI_VOLUMES"] = volumes_str
+    if workdir:
+        env["ORBI_WORKDIR"] = workdir
+    if chaos:
+        env["ORBI_CHAOS"] = "1"
+    if gpu:
+        env["ORBI_GPU"] = "1"
+    if broker:
+        env["ORBI_BROKER"] = "1"
+    if aot_dylib:
+        env["ORBI_AOT_DYLIB"] = aot_dylib
+    return env
+
+def run_supervised(name: str, full_cmd: list, env: dict) -> int:
+    proc = subprocess.Popen(full_cmd, env=env, start_new_session=True)
+    pgid = proc.pid
+    record_pgid(name, pgid)
+
+    def _on_term(signum, _frame):
+        kill_pgid_tree(pgid)
+        remove_pgid(name, pgid)
+        sys.exit(128 + signum)
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, _on_term)
+
+    try:
+        rc = proc.wait()
+    finally:
+        kill_pgid_tree(pgid)
+        remove_pgid(name, pgid)
+
+    return (128 + (-rc)) if rc < 0 else rc
+
+def cmd_images(_args):
+    print(f"{'IMAGE':<22} {'GUEST OS / ISA':<26} {'ENGINE':<18} {'PATH'}")
+    if not os.path.isdir(IMAGES_DIR):
+        return
+    for name in sorted(os.listdir(IMAGES_DIR)):
+        full = os.path.join(IMAGES_DIR, name)
+        if not os.path.isdir(full):
+            continue
+        os_k, arch = detect_os_and_arch(full)
+        if os_k == "windows":
+            if arch == "arm64":
+                kind, eng = "Windows arm64 (PE32+)", "HVF X18-TEB"
+            elif arch == "386":
+                kind, eng = "Windows 386 (PE32)", "Blink 32b + Win32"
+            else:
+                kind, eng = "Windows x86_64 (PE32+)", "MAP_JIT + Win64"
+        elif arch == "arm64":
+            kind, eng = "Linux arm64 (ELF64)", "HVF 4KB Ring"
+        elif arch == "386":
+            kind, eng = "Linux 386 (ELF32)", "Blink 32b Ring"
+        else:
+            kind, eng = "Linux x86_64 (ELF64)", "AOT + Blink JIT"
+        print(f"{name:<22} {kind:<26} {eng:<18} {full}")
+
+def cmd_pull(args):
+    """Pulls multi-arch OCI / Docker v2 images directly from Docker Hub without Docker."""
+    ref = args.image
+    tag = "latest"
+    if ":" in ref:
+        ref, tag = ref.rsplit(":", 1)
+    repo = ref if "/" in ref else f"library/{ref}"
+    plat_parts = (args.platform or "linux/arm64").split("/")
+    want_os = plat_parts[0]
+    want_arch = plat_parts[1] if len(plat_parts) > 1 else "arm64"
+    local_name = args.name or f"{ref.split('/')[-1]}-{want_arch}"
+    dst = os.path.join(IMAGES_DIR, local_name)
+    if os.path.exists(dst):
+        if not args.force:
+            sys.exit(f"[orbi] image '{local_name}' already exists (pass --force to overwrite)")
+        shutil.rmtree(dst)
+
+    print(f"[orbi] Pulling {repo}:{tag} ({want_os}/{want_arch}) from Docker Hub OCI registry...")
+    t0 = time.perf_counter()
+    tok_url = f"https://auth.docker.io/token?service=registry.docker.io&scope=repository:{repo}:pull"
+    token = json.loads(urllib.request.urlopen(tok_url, timeout=15).read().decode())["token"]
+
+    accept_hdr = ", ".join([
+        "application/vnd.oci.image.index.v1+json",
+        "application/vnd.docker.distribution.manifest.list.v2+json",
+        "application/vnd.oci.image.manifest.v1+json",
+        "application/vnd.docker.distribution.manifest.v2+json",
+    ])
+    req = urllib.request.Request(
+        f"https://registry-1.docker.io/v2/{repo}/manifests/{tag}",
+        headers={"Authorization": f"Bearer {token}", "Accept": accept_hdr}
+    )
+    manifest = json.loads(urllib.request.urlopen(req, timeout=20).read().decode())
+
+    if "manifests" in manifest:
+        chosen_digest = None
+        for m in manifest["manifests"]:
+            pl = m.get("platform", {})
+            if pl.get("os") == want_os and pl.get("architecture") == want_arch:
+                chosen_digest = m["digest"]
+                break
+        if not chosen_digest:
+            sys.exit(f"[orbi] platform {want_os}/{want_arch} not found in {repo}:{tag}")
+        req2 = urllib.request.Request(
+            f"https://registry-1.docker.io/v2/{repo}/manifests/{chosen_digest}",
+            headers={"Authorization": f"Bearer {token}", "Accept": accept_hdr}
+        )
+        manifest = json.loads(urllib.request.urlopen(req2, timeout=20).read().decode())
+
+    os.makedirs(dst, exist_ok=True)
+    layers = manifest.get("layers", [])
+    with tempfile.TemporaryDirectory() as td:
+        for idx, layer in enumerate(layers, 1):
+            digest = layer["digest"]
+            lpath = os.path.join(td, f"layer_{idx}.tar.gz")
+            b_req = urllib.request.Request(
+                f"https://registry-1.docker.io/v2/{repo}/blobs/{digest}",
+                headers={"Authorization": f"Bearer {token}"}
+            )
+            with urllib.request.urlopen(b_req, timeout=60) as resp, open(lpath, "wb") as out_f:
+                shutil.copyfileobj(resp, out_f)
+
+            unpacked = os.path.join(td, f"u_{idx}")
+            os.makedirs(unpacked, exist_ok=True)
+            subprocess.run(["/usr/bin/tar", "-xf", lpath, "-C", unpacked], check=True)
+
+            # Merge OCI layer respecting usrmerge symlinks & .wh. whiteout markers
+            for dirpath, dirnames, filenames in os.walk(unpacked, followlinks=False):
+                rel = os.path.relpath(dirpath, unpacked)
+                dst_dir = dst if rel == "." else os.path.join(dst, rel)
+                if not os.path.exists(dst_dir):
+                    os.makedirs(dst_dir, exist_ok=True)
+                real_dst = os.path.realpath(dst_dir)
+                os.makedirs(real_dst, exist_ok=True)
+
+                for d in list(dirnames):
+                    src_d = os.path.join(dirpath, d)
+                    if os.path.islink(src_d):
+                        dirnames.remove(d)
+                        dd = os.path.join(real_dst, d)
+                        if os.path.lexists(dd):
+                            if not os.path.isdir(dd) or os.path.islink(dd):
+                                os.unlink(dd)
+                                os.symlink(os.readlink(src_d), dd)
+                        else:
+                            os.symlink(os.readlink(src_d), dd)
+
+                for fn_item in filenames:
+                    if fn_item.startswith(".wh."):
+                        target_rm = os.path.join(real_dst, fn_item[4:])
+                        shutil.rmtree(target_rm, ignore_errors=True) if os.path.isdir(target_rm) else (os.unlink(target_rm) if os.path.lexists(target_rm) else None)
+                        continue
+                    sf = os.path.join(dirpath, fn_item)
+                    df = os.path.join(real_dst, fn_item)
+                    if os.path.lexists(df):
+                        os.unlink(df)
+                    if os.path.islink(sf):
+                        os.symlink(os.readlink(sf), df)
+                    else:
+                        shutil.copy2(sf, df)
+
+    os.makedirs(os.path.join(dst, "tmp"), exist_ok=True)
+    os.chmod(os.path.join(dst, "tmp"), 0o1777)
+    dt = (time.perf_counter() - t0) * 1000.0
+    print(f"[orbi] Pulled {len(layers)} OCI layer(s) -> image '{local_name}' ({want_os}/{want_arch}) in {dt:.0f} ms")
+    if getattr(args, "aot", False) and want_arch in ("amd64", "x86_64"):
+        subprocess.run([sys.executable, BIN_AOT, dst], check=False)
+
+def cmd_import(args):
+    tarball = os.path.abspath(os.path.expanduser(args.tarball))
+    if not os.path.isfile(tarball):
+        sys.exit(f"[orbi] error: tarball not found: {tarball}")
+    dst = os.path.join(IMAGES_DIR, args.name)
+    if os.path.exists(dst):
+        if not args.force:
+            sys.exit(f"[orbi] error: image '{args.name}' already exists (pass --force to overwrite)")
+        shutil.rmtree(dst)
+    os.makedirs(dst, exist_ok=True)
+    t0 = time.perf_counter()
+    subprocess.run(["/usr/bin/tar", "-xf", tarball, "-C", dst], check=True)
+    os.makedirs(os.path.join(dst, "tmp"), exist_ok=True)
+    os.chmod(os.path.join(dst, "tmp"), 0o1777)
+    dt = (time.perf_counter() - t0) * 1000.0
+    print(f"[orbi] Imported rootfs '{args.name}' from {tarball} in {dt:.1f} ms -> {dst}")
+
+def ensure_container(name: str, image: str, port=None, mem_mb=None,
+                     extra_env=None, volumes=None, workdir=None):
+    rfs = rootfs_path(name)
+    m = load_meta(name)
+    if m and os.path.isdir(rfs):
+        if port:
+            m["port"] = port
+        if mem_mb:
+            m["mem_mb"] = mem_mb
+        if extra_env:
+            m.setdefault("env", {}).update(extra_env)
+        if volumes:
+            m["volumes"] = list(volumes)
+        if workdir:
+            m["workdir"] = workdir
+        save_meta(name, m)
+        return m
+    img_dir = os.path.join(IMAGES_DIR, image)
+    if not os.path.isdir(img_dir):
+        sys.exit(f"[orbi] error: image '{image}' not found in {IMAGES_DIR}")
+    if os.path.exists(rfs):
+        shutil.rmtree(rfs)
+    ms = apfs_clone(img_dir, rfs)
+    os_kind, arch = detect_os_and_arch(img_dir)
+    m = {
+        "name": name,
+        "image": image,
+        "os": os_kind,
+        "arch": arch,
+        "rootfs": rfs,
+        "clone_ms": round(ms, 3),
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "pid": None,
+        "port": port,
+        "mem_mb": mem_mb,
+        "env": extra_env or {},
+        "volumes": list(volumes or []),
+        "workdir": workdir,
+        "cmd": None,
+    }
+    save_meta(name, m)
+    return m
+
+def cmd_create(args):
+    m = ensure_container(
+        args.name, args.image, args.port, parse_mem_mb(args.mem),
+        parse_env_list(args.env), args.volume, args.workdir
+    )
+    print(f"[orbi] Created {m['os']} container '{args.name}' via APFS clonefile() in {m['clone_ms']:.2f} ms -> {m['rootfs']}")
+
+def cmd_run(args):
+    name = args.name or f"{args.image}-{int(time.time() * 1000)}"
+    m = ensure_container(
+        name, args.image, args.port, parse_mem_mb(args.mem),
+        parse_env_list(args.env), args.volume, args.workdir
+    )
+    arch = m.get("arch") or detect_os_and_arch(m["rootfs"])[1]
+    runtime = select_runtime(m["os"], arch, m["rootfs"], args.command)
+    aot_dylib = lookup_aot_dylib(m["rootfs"], args.command, getattr(args, "no_aot", False), m.get("volumes")) if runtime == BIN_LINUX else None
+    vols_str = prepare_volumes(m["rootfs"], m.get("volumes"))
+    full_cmd = [runtime, "-C", m["rootfs"]] + args.command
+    env = build_env(
+        m["os"], m.get("port"), m.get("mem_mb"), args.allow_net,
+        m.get("env"), vols_str, m.get("workdir"), getattr(args, "chaos", False),
+        getattr(args, "gpu", False), getattr(args, "broker", False), aot_dylib
+    )
+
+    if args.detach:
+        log_file = os.path.join(CTRS_DIR, f".{name}.log")
+        lf = open(log_file, "ab")
+        proc = subprocess.Popen(
+            full_cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        m["pid"] = proc.pid
+        m["cmd"] = " ".join(args.command)
+        m["log"] = log_file
+        save_meta(name, m)
+        record_pgid(name, proc.pid)
+        print(f"[orbi] Started detached {m['os']} container '{name}' (PID/PGID {proc.pid}, clone={m['clone_ms']:.2f}ms, Seatbelt=enforced)")
+        return
+
+    m["cmd"] = " ".join(args.command)
+    save_meta(name, m)
+    rc = run_supervised(name, full_cmd, env)
+    if args.rm:
+        for ext in (".json", ".log", ".pgids.json"):
+            p = os.path.join(CTRS_DIR, f".{name}{ext}")
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+        if os.path.exists(m["rootfs"]):
+            trash = os.path.join(CTRS_DIR, f".trash-{name}-{os.getpid()}")
+            try:
+                os.rename(m["rootfs"], trash)
+                subprocess.Popen(
+                    ["/bin/rm", "-rf", trash],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            except OSError:
+                shutil.rmtree(m["rootfs"], ignore_errors=True)
+    sys.exit(rc)
+
+def cmd_exec(args):
+    m = load_meta(args.name)
+    if not m:
+        sys.exit(f"[orbi] error: container '{args.name}' not found")
+    arch = m.get("arch") or detect_os_and_arch(m["rootfs"])[1]
+    runtime = select_runtime(m["os"], arch, m["rootfs"], args.command)
+    vols = list(m.get("volumes") or []) + list(args.volume or [])
+    aot_dylib = lookup_aot_dylib(m["rootfs"], args.command, getattr(args, "no_aot", False), vols) if runtime == BIN_LINUX else None
+    mem_mb = parse_mem_mb(args.mem) if getattr(args, "mem", None) else m.get("mem_mb")
+    merged_env = dict(m.get("env") or {})
+    merged_env.update(parse_env_list(args.env))
+    vols_str = prepare_volumes(m["rootfs"], vols)
+    wdir = args.workdir or m.get("workdir")
+    env = build_env(
+        m["os"], m.get("port"), mem_mb, args.allow_net, merged_env, vols_str, wdir,
+        getattr(args, "chaos", False), getattr(args, "gpu", False),
+        getattr(args, "broker", False), aot_dylib
+    )
+    rc = run_supervised(args.name, [runtime, "-C", m["rootfs"]] + args.command, env)
+    sys.exit(rc)
+
+def cmd_ps(_args):
+    print(f"{'CONTAINER':<20} {'IMAGE':<15} {'OS/ISA':<14} {'STATUS':<12} {'HOST PID':<10} {'PORT':<8} {'RSS(MB)':<9} {'ISOLATION'}")
+    if not os.path.isdir(CTRS_DIR):
+        return
+    for fn in sorted(os.listdir(CTRS_DIR)):
+        if not (fn.startswith(".") and fn.endswith(".json") and not fn.endswith(".pgids.json")):
+            continue
+        m = json.load(open(os.path.join(CTRS_DIR, fn)))
+        pid = m.get("pid")
+        alive = pid_alive(pid)
+        status = "running" if alive else "stopped"
+        rss_mb = "-"
+        if alive:
+            try:
+                out = subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)], text=True).strip()
+                if out:
+                    rss_mb = f"{int(out)/1024.0:.1f}"
+            except Exception:
+                pass
+        arch = m.get("arch") or detect_os_and_arch(m["rootfs"])[1]
+        if m["os"] == "windows":
+            isa, iso = "win64/pe32+", "Seatbelt+APFS-CoW"
+        elif arch == "arm64":
+            isa, iso = "linux/arm64", "HVF-Stage2+Seatbelt"
+        else:
+            isa, iso = "linux/x86_64", "Seatbelt+APFS-CoW"
+        port_s = str(m.get("port") or "-")
+        pid_s = str(pid) if alive else "-"
+        print(f"{m['name']:<20} {m['image']:<15} {isa:<14} {status:<12} {pid_s:<10} {port_s:<8} {rss_mb:<9} {iso}")
+
+def cmd_stop(args):
+    m = load_meta(args.name)
+    if not m:
+        sys.exit(f"[orbi] error: container '{args.name}' not found")
+    kill_all_for_container(args.name, m["rootfs"], m.get("pid"))
+    m["pid"] = None
+    save_meta(args.name, m)
+    print(f"[orbi] Stopped all processes for container '{args.name}'")
+
+def cmd_rm(args):
+    m = load_meta(args.name)
+    rfs = m["rootfs"] if m else rootfs_path(args.name)
+    kill_all_for_container(args.name, rfs, m.get("pid") if m else None)
+    shutil.rmtree(rfs, ignore_errors=True)
+    for ext in (".json", ".log", ".pgids.json"):
+        p = os.path.join(CTRS_DIR, f".{args.name}{ext}")
+        if os.path.exists(p):
+            os.remove(p)
+    print(f"[orbi] Removed container '{args.name}'")
+
+def add_common_container_flags(sp):
+    sp.add_argument("-p", "--port", type=int)
+    sp.add_argument("--mem", "--memory", dest="mem")
+    sp.add_argument("-e", "--env", action="append", default=[], help="Set guest env KEY=VAL (or forward KEY)")
+    sp.add_argument("-v", "--volume", action="append", default=[], help="Mount host:guest[:ro|:rw] (default ro)")
+    sp.add_argument("-w", "--workdir", help="Guest working directory")
+
+def cmd_aot(args):
+    target = args.target
+    img_cand = os.path.join(IMAGES_DIR, target)
+    if os.path.isdir(img_cand):
+        target = img_cand
+    cmd = [sys.executable, BIN_AOT] + (["--force"] if args.force else []) + [target]
+    sys.exit(subprocess.call(cmd))
+
+def cmd_daemon(args):
+    cmd = [sys.executable, DAEMON_PY] + ([args.socket] if args.socket else [])
+    os.execv(sys.executable, cmd)
+
+def main():
+    p = argparse.ArgumentParser(prog="orbi", description="Zero-VM, Zero-Rosetta Multi-Arch Container Runtime for Apple Silicon")
+    sub = p.add_subparsers(dest="subcmd", required=True)
+
+    s_img = sub.add_parser("images", help="List available Linux & Windows base images")
+    s_img.set_defaults(func=cmd_images)
+
+    s_pull = sub.add_parser("pull", help="Pull multi-arch OCI image directly from Docker Hub")
+    s_pull.add_argument("image", help="Image reference (e.g. alpine:latest, redis:alpine, ubuntu:24.04)")
+    s_pull.add_argument("--platform", default="linux/arm64", help="Target platform (linux/arm64, linux/amd64, linux/386)")
+    s_pull.add_argument("--aot", action="store_true", help="Pre-compile x86_64 binaries to native arm64 LLVM .dylib cache")
+    s_pull.add_argument("--name", help="Local image name")
+    s_pull.add_argument("-f", "--force", action="store_true")
+    s_pull.set_defaults(func=cmd_pull)
+
+    s_aot = sub.add_parser("aot", help="Ahead-of-time lift x86_64 ELF or image into content-addressed arm64 .dylib cache")
+    s_aot.add_argument("target", help="Image name, rootfs directory, or x86_64 ELF binary")
+    s_aot.add_argument("-f", "--force", action="store_true")
+    s_aot.set_defaults(func=cmd_aot)
+
+    s_dm = sub.add_parser("daemon", help="Serve Drop-In Docker Engine REST API over Unix socket")
+    s_dm.add_argument("--socket", default=os.path.join(ROOT, "run", "docker.sock"))
+    s_dm.set_defaults(func=cmd_daemon)
+
+    s_imp = sub.add_parser("import", help="Import a rootfs tarball (.tar/.tar.gz/.tar.xz) as a base image")
+    s_imp.add_argument("tarball")
+    s_imp.add_argument("name")
+    s_imp.add_argument("-f", "--force", action="store_true")
+    s_imp.set_defaults(func=cmd_import)
+
+    s_cr = sub.add_parser("create", help="Create an APFS CoW container")
+    s_cr.add_argument("name")
+    s_cr.add_argument("--image", required=True)
+    add_common_container_flags(s_cr)
+    s_cr.set_defaults(func=cmd_create)
+
+    s_run = sub.add_parser("run", help="Create and run a sandboxed Linux or Windows container")
+    s_run.add_argument("--name")
+    s_run.add_argument("-d", "--detach", action="store_true")
+    s_run.add_argument("--rm", action="store_true")
+    s_run.add_argument("--allow-net", action="store_true")
+    s_run.add_argument("--gpu", action="store_true", help="Expose zero-copy Apple Metal GPU (/dev/orbi-metal)")
+    s_run.add_argument("--broker", action="store_true", help="Enable Chromium-style two-process SCM_RIGHTS VFS broker")
+    s_run.add_argument("--no-aot", action="store_true", help="Disable AOT .dylib cache for x86_64 comparison")
+    s_run.add_argument("--chaos", action="store_true", help="Enable randomized atomic interleaving for race reproduction")
+    add_common_container_flags(s_run)
+    s_run.add_argument("image")
+    s_run.add_argument("command", nargs=argparse.REMAINDER)
+    s_run.set_defaults(func=cmd_run)
+
+    s_ex = sub.add_parser("exec", help="Execute a command inside an existing sandboxed container")
+    s_ex.add_argument("--mem", "--memory", dest="mem")
+    s_ex.add_argument("-e", "--env", action="append", default=[])
+    s_ex.add_argument("-v", "--volume", action="append", default=[])
+    s_ex.add_argument("-w", "--workdir")
+    s_ex.add_argument("--allow-net", action="store_true")
+    s_ex.add_argument("--gpu", action="store_true")
+    s_ex.add_argument("--broker", action="store_true")
+    s_ex.add_argument("--no-aot", action="store_true")
+    s_ex.add_argument("--chaos", action="store_true", help="Enable randomized atomic interleaving for race reproduction")
+    s_ex.add_argument("name")
+    s_ex.add_argument("command", nargs=argparse.REMAINDER)
+    s_ex.set_defaults(func=cmd_exec)
+
+    s_ps = sub.add_parser("ps", help="List containers and runtime health")
+    s_ps.set_defaults(func=cmd_ps)
+
+    s_st = sub.add_parser("stop", help="Stop a running container and all exec process groups")
+    s_st.add_argument("name")
+    s_st.set_defaults(func=cmd_stop)
+
+    s_rm = sub.add_parser("rm", help="Remove a container and its CoW rootfs")
+    s_rm.add_argument("name")
+    s_rm.set_defaults(func=cmd_rm)
+
+    args = p.parse_args()
+    if hasattr(args, "command") and args.command and args.command[0] == "--":
+        args.command = args.command[1:]
+    args.func(args)
+
+if __name__ == "__main__":
+    main()

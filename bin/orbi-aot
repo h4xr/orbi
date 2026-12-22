@@ -1,0 +1,617 @@
+#!/usr/bin/env python3
+"""
+Orbi Pull-Time Multi-Core x86_64 -> Apple Silicon ARM64 LLVM AOT Lifter
+  - Hashes x86_64 ELF64 binaries by SHA-256 into content-addressed `./aot-cache/<sha256>.dylib`
+  - Disassembles `.text` via Apple LLVM `objdump`, lifts pure/leaf SysV x86_64 functions
+    (64/32/16/8-bit GPRs, memory loads/stores, arithmetic/bitwise/shifts/rotates/mul,
+     cmovcc/setcc/jcc control-flow graphs) into SSA-friendly C basic blocks
+  - Compiles across M4 cores with `/usr/bin/clang -O3 -arch arm64 -shared` (performing full
+    LLVM register allocation, dead-EFLAGS elimination, loop unrolling, and NEON vectorization)
+  - Runtime `orbi-linux-x86_64` maps `<sha256>.dylib` MAP_SHARED with 0 ms warmup,
+    falling back seamlessly to Blink Tier-1 MAP_JIT for dynamic/syscall functions.
+"""
+import hashlib
+import os
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+AOT_CACHE_DIR = os.path.join(ROOT, "aot-cache")
+
+GPR64 = {
+    "rax": "rax", "rbx": "rbx", "rcx": "rcx", "rdx": "rdx",
+    "rsi": "rsi", "rdi": "rdi", "rbp": "rbp", "rsp": "rsp",
+    "r8": "r8", "r9": "r9", "r10": "r10", "r11": "r11",
+    "r12": "r12", "r13": "r13", "r14": "r14", "r15": "r15",
+}
+GPR32 = {
+    "eax": "rax", "ebx": "rbx", "ecx": "rcx", "edx": "rdx",
+    "esi": "rsi", "edi": "rdi", "ebp": "rbp", "esp": "rsp",
+    "r8d": "r8", "r9d": "r9", "r10d": "r10", "r11d": "r11",
+    "r12d": "r12", "r13d": "r13", "r14d": "r14", "r15d": "r15",
+}
+GPR8L = {
+    "al": "rax", "bl": "rbx", "cl": "rcx", "dl": "rdx",
+    "sil": "rsi", "dil": "rdi", "bpl": "rbp", "spl": "rsp",
+    "r8b": "r8", "r9b": "r9", "r10b": "r10", "r11b": "r11",
+    "r12b": "r12", "r13b": "r13", "r14b": "r14", "r15b": "r15",
+}
+GPR16 = {
+    "ax": "rax", "bx": "rbx", "cx": "rcx", "dx": "rdx",
+    "si": "rsi", "di": "rdi", "bp": "rbp", "sp": "rsp",
+    "r8w": "r8", "r9w": "r9", "r10w": "r10", "r11w": "r11",
+    "r12w": "r12", "r13w": "r13", "r14w": "r14", "r15w": "r15",
+}
+
+SKIP_SYMS = {
+    "_start", "_init", "_fini", "__libc_start_main", "register_tm_clones",
+    "deregister_tm_clones", "__do_global_dtors_aux", "frame_dummy", "_dl_relocate_static_pie",
+}
+
+CC_EXPR = {
+    "e": "cc_z", "z": "cc_z",
+    "ne": "(!cc_z)", "nz": "(!cc_z)",
+    "b": "cc_c", "c": "cc_c", "nae": "cc_c",
+    "ae": "(!cc_c)", "nb": "(!cc_c)", "nc": "(!cc_c)",
+    "be": "(cc_c || cc_z)", "na": "(cc_c || cc_z)",
+    "a": "(!cc_c && !cc_z)", "nbe": "(!cc_c && !cc_z)",
+    "s": "cc_s", "ns": "(!cc_s)",
+    "l": "(cc_s != cc_o)", "nge": "(cc_s != cc_o)",
+    "ge": "(cc_s == cc_o)", "nl": "(cc_s == cc_o)",
+    "le": "(cc_z || (cc_s != cc_o))", "ng": "(cc_z || (cc_s != cc_o))",
+    "g": "(!cc_z && (cc_s == cc_o))", "nle": "(!cc_z && (cc_s == cc_o))",
+}
+
+
+def inspect_elf64(path: str):
+    data = open(path, "rb").read()
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2:
+        return None
+    e_type, e_machine = struct.unpack_from("<HH", data, 16)
+    if e_machine != 62:  # EM_X86_64
+        return None
+    e_phoff = struct.unpack_from("<Q", data, 32)[0]
+    e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+    exec_vaddr = None
+    for i in range(e_phnum):
+        off = e_phoff + i * e_phentsize
+        p_type, p_flags, _, p_vaddr = struct.unpack_from("<IIQQ", data, off)
+        if p_type == 1 and (p_flags & 1):  # PT_LOAD + PF_X
+            if exec_vaddr is None or p_vaddr < exec_vaddr:
+                exec_vaddr = p_vaddr
+    sha = hashlib.sha256(data).hexdigest()
+    return {
+        "sha256": sha,
+        "is_pie": 1 if e_type == 3 else 0,
+        "exec_vaddr": exec_vaddr or 0,
+    }
+
+
+def split_operands(op_str: str):
+    out, cur, depth = [], [], 0
+    for ch in op_str:
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+        if ch == "," and depth == 0:
+            out.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        out.append("".join(cur).strip())
+    return out
+
+
+def parse_ea(expr: str):
+    """Parses `[base + idx*scale + disp]` into a C uint64_t expression."""
+    m = re.search(r"\[([^\]]+)\]", expr)
+    if not m:
+        return None
+    inner = m.group(1).strip()
+    if "rip" in inner or "fs:" in expr or "gs:" in expr:
+        return None
+    # Normalize `-` to `+ -`
+    inner = re.sub(r"\s*-\s*", " + -", inner)
+    parts = [p.strip() for p in inner.split("+") if p.strip()]
+    terms = []
+    for p in parts:
+        if "*" in p:
+            r, sc = [x.strip() for x in p.split("*", 1)]
+            if r in GPR64 and sc in ("1", "2", "4", "8"):
+                terms.append(f"({GPR64[r]} * {sc}ULL)")
+            else:
+                return None
+        elif p in GPR64:
+            terms.append(GPR64[p])
+        elif re.match(r"^-?(?:0x[0-9a-fA-F]+|[0-9]+)$", p):
+            val = int(p, 0)
+            if val < 0:
+                terms.append(f"(-0x{-val:x}ULL)")
+            else:
+                terms.append(f"0x{val:x}ULL")
+        else:
+            return None
+    return "(" + " + ".join(terms) + ")" if terms else None
+
+
+def op_width_and_read(op: str):
+    op = op.strip()
+    if op in GPR64:
+        return 64, GPR64[op]
+    if op in GPR32:
+        return 32, f"((uint32_t){GPR32[op]})"
+    if op in GPR16:
+        return 16, f"((uint16_t){GPR16[op]})"
+    if op in GPR8L:
+        return 8, f"((uint8_t){GPR8L[op]})"
+    if re.match(r"^-?(?:0x[0-9a-fA-F]+|[0-9]+)$", op):
+        v = int(op, 0) & 0xFFFFFFFFFFFFFFFF
+        return 0, f"0x{v:x}ULL"
+    if "ptr" in op and "[" in op:
+        ea = parse_ea(op)
+        if not ea:
+            return None, None
+        if op.startswith("qword"):
+            return 64, f"aot_ld64(ctx, {ea})"
+        if op.startswith("dword"):
+            return 32, f"aot_ld32(ctx, {ea})"
+        if op.startswith("word"):
+            return 16, f"aot_ld16(ctx, {ea})"
+        if op.startswith("byte"):
+            return 8, f"aot_ld8(ctx, {ea})"
+    return None, None
+
+
+def emit_write(dst: str, val_expr: str):
+    dst = dst.strip()
+    if dst in GPR64:
+        return 64, f"{GPR64[dst]} = (uint64_t)({val_expr});"
+    if dst in GPR32:
+        # x86_64 32-bit GPR writes zero-extend to 64 bits!
+        return 32, f"{GPR32[dst]} = (uint64_t)(uint32_t)({val_expr});"
+    if dst in GPR16:
+        r = GPR16[dst]
+        return 16, f"{r} = ({r} & ~0xffffULL) | ((uint64_t)(uint16_t)({val_expr}));"
+    if dst in GPR8L:
+        r = GPR8L[dst]
+        return 8, f"{r} = ({r} & ~0xffULL) | ((uint64_t)(uint8_t)({val_expr}));"
+    if "ptr" in dst and "[" in dst:
+        ea = parse_ea(dst)
+        if not ea:
+            return None, None
+        if dst.startswith("qword"):
+            return 64, f"aot_st64(ctx, {ea}, (uint64_t)({val_expr}));"
+        if dst.startswith("dword"):
+            return 32, f"aot_st32(ctx, {ea}, (uint32_t)({val_expr}));"
+        if dst.startswith("word"):
+            return 16, f"aot_st16(ctx, {ea}, (uint16_t)({val_expr}));"
+        if dst.startswith("byte"):
+            return 8, f"aot_st8(ctx, {ea}, (uint8_t)({val_expr}));"
+    return None, None
+
+
+def flag_update_sub_cmp(w: int, a_expr: str, b_expr: str):
+    ut = f"uint{w}_t"
+    st = f"int{w}_t"
+    sign_shift = w - 1
+    return (
+        f"{{ {ut} _a = ({ut})({a_expr}), _b = ({ut})({b_expr}), _r = _a - _b; "
+        f"cc_z = (_r == 0); cc_c = (_a < _b); cc_s = ((_r >> {sign_shift}) & 1); "
+        f"cc_o = (((({st})_a ^ ({st})_b) & (({st})_a ^ ({st})_r)) < 0); }}"
+    )
+
+
+def flag_update_add(w: int, a_expr: str, b_expr: str, dst_stmt_fn):
+    ut = f"uint{w}_t"
+    st = f"int{w}_t"
+    sign_shift = w - 1
+    w_stmt = dst_stmt_fn("_r")
+    if not w_stmt:
+        return None
+    return (
+        f"{{ {ut} _a = ({ut})({a_expr}), _b = ({ut})({b_expr}), _r = _a + _b; "
+        f"{w_stmt} "
+        f"cc_z = (_r == 0); cc_c = (_r < _a); cc_s = ((_r >> {sign_shift}) & 1); "
+        f"cc_o = ((~(({st})_a ^ ({st})_b) & (({st})_a ^ ({st})_r)) < 0); }}"
+    )
+
+
+def flag_update_logic(w: int, res_expr: str, dst_stmt_fn=None):
+    ut = f"uint{w}_t"
+    sign_shift = w - 1
+    ws = (dst_stmt_fn("_r") + " ") if dst_stmt_fn else ""
+    return (
+        f"{{ {ut} _r = ({ut})({res_expr}); {ws}"
+        f"cc_z = (_r == 0); cc_c = 0; cc_o = 0; cc_s = ((_r >> {sign_shift}) & 1); }}"
+    )
+
+
+def try_lift_function(sym_name: str, sym_addr: int, insns: list):
+    if not insns or len(insns) < 3 or sym_name in SKIP_SYMS or sym_name.startswith("_"):
+        return None
+    addr_set = {a for a, _, _ in insns}
+    has_ret = False
+    c_lines = [
+        f"static int aot_fn_{sym_addr:x}(struct OrbiAotCtx *ctx) {{",
+        "  uint64_t rdi=ctx->rdi, rsi=ctx->rsi, rdx=ctx->rdx, rcx=ctx->rcx, r8=ctx->r8, r9=ctx->r9;",
+        "  uint64_t rax=ctx->rax, rbx=ctx->rbx, rbp=ctx->rbp, rsp=ctx->rsp;",
+        "  uint64_t r10=0, r11=0, r12=ctx->r12, r13=ctx->r13, r14=ctx->r14, r15=ctx->r15;",
+        "  int cc_z=0, cc_c=0, cc_s=0, cc_o=0;",
+    ]
+
+    for addr, mnem, op_str in insns:
+        c_lines.append(f"L_{addr:x}:;")
+        ops = split_operands(op_str) if op_str else []
+
+        if mnem in ("nop", "endbr64", "cdqe", "cltq"):
+            if mnem in ("cdqe", "cltq"):
+                c_lines.append("  rax = (uint64_t)(int64_t)(int32_t)rax;")
+            continue
+
+        if mnem == "cqo":
+            c_lines.append("  rdx = ((int64_t)rax < 0) ? 0xffffffffffffffffULL : 0ULL;")
+            continue
+
+        if mnem == "cdq":
+            c_lines.append("  rdx = ((int32_t)rax < 0) ? 0xffffffffULL : 0ULL;")
+            continue
+
+        if mnem == "ret":
+            has_ret = True
+            c_lines.append(
+                "  ctx->rax=rax; ctx->rbx=rbx; ctx->rbp=rbp; ctx->rsp=rsp; "
+                "ctx->r12=r12; ctx->r13=r13; ctx->r14=r14; ctx->r15=r15; return 0;"
+            )
+            continue
+
+        if mnem == "push" and len(ops) == 1:
+            w, rv = op_width_and_read(ops[0])
+            if rv is None:
+                return None
+            c_lines.append(f"  rsp -= 8; aot_st64(ctx, rsp, (uint64_t)({rv}));")
+            continue
+
+        if mnem == "pop" and len(ops) == 1:
+            w, st = emit_write(ops[0], "aot_ld64(ctx, rsp)")
+            if not st:
+                return None
+            c_lines.append(f"  {st} rsp += 8;")
+            continue
+
+        if mnem in ("mov", "movabs", "movzx", "movsx", "movsxd") and len(ops) == 2:
+            sw, sv = op_width_and_read(ops[1])
+            if sv is None:
+                return None
+            if mnem in ("movsx", "movsxd"):
+                if sw == 8:
+                    sv = f"(int64_t)(int8_t)({sv})"
+                elif sw == 16:
+                    sv = f"(int64_t)(int16_t)({sv})"
+                else:
+                    sv = f"(int64_t)(int32_t)({sv})"
+            dw, st = emit_write(ops[0], sv)
+            if not st:
+                return None
+            c_lines.append("  " + st)
+            continue
+
+        if mnem == "lea" and len(ops) == 2:
+            ea = parse_ea(ops[1])
+            if not ea:
+                return None
+            dw, st = emit_write(ops[0], ea)
+            if not st:
+                return None
+            c_lines.append("  " + st)
+            continue
+
+        if mnem == "add" and len(ops) == 2:
+            dw, dv = op_width_and_read(ops[0])
+            sw, sv = op_width_and_read(ops[1])
+            if not dw or sv is None:
+                return None
+            stmt = flag_update_add(dw, dv, sv, lambda r: emit_write(ops[0], r)[1])
+            if not stmt:
+                return None
+            c_lines.append("  " + stmt)
+            continue
+
+        if mnem == "sub" and len(ops) == 2:
+            dw, dv = op_width_and_read(ops[0])
+            sw, sv = op_width_and_read(ops[1])
+            if not dw or sv is None:
+                return None
+            _, wst = emit_write(ops[0], f"({dv}) - ({sv})")
+            if not wst:
+                return None
+            c_lines.append("  " + flag_update_sub_cmp(dw, dv, sv))
+            c_lines.append("  " + wst)
+            continue
+
+        if mnem in ("inc", "dec") and len(ops) == 1:
+            dw, dv = op_width_and_read(ops[0])
+            if not dw:
+                return None
+            op_c = "+" if mnem == "inc" else "-"
+            _, wst = emit_write(ops[0], f"({dv}) {op_c} 1ULL")
+            if not wst:
+                return None
+            c_lines.append(f"  {{ uint{dw}_t _r = (uint{dw}_t)(({dv}) {op_c} 1ULL); {wst} cc_z = (_r == 0); cc_s = ((_r >> {dw-1}) & 1); }}")
+            continue
+
+        if mnem in ("neg", "not", "bswap") and len(ops) == 1:
+            dw, dv = op_width_and_read(ops[0])
+            if not dw:
+                return None
+            if mnem == "neg":
+                expr = f"-(uint{dw}_t)({dv})"
+            elif mnem == "not":
+                expr = f"~(uint{dw}_t)({dv})"
+            else:
+                expr = f"__builtin_bswap{dw}((uint{dw}_t)({dv}))"
+            _, wst = emit_write(ops[0], expr)
+            if not wst:
+                return None
+            c_lines.append("  " + wst)
+            if mnem == "neg":
+                c_lines.append(f"  cc_c = (({dv}) != 0); cc_z = (({dv}) == 0);")
+            continue
+
+        if mnem in ("xor", "and", "or") and len(ops) == 2:
+            dw, dv = op_width_and_read(ops[0])
+            sw, sv = op_width_and_read(ops[1])
+            if not dw or sv is None:
+                return None
+            cop = {"xor": "^", "and": "&", "or": "|"}[mnem]
+            stmt = flag_update_logic(dw, f"({dv}) {cop} ({sv})", lambda r: emit_write(ops[0], r)[1])
+            c_lines.append("  " + stmt)
+            continue
+
+        if mnem == "imul" and len(ops) in (2, 3):
+            dw, _ = op_width_and_read(ops[0])
+            if len(ops) == 2:
+                _, v1 = op_width_and_read(ops[0])
+                _, v2 = op_width_and_read(ops[1])
+            else:
+                _, v1 = op_width_and_read(ops[1])
+                _, v2 = op_width_and_read(ops[2])
+            if not dw or v1 is None or v2 is None:
+                return None
+            _, wst = emit_write(ops[0], f"(int{dw}_t)({v1}) * (int{dw}_t)({v2})")
+            if not wst:
+                return None
+            c_lines.append("  " + wst)
+            continue
+
+        if mnem == "mul" and len(ops) == 1:
+            sw, sv = op_width_and_read(ops[0])
+            if sw == 64:
+                c_lines.append(f"  {{ __uint128_t _p = (__uint128_t)rax * (__uint128_t)({sv}); rax = (uint64_t)_p; rdx = (uint64_t)(_p >> 64); }}")
+                continue
+            return None
+
+        if mnem in ("div", "idiv") and len(ops) == 1:
+            sw, sv = op_width_and_read(ops[0])
+            if sw == 64 and mnem == "div":
+                c_lines.append(f"  {{ __uint128_t _n = ((__uint128_t)rdx << 64) | rax; uint64_t _d = ({sv}); rax = (uint64_t)(_n / _d); rdx = (uint64_t)(_n % _d); }}")
+                continue
+            if sw == 32 and mnem == "div":
+                c_lines.append(f"  {{ uint64_t _n = ((rdx & 0xffffffffULL) << 32) | (rax & 0xffffffffULL); uint32_t _d = (uint32_t)({sv}); rax = (uint32_t)(_n / _d); rdx = (uint32_t)(_n % _d); }}")
+                continue
+            return None
+
+        if mnem in ("shl", "sal", "shr", "sar", "rol", "ror") and len(ops) in (1, 2):
+            dw, dv = op_width_and_read(ops[0])
+            cnt_op = ops[1] if len(ops) == 2 else "1"
+            _, cv = op_width_and_read(cnt_op)
+            if not dw or cv is None:
+                return None
+            mask = 63 if dw == 64 else 31
+            c_expr = f"(({cv}) & {mask})"
+            if mnem in ("shl", "sal"):
+                rexpr = f"((uint{dw}_t)({dv})) << {c_expr}"
+            elif mnem == "shr":
+                rexpr = f"((uint{dw}_t)({dv})) >> {c_expr}"
+            elif mnem == "sar":
+                rexpr = f"(uint{dw}_t)(((int{dw}_t)({dv})) >> {c_expr})"
+            elif mnem == "rol":
+                rexpr = f"({c_expr} ? (((uint{dw}_t)({dv}) << {c_expr}) | ((uint{dw}_t)({dv}) >> ({dw} - {c_expr}))) : (uint{dw}_t)({dv}))"
+            else:
+                rexpr = f"({c_expr} ? (((uint{dw}_t)({dv}) >> {c_expr}) | ((uint{dw}_t)({dv}) << ({dw} - {c_expr}))) : (uint{dw}_t)({dv}))"
+            _, wst = emit_write(ops[0], rexpr)
+            if not wst:
+                return None
+            c_lines.append(f"  {{ uint{dw}_t _r = (uint{dw}_t)({rexpr}); {wst} cc_z = (_r == 0); cc_s = ((_r >> {dw-1}) & 1); }}")
+            continue
+
+        if mnem == "cmp" and len(ops) == 2:
+            dw, dv = op_width_and_read(ops[0])
+            sw, sv = op_width_and_read(ops[1])
+            if not dw or sv is None:
+                return None
+            c_lines.append("  " + flag_update_sub_cmp(dw, dv, sv))
+            continue
+
+        if mnem == "test" and len(ops) == 2:
+            dw, dv = op_width_and_read(ops[0])
+            sw, sv = op_width_and_read(ops[1])
+            if not dw or sv is None:
+                return None
+            c_lines.append("  " + flag_update_logic(dw, f"({dv}) & ({sv})"))
+            continue
+
+        if mnem.startswith("set") and mnem[3:] in CC_EXPR and len(ops) == 1:
+            cond = CC_EXPR[mnem[3:]]
+            _, wst = emit_write(ops[0], f"({cond} ? 1U : 0U)")
+            if not wst:
+                return None
+            c_lines.append("  " + wst)
+            continue
+
+        if mnem.startswith("cmov") and mnem[4:] in CC_EXPR and len(ops) == 2:
+            cond = CC_EXPR[mnem[4:]]
+            dw, dv = op_width_and_read(ops[0])
+            _, sv = op_width_and_read(ops[1])
+            if not dw or sv is None:
+                return None
+            _, wst = emit_write(ops[0], f"({cond} ? ({sv}) : ({dv}))")
+            if not wst:
+                return None
+            c_lines.append("  " + wst)
+            continue
+
+        if mnem == "jmp" and len(ops) == 1:
+            m_t = re.match(r"^0x([0-9a-fA-F]+)", ops[0])
+            if not m_t or int(m_t.group(1), 16) not in addr_set:
+                return None
+            c_lines.append(f"  goto L_{int(m_t.group(1), 16):x};")
+            continue
+
+        if mnem.startswith("j") and mnem[1:] in CC_EXPR and len(ops) == 1:
+            m_t = re.match(r"^0x([0-9a-fA-F]+)", ops[0])
+            if not m_t or int(m_t.group(1), 16) not in addr_set:
+                return None
+            cond = CC_EXPR[mnem[1:]]
+            c_lines.append(f"  if ({cond}) goto L_{int(m_t.group(1), 16):x};")
+            continue
+
+        # Unsupported opcode (e.g. syscall, indirect call, SIMD) -> leave for Tier-1 Blink JIT!
+        return None
+
+    if not has_ret:
+        return None
+    c_lines.append("  return -1;\n}")
+    return "\n".join(c_lines)
+
+
+def compile_elf_to_aot(elf_path: str, force: bool = False):
+    meta = inspect_elf64(elf_path)
+    if not meta:
+        return None
+    os.makedirs(AOT_CACHE_DIR, exist_ok=True)
+    dylib_path = os.path.join(AOT_CACHE_DIR, f"{meta['sha256']}.dylib")
+    if os.path.exists(dylib_path) and not force:
+        return dylib_path
+
+    t0 = time.perf_counter()
+    dis = subprocess.check_output(
+        ["/usr/bin/objdump", "-d", "--x86-asm-syntax=intel", elf_path],
+        text=True, stderr=subprocess.DEVNULL
+    )
+
+    funcs = []
+    cur_sym, cur_addr, cur_insns, in_text = None, 0, [], False
+    for line in dis.splitlines():
+        if line.startswith("Disassembly of section "):
+            in_text = ".text" in line
+            continue
+        if not in_text:
+            continue
+        m_hdr = re.match(r"^([0-9a-fA-F]+)\s+<([^>]+)>:$", line.strip())
+        if m_hdr:
+            if cur_sym and cur_insns:
+                funcs.append((cur_sym, cur_addr, cur_insns))
+            cur_addr = int(m_hdr.group(1), 16)
+            cur_sym = m_hdr.group(2)
+            cur_insns = []
+            continue
+        m_ins = re.match(r"^\s*([0-9a-fA-F]+):\s+(?:[0-9a-fA-F]{2}\s+)+\s*([a-z0-9]+)(?:\s+(.*))?$", line)
+        if m_ins and cur_sym:
+            ia = int(m_ins.group(1), 16)
+            mn = m_ins.group(2)
+            op = (m_ins.group(3) or "").split("#")[0].strip()
+            cur_insns.append((ia, mn, op))
+    if cur_sym and cur_insns:
+        funcs.append((cur_sym, cur_addr, cur_insns))
+
+    lifted_c = []
+    lifted_entries = []
+    for sname, saddr, sinsns in funcs:
+        code = try_lift_function(sname, saddr, sinsns)
+        if code:
+            lifted_c.append(code)
+            sym_off = (saddr - meta["exec_vaddr"]) if meta["is_pie"] else saddr
+            lifted_entries.append((sname, sym_off, meta["is_pie"], f"aot_fn_{saddr:x}"))
+
+    if not lifted_entries:
+        return None
+
+    c_src = [
+        "#include <stdint.h>",
+        "#include <stddef.h>",
+        "struct OrbiAotCtx {",
+        "  uint64_t rdi, rsi, rdx, rcx, r8, r9;",
+        "  uint64_t rax, rbx, rbp, rsp, r12, r13, r14, r15;",
+        "  void *opaque_m;",
+        "  int (*read_mem)(void *, uint64_t, void *, size_t);",
+        "  int (*write_mem)(void *, uint64_t, const void *, size_t);",
+        "};",
+        "static inline uint64_t aot_ld64(struct OrbiAotCtx *c, uint64_t a){ uint64_t v=0; c->read_mem(c->opaque_m,a,&v,8); return v; }",
+        "static inline uint32_t aot_ld32(struct OrbiAotCtx *c, uint64_t a){ uint32_t v=0; c->read_mem(c->opaque_m,a,&v,4); return v; }",
+        "static inline uint16_t aot_ld16(struct OrbiAotCtx *c, uint64_t a){ uint16_t v=0; c->read_mem(c->opaque_m,a,&v,2); return v; }",
+        "static inline uint8_t  aot_ld8 (struct OrbiAotCtx *c, uint64_t a){ uint8_t  v=0; c->read_mem(c->opaque_m,a,&v,1); return v; }",
+        "static inline void aot_st64(struct OrbiAotCtx *c, uint64_t a, uint64_t v){ c->write_mem(c->opaque_m,a,&v,8); }",
+        "static inline void aot_st32(struct OrbiAotCtx *c, uint64_t a, uint32_t v){ c->write_mem(c->opaque_m,a,&v,4); }",
+        "static inline void aot_st16(struct OrbiAotCtx *c, uint64_t a, uint16_t v){ c->write_mem(c->opaque_m,a,&v,2); }",
+        "static inline void aot_st8 (struct OrbiAotCtx *c, uint64_t a, uint8_t  v){ c->write_mem(c->opaque_m,a,&v,1); }",
+    ]
+    c_src.extend(lifted_c)
+    c_src.append("typedef int (*OrbiAotFn)(struct OrbiAotCtx *);")
+    c_src.append("struct OrbiAotSym { uint64_t sym_offset; uint32_t is_pie; uint32_t _pad; OrbiAotFn fn; };")
+    c_src.append("__attribute__((visibility(\"default\"))) const struct OrbiAotSym kOrbiAotSymbols[] = {")
+    for _, off, is_p, fn_c in lifted_entries:
+        c_src.append(f"  {{0x{off:x}ULL, {is_p}U, 0U, {fn_c}}},")
+    c_src.append("};")
+    c_src.append(f"__attribute__((visibility(\"default\"))) const size_t kOrbiAotCount = {len(lifted_entries)}UL;")
+
+    with tempfile.NamedTemporaryFile(suffix=".c", mode="w", delete=False) as tf:
+        tf.write("\n".join(c_src) + "\n")
+        c_file = tf.name
+
+    try:
+        subprocess.run(
+            ["/usr/bin/clang", "-O3", "-arch", "arm64", "-shared", "-Wno-unused-label", c_file, "-o", dylib_path],
+            check=True
+        )
+    finally:
+        if os.path.exists(c_file):
+            os.remove(c_file)
+
+    dt = (time.perf_counter() - t0) * 1000.0
+    print(f"[orbi-aot] Lifted {len(lifted_entries)}/{len(funcs)} x86_64 function(s) from {os.path.basename(elf_path)} -> {dylib_path} in {dt:.1f} ms")
+    return dylib_path
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.exit("Usage: orbi-aot [--force] <x86_64-elf-or-rootfs-dir>")
+    force = "--force" in sys.argv[1:]
+    target = [a for a in sys.argv[1:] if not a.startswith("-")][0]
+    if os.path.isfile(target):
+        out = compile_elf_to_aot(target, force=force)
+        if not out:
+            sys.exit("[orbi-aot] no liftable pure x86_64 functions found")
+    elif os.path.isdir(target):
+        import concurrent.futures
+        cands = []
+        for sub in ("usr/local/bin", "usr/bin", "bin"):
+            d = os.path.join(target, sub)
+            if os.path.isdir(d):
+                for fn in os.listdir(d):
+                    fp = os.path.join(d, fn)
+                    if os.path.isfile(fp) and not os.path.islink(fp):
+                        cands.append(fp)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 8) as pool:
+            list(pool.map(lambda p: compile_elf_to_aot(p, force=force), cands))
+    else:
+        sys.exit(f"[orbi-aot] path not found: {target}")
+
+
+if __name__ == "__main__":
+    main()

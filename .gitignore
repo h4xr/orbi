@@ -1,0 +1,25 @@
+# Build & compiled native Mach-O outputs
+/build/
+/aot-cache/
+/run/
+/bin/orbi-linux-*
+/bin/orbi-win*
+/bin/LICENSE.blink
+
+# Local container rootfs images & active container instances
+/images/
+/containers/
+
+# Vendored Blink generated artifacts
+/vendor/blink/o/
+/vendor/blink/config.log
+/vendor/blink/config.mk
+
+# macOS & Python caches
+.DS_Store
+__pycache__/
+*.pyc
+*.o
+*.a
+*.dylib
+*.log
