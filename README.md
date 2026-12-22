@@ -42,24 +42,24 @@
 | **Host Memory Footprint** (Running Redis) | **`59.3 MiB`** | `2,247.7 MiB` (`VirtualMachine`+daemon) | **37.9× lighter** |
 | **`x86_64` Compute (`heavy_mix64`, Zero Rosetta)** | **`609.40 ms`** (`orbi aot` LLVM) | `3,836.09 ms` (Tier-1 Blink JIT) | **6.30× AOT speedup** |
 
-## Six Capabilities Beyond Virtual Machines (`feat/sota-capabilities`)
+## Six Kernel-Less Runtime Capabilities (`feat/sota-capabilities`)
 
-Because Orbi executes containers directly inside an Apple Silicon HVF 4 KB process ring + Unified Memory without a guest Linux/NT kernel, it unlocks six capabilities impossible with VM-based engines:
+Executing containers inside an Apple Silicon HVF 4 KB process ring + Unified Memory without booting a guest OS kernel enables six integrated capabilities:
 
 | # | Capability | CLI / API Surface | Measured Result on Apple M4 |
 | :--- | :--- | :--- | :--- |
-| **1** | **Fork-iverse Speculative Execution** | `ioctl(/dev/orbi-ctl, ORBI_IOC_FORKIVERSE)` | **64 live warmed CoW universes** branched, raced & reaped in **`29.0–36.0 ms` (`0.45–0.56 ms/universe`)** |
-| **2** | **Time-Warp, Deterministic Replay & Weak-Memory (`amd64` + `arm64`)** | `--time-warp 1000`, `--record`, `--replay`, `--weak-memory` | Fork-safe `sleep 30` in **`130–360 ms`**, RLE multi-thread race schedule replay, `ACTLR_EL1` (`arm64`) + StoreLoad buffer (`amd64`) |
-| **3** | **Tri-Silicon Unified AI Fabric (`libcuda.so.1`)** | `orbi run --gpu ...` (auto-mounts `libcuda.so.1`) | **`2,023–2,245 GFLOPS` (`2.02–2.24 TFLOPS`, `7.65–8.49 ms`)** `2048²` FP32 GEMM via `MPSMatrixMultiplication` (`zero_copy=1`) |
-| **4** | **Cross-OS Shared-RAM Polyglot Pods** | `--pod-shm <file>` (`/dev/orbi-pod-shm` <-> `Global\OrbiPod`) | **`59.0 ns/RPC`** (`200,000` round-trips in `11.81 ms`) between Linux `arm64` ELF & Windows `arm64` PE32+ |
+| **1** | **Fork-iverse CoW Speculative Execution (`arm64`)** | `ioctl(/dev/orbi-ctl, ORBI_IOC_FORKIVERSE[_EX])` | **64 warmed CoW branches** (incl. sibling pthreads, fds & sockets) in **`~30–37 ms` (`4–256 MiB`)** and **`~54 ms` (`1 GiB`)** (`~0.47–0.85 ms/branch`) |
+| **2** | **Idle-Gated Time-Warp, Atomic Replay & TSO Store Buffer (`amd64` + `arm64`)** | `--time-warp 1000`, `--record`, `--replay`, `--weak-memory` | Discrete-event idle-gated `sleep`/`Event.wait` warp, RLE `LOCK`-RMW replay with fast divergence abort (`exit 75`), `ACTLR_EL1` (`arm64`) + strict-FIFO x86-TSO store buffer (`amd64`) |
+| **3** | **Unified-Memory AI Fabric (`libcuda.so.1`)** | `orbi run --gpu ...` (auto-mounts `libcuda.so.1`) | **`2,023–2,245 GFLOPS` (`2.02–2.24 TFLOPS`, `7.65–8.49 ms`)** `2048²` FP32 GEMM via `MPSMatrixMultiplication` (`zero_copy=1`) |
+| **4** | **Cross-OS Shared-RAM Polyglot Pods** | `--pod-shm <file>` (`/dev/orbi-pod-shm` <-> `Global\OrbiPod`) | **`58–68 ns/RPC`** (`200,000` round-trips in `11.6–13.6 ms`) between Linux `arm64` ELF & Windows `arm64` PE32+ |
 | **5** | **Cross-ISA Live Container Teleportation** | `orbi teleport <ckpt> --to linux/arm64 --image ...` | Mid-flight `linux/amd64` state (`step=500`, FD offsets, accumulator) resumed natively on `linux/arm64` HVF |
-| **6** | **Zero-Knowledge Secret & Capability Broker** | `--secret-inject HOST:HEADER=VALUE` | `leaked_in_container_ram=False` under simulated RCE; authorized API injected; non-allowlisted exfil blocked (`HTTP 403`) |
+| **6** | **Host-Side Credential Injection Broker** | `--secret-inject HOST:HEADER=VALUE` | Raw secret bytes stay in host broker outside container RAM (`leaked_in_container_ram=False`); non-allowlisted hosts receive `HTTP 403` |
 
 ### Production Engine & `x86_64` Fidelity Upgrades
 
-- **16 MB `O(1)`-Generation Software L1 TLB + `__int128` `MULQ` Micro-Ops (`orbi-linux-x86_64`):** Cut `python3 -c "import grpc"` startup from `~9.0s` to **`1.68s` (`5.3×` faster)**, `det_crash.py` from `14.1s` to **`4.46s` (`3.1×` faster)**, `c0028` memory-growth throughput from `28 MiB/s` to **`45.8 MiB/s`**, and `c0204` (`MODE=none`) to **`3,614 conn/s`**.
-- **True Upstream `FastAdd8/16/32` Fix (`ADX`+`BMI2` Native + TLS 1.3) & PCT `--chaos`:** Fixed Blink's non-x86 `Fast{Add,Sub,Adc,Sbb}{8,16,32}` micro-ops (`uop.c`) comparing `u8`/`u16`/`u32` results against unmasked 64-bit `u64` inputs (which corrupted `CF` on `addb` before `adcx` in BoringSSL's Curve25519 assembly), keeping **native `ADX` + `BMI2` enabled** while passing `50/50` TLS 1.3 handshakes and reproducing `c0204`'s UAF crash in **`1–11s`** (`5/5` runs with `--chaos`, vs `43s` in Docker).
-- **Syscall Long-Tail, `/proc/{cpuinfo,loadavg}`, `16 TiB` ASan Shadow & Envoy-Ready `orbi compose`:** Added `/proc/cpuinfo` & `/proc/loadavg` (`amd64` + `arm64`), demand-paged `16–64 TiB` `MAP_NORESERVE` sparse VMAs for AddressSanitizer, Linux `inotify` (`EVFILT_VNODE`), SysV IPC, `orbi build`, and multi-service `orbi compose up/down/logs`.
+- **16 MB `O(1)`-Generation Software L1 TLB + `__int128` `MULQ` Micro-Ops (`orbi-linux-x86_64`):** Cut `python3 -c "import grpc"` startup from `~9.0s` to **`1.68s` (`5.3×` faster)**, multi-stream gRPC retry workloads from `14.1s` to **`4.45s` (`3.2×` faster)**, HTTP/2 stream throughput from `28 MiB/s` to **`~42–46 MiB/s`**, and TLS connection-flood throughput to **`3,614 conn/s`**.
+- **Upstream `FastAdd8/16/32` Carry Fix (`ADX`+`BMI2` Native + TLS 1.3) & PCT `--chaos`:** Fixed Blink's non-x86 `Fast{Add,Sub,Adc,Sbb}{8,16,32}` micro-ops (`uop.c`) comparing `u8`/`u16`/`u32` results against unmasked 64-bit `u64` inputs (which corrupted `CF` on sign-extended `addb` immediates before `adcx` in BoringSSL's `fiat_curve25519_adx` assembly), keeping **native `ADX` + `BMI2` enabled** while passing `50/50` TLS 1.3 handshakes and amplifying multi-thread C++/gRPC races under `--chaos` (with atomic preemption-point coverage exposed via `OrbiChaosHits` in `/proc/self/status`).
+- **Syscall Long-Tail, `/proc/{cpuinfo,loadavg,uptime}`, `os.getloadavg()`, `16 TiB` ASan Shadow & `orbi compose`:** Added `/proc/{cpuinfo,loadavg,uptime}` and `sysinfo()` `loads[0..2]` (`os.getloadavg()`), demand-paged `16–64 TiB` `MAP_NORESERVE` sparse VMAs for AddressSanitizer, Linux `inotify` (`EVFILT_VNODE`), SysV IPC, `SIGTERM`/`SIGINT`-safe `--rm` container cleanup, zero-`ReportCrash` guest fatal signal reporting, `orbi build`, and multi-service `orbi compose up/down/logs`.
 
 ## Quickstart
 
@@ -67,7 +67,7 @@ Because Orbi executes containers directly inside an Apple Silicon HVF 4 KB proce
 # 1. Build all 6 native Apple Silicon runtime engines + guest libcuda.so.1 (~1.7s on M4)
 python3 build.py
 
-# 2. Run the full 7-suite SOTA validation harness (~6s)
+# 2. Run the full 7-suite SOTA validation harness (~9s)
 python3 tests/validate_sota.py
 
 # 3. Pull multi-arch OCI images, build Dockerfiles, and orchestrate Compose stacks
@@ -75,16 +75,20 @@ python3 tests/validate_sota.py
 ./bin/orbi build -t my-service ./app
 ./bin/orbi compose -f compose.yaml up -d
 
-# 4. Run with Time-Warp, Deterministic Recording, Zero-Copy CUDA->Metal/ANE, or RCE-Proof Secrets
+# 4. Run with Idle-Gated Time-Warp, Atomic Replay, Zero-Copy CUDA->Metal/ANE, or Host-Brokered Secrets
 ./bin/orbi run --rm --gpu redis-arm64 /bin/busybox ls -l /usr/lib/libcuda.so.1
 ./bin/orbi run --rm --time-warp 1000 --record ./trace.orbi redis-arm64 /bin/busybox sleep 10
 ./bin/orbi run --rm --secret-inject api.openai.com:Authorization=@OPENAI_API_KEY ubuntu-amd64 /usr/bin/env
 ```
 
-## Scope & Current Boundaries
+## Behavioral Notes, Coverage Limits & Boundaries
 
-- **Self-contained vs Full GUI Stacks:** `orbi-win*` implements console/server Win32, UCRT, threading, and `WS2_32.dll` TCP sockets (~87–656 KB binaries) rather than bundling multi-hundred-MB GUI `Wine`/`win32u.so` or `DXMT`/`KosmicKrisp` graphics layers; `/dev/orbi-metal` provides direct zero-copy `MTLBuffer(bytesNoCopy:)` FP32/MSL compute today.
-- **`x86_64` Translation:** Pure/leaf `x86_64` functions compile ahead-of-time via LLVM (`orbi aot`); complex C++/syscall-heavy `x86_64` code falls back to Blink's software-MMU `MAP_JIT`.
+- **PID-1 Signal Semantics & Zero Host Crash Reports:** Unlike Docker without `--init` (where Linux ignores unhandled `SIGABRT`/`SIGTERM` sent to PID 1, causing `abort()` in PID 1 to hang), Orbi delivers fatal signals to the container root process and exits with standard `128 + sig` status (`134` for `SIGABRT`, `139` for `SIGSEGV`). Fatal guest signals exit cleanly via `_Exit(128 + sig)` (preserving `WIFSIGNALED` status for in-guest `wait4()`) without re-raising signals on the host Mach-O process, so macOS `ReportCrash` `.ips` files are never generated during fuzzing or crash testing.
+- **Record / Replay Coverage Limits (`--record` / `--replay`):** Captures RLE turn order of state-mutating `LOCK` atomic RMWs (`cmpxchg`, `xadd`, `inc`/`dec`, `add`/`sub`/`or`/`and`/`xor`), separated `CLOCK_REALTIME` & `CLOCK_MONOTONIC` clocks, `CNTVCT_EL0`, and `getrandom()`. It does **not** record plain unsynchronized memory races or external kernel/network arrival order, and does **not** provide reverse-step (`lldb`) time-travel debugging. When external I/O or an unrecorded plain-memory race diverges from the recorded atomic schedule, `--replay` aborts fast with `[orbi-replay] diverged at event #N ...; aborting replay` (`exit 75`) instead of hanging.
+- **Discrete-Event Idle-Gated Time-Warp (`--time-warp`):** Advances virtual monotonic/realtime clocks only when **every** live guest thread across all processes in the container is blocked (`nanosleep`, `futex`, `epoll_pwait`, `poll`, `select`, `wait4`, blocking reads), so background servers can boot and complete real TCP/TLS handshakes without premature client timeout scaling before idle deadlines warp.
+- **Fork-iverse Scope (`linux/arm64`):** Uses an unlinked sparse backing store + `MAP_PRIVATE` CoW (2 GiB default arena) so branching does not rewrite guest RAM to disk on each call (`~0.47 ms/branch` at `4–256 MiB`, `~0.85 ms/branch` at `1 GiB` for 64 branches; VM snapshot-and-fork engines exist on Linux KVM, whereas Fork-iverse provides lightweight user-space HVF CoW branching directly on macOS). Snapshots the calling thread plus active sibling guest pthreads; `ORBI_IOC_FORKIVERSE` returns the lowest-index branch exiting `0`, while `ORBI_IOC_FORKIVERSE_EX` returns all branch exit codes (`int32_t exit_codes[128]`).
+- **Host Credential Broker Scope (`--secret-inject`):** Keeps raw API key strings out of container environment variables and guest RAM, preventing raw secret scraping, **but** a compromised container can still make authorized requests to allow-listed hosts through the broker—so security relies on scoping the host allow-list policy tightly.
+- **Self-Contained Console Win32 vs Full GUI & `x86_64` Translation:** `orbi-win*` implements console/server Win32, UCRT, threading, and `WS2_32.dll` TCP sockets rather than GUI `Wine`/`win32u.so` stacks; pure/leaf `x86_64` functions compile ahead-of-time via LLVM (`orbi aot`), while complex C++/syscall-heavy `x86_64` code executes on Blink's 16 MB L1-TLB `MAP_JIT`.
 
 ## License
 

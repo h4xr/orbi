@@ -16,6 +16,7 @@
 │ TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR             │
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
+#include <stdlib.h>
 #include <string.h>
 #include <sys/param.h>
 #include <sys/time.h>
@@ -85,6 +86,12 @@ int sysinfo_linux(struct sysinfo_linux *si) {
   Write32(si->mem_unit, syssi.mem_unit);
 #elif defined(HAVE_SYSCTL)
   Write64(si->uptime, GetUptime());
+  double lavg[3] = {0.0, 0.0, 0.0};
+  if (getloadavg(lavg, 3) == 3) {
+    Write64(si->loads[0], (u64)(lavg[0] * 65536.0));
+    Write64(si->loads[1], (u64)(lavg[1] * 65536.0));
+    Write64(si->loads[2], (u64)(lavg[2] * 65536.0));
+  }
   Write64(si->totalram, GetPhysmem());
   Write16(si->procs, 1);
   Write32(si->mem_unit, 1);

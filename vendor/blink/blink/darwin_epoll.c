@@ -370,14 +370,16 @@ i32 SysDarwinEpollCtl(struct Machine *m, i32 epfd, i32 op, i32 fd, i64 eventaddr
 static i32 DarwinEpollPwaitCommon(struct Machine *m, i32 epfd, i64 eventsaddr,
                                   i32 maxevents, struct timespec deadline,
                                   i64 sigmaskaddr, u64 sigsetsize) {
-  int64_t warp_orig_ns = 0, warp_scaled_ns = 0;
-  if (__builtin_expect(g_orbi_warp_enabled, 0) && deadline.tv_sec != GetMaxTime().tv_sec) {
+  int64_t ep_target_virt = 0;
+  bool has_finite = (deadline.tv_sec != GetMaxTime().tv_sec);
+  bool is_zero_poll = false;
+  if (has_finite) {
     struct timespec now0 = GetTime();
-    if (CompareTime(now0, deadline) < 0) {
+    if (CompareTime(now0, deadline) >= 0) {
+      is_zero_poll = true;
+    } else if (__builtin_expect(g_orbi_warp_enabled, 0)) {
       struct timespec d0 = SubtractTime(deadline, now0);
-      warp_orig_ns = (int64_t)d0.tv_sec * 1000000000LL + d0.tv_nsec;
-      warp_scaled_ns = OrbiRrScaleTimeoutNs(warp_orig_ns);
-      deadline = AddTime(now0, FromNanoseconds(warp_scaled_ns));
+      ep_target_virt = OrbiRrNowVirtMonoNs() + (int64_t)d0.tv_sec * 1000000000LL + d0.tv_nsec;
     }
   }
   if (maxevents <= 0) return einval();
@@ -422,9 +424,13 @@ static i32 DarwinEpollPwaitCommon(struct Machine *m, i32 epfd, i64 eventsaddr,
 
   int out_count = 0;
   int err_rc = 0;
+  if (__builtin_expect(g_orbi_warp_enabled, 0) && !is_zero_poll) {
+    OrbiRrEnterBlocking(ep_target_virt);
+  }
 
   while (1) {
     if (atomic_load_explicit(&m->killed, memory_order_acquire)) {
+      if (__builtin_expect(g_orbi_warp_enabled, 0) && !is_zero_poll) OrbiRrLeaveBlocking();
       SysExit(m, 0);
     }
     if (CheckInterrupt(m, false)) {
@@ -435,9 +441,15 @@ static i32 DarwinEpollPwaitCommon(struct Machine *m, i32 epfd, i64 eventsaddr,
     struct timespec now = GetTime();
     struct timespec wait_ts = {0, 0};
     struct timespec *wait_ptr = &wait_ts;
-    if (deadline.tv_sec == GetMaxTime().tv_sec) {
+    if (!has_finite) {
       /* Block natively until I/O readiness or signal EINTR (0.00% idle CPU) */
       wait_ptr = NULL;
+    } else if (ep_target_virt > 0) {
+      int64_t rv = ep_target_virt - OrbiRrNowVirtMonoNs();
+      if (rv > 0) {
+        wait_ts.tv_sec = 0;
+        wait_ts.tv_nsec = (long)(rv < 1500000LL ? rv : 1500000LL);
+      }
     } else if (CompareTime(now, deadline) < 0) {
       wait_ts = SubtractTime(deadline, now);
     }
@@ -535,15 +547,19 @@ static i32 DarwinEpollPwaitCommon(struct Machine *m, i32 epfd, i64 eventsaddr,
     }
 
     if (out_count > 0) break;
+    if (ep_target_virt > 0) {
+      if (OrbiRrIdleTick(ep_target_virt)) break;
+      continue;
+    }
     now = GetTime();
     if (CompareTime(now, deadline) >= 0) break;
   }
 
+  if (__builtin_expect(g_orbi_warp_enabled, 0) && !is_zero_poll) {
+    OrbiRrLeaveBlocking();
+  }
   if (sigmaskp_guest) {
     m->sigmask = oldmask_guest;
-  }
-  if (err_rc == 0 && out_count == 0 && warp_orig_ns > 0) {
-    OrbiRrAdvanceTimeoutNs(warp_orig_ns, warp_scaled_ns);
   }
 
   if (err_rc == 0 && out_count > 0) {

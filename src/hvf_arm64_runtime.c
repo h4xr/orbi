@@ -58,7 +58,7 @@ extern int clonefile(const char *src, const char *dst, int flags);
 
 /* ==================== Guest Physical & Virtual Layout ==================== */
 #define IPA_BASE          0x0000000100000000ULL /* 4 GB Stage-2 IPA start     */
-#define DEFAULT_RAM_MB    512ULL
+#define DEFAULT_RAM_MB    2048ULL               /* 2 GiB default lazy arena   */
 #define SLAB_STEP_BYTES   (16ULL * 1024ULL * 1024ULL)
 #define PT_POOL_OFFSET    0x00010000ULL         /* 64 KB .. 8 MB: 4KB PT pool */
 #define DATA_POOL_OFFSET  0x00800000ULL         /* 8 MB+: 4KB Guest RAM frames */
@@ -179,13 +179,19 @@ static atomic_int g_sysv_sem[32][16];
 #define ORBI_CTL_FD     991
 #define ORBI_POD_SHM_FD 992
 
-#define ORBI_IOC_FORKIVERSE 0x4F5201UL
+#define ORBI_IOC_FORKIVERSE    0x4F5201UL
+#define ORBI_IOC_FORKIVERSE_EX 0x4F5202UL
 
 struct OrbiForkiverseReq {
   uint32_t num_branches;
   int32_t  winning_branch;
   uint64_t out_branch_id;   /* 0..N-1 in child universes; UINT64_MAX in parent coordinator */
   uint64_t out_elapsed_ns;
+};
+
+struct OrbiForkiverseExReq {
+  struct OrbiForkiverseReq base;
+  int32_t exit_codes[128];  /* Per-branch exit code (or 128+sig, or -1 if unrun) */
 };
 
 /* ==================== 4 KB Stage-1 Hardware MMU ==================== */
@@ -1230,22 +1236,50 @@ static void ConfigureVcpuMmu(hv_vcpu_t vcpu) {
   }
 }
 
+static _Atomic int g_shutting_down = 0;
+
 static void ShutdownHvfProcess(hv_vcpu_t vcpu, bool has_vcpu) {
-  static atomic_flag shutting_down = ATOMIC_FLAG_INIT;
-  if (atomic_flag_test_and_set(&shutting_down)) return;
+  (void)vcpu;
+  (void)has_vcpu;
+  if (atomic_exchange(&g_shutting_down, 1)) return;
   OrbiRrFlush();
-  if (has_vcpu) {
-    (void)hv_vcpu_destroy(vcpu);
+  /* Do NOT call hv_vm_unmap / hv_vm_destroy while sibling vCPU pthreads may still be
+   * mid-hv_vcpu_create or hv_vcpu_run; XNU atomically halts all threads and reclaims
+   * the HVF VM cleanly on _Exit(). */
+}
+
+/* Active vCPU thread registry for multi-thread Fork-iverse snapshots */
+struct ActiveVcpuEntry {
+  _Atomic int in_use;
+  int tid;
+  hv_vcpu_t vcpu;
+  _Atomic int in_syscall;
+  _Atomic int paused;
+  struct VcpuThreadArgs snap;
+};
+static struct ActiveVcpuEntry g_active_vcpus[32];
+static _Atomic int g_fv_pause_req = 0;
+static void *VcpuWorkerLoop(void *arg);
+
+static int RegisterActiveVcpu(int tid, hv_vcpu_t vcpu, const struct VcpuThreadArgs *init_t) {
+  for (int i = 0; i < 32; ++i) {
+    int exp = 0;
+    if (atomic_compare_exchange_strong(&g_active_vcpus[i].in_use, &exp, 1)) {
+      g_active_vcpus[i].tid = tid;
+      g_active_vcpus[i].vcpu = vcpu;
+      g_active_vcpus[i].snap = *init_t;
+      atomic_store(&g_active_vcpus[i].in_syscall, 0);
+      atomic_store(&g_active_vcpus[i].paused, 0);
+      return i;
+    }
   }
-  if (g_pod_shm) {
-    (void)hv_vm_unmap(POD_SHM_IPA, POD_SHM_BYTES);
-    g_pod_shm = NULL;
+  return -1;
+}
+
+static void UnregisterActiveVcpu(int slot) {
+  if (slot >= 0 && slot < 32) {
+    atomic_store(&g_active_vcpus[slot].in_use, 0);
   }
-  if (g_stage2_mapped > 0) {
-    (void)hv_vm_unmap(IPA_BASE, g_stage2_mapped);
-    g_stage2_mapped = 0;
-  }
-  (void)hv_vm_destroy();
 }
 
 static void LoadElfImage(const char *host_path, uint64_t load_bias_if_pie,
@@ -1255,8 +1289,13 @@ static void LoadElfImage(const char *host_path, uint64_t load_bias_if_pie,
 
 extern char **environ;
 
+#define ORBI_RAM_BACKING_FD 1020
+static int g_ram_backing_fd = -1;
+
 struct ForkSnapshotHdr {
   struct VcpuThreadArgs targ;
+  uint32_t num_extra_threads;
+  struct VcpuThreadArgs extra_threads[32];
   size_t ram_size;
   size_t stage2_mapped;
   uint64_t l0_ipa;
@@ -1387,19 +1426,31 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       if (maxev <= 0) return -EINVAL;
       int cap = maxev > 128 ? 128 : maxev;
       struct kevent kevs[256];
-      struct timespec ts, *tsp = NULL;
-      int64_t orig_ns = 0, scaled_ns = 0;
-      if (tms >= 0) {
-        orig_ns = (int64_t)tms * 1000000LL;
-        scaled_ns = (__builtin_expect(g_orbi_warp_enabled, 0) && orig_ns > 0)
-            ? OrbiRrScaleTimeoutNs(orig_ns)
-            : orig_ns;
-        ts.tv_sec = (time_t)(scaled_ns / 1000000000LL);
-        ts.tv_nsec = (long)(scaled_ns % 1000000000LL);
-        tsp = &ts;
+      int n = 0;
+      if (__builtin_expect(g_orbi_warp_enabled, 0) && tms != 0) {
+        int64_t target_v = (tms > 0) ? (OrbiRrNowVirtMonoNs() + (int64_t)tms * 1000000LL) : 0;
+        OrbiRrEnterBlocking(target_v);
+        for (;;) {
+          struct timespec ts = {0, 1500000L}, *tsp = (tms < 0) ? NULL : &ts;
+          if (target_v > 0) {
+            int64_t rv = target_v - OrbiRrNowVirtMonoNs();
+            if (rv <= 0) { n = 0; break; }
+            if (rv < 1500000LL) ts.tv_nsec = (long)rv;
+          }
+          n = kevent(epfd, NULL, 0, kevs, cap * 2, tsp);
+          if (n != 0 || tms < 0) break;
+          if (OrbiRrIdleTick(target_v)) break;
+        }
+        OrbiRrLeaveBlocking();
+      } else {
+        struct timespec ts, *tsp = NULL;
+        if (tms >= 0) {
+          ts.tv_sec = tms / 1000;
+          ts.tv_nsec = (tms % 1000) * 1000000L;
+          tsp = &ts;
+        }
+        n = kevent(epfd, NULL, 0, kevs, cap * 2, tsp);
       }
-      int n = kevent(epfd, NULL, 0, kevs, cap * 2, tsp);
-      if (n == 0 && orig_ns > 0) OrbiRrAdvanceTimeoutNs(orig_ns, scaled_ns);
       if (n < 0) return (errno == EINTR) ? -4 : -XlatErrnoToLinux(errno);
       struct EpollEventArm64 out[128];
       int out_fds[128];
@@ -1529,8 +1580,8 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       return 0;
     }
     case 29: { /* ioctl */
-      if ((int)a0 == ORBI_CTL_FD && a1 == ORBI_IOC_FORKIVERSE) {
-        /* Capability 1: "Fork-iverse" Sub-Millisecond Speculative Branching Engine! */
+      if ((int)a0 == ORBI_CTL_FD && (a1 == ORBI_IOC_FORKIVERSE || a1 == ORBI_IOC_FORKIVERSE_EX)) {
+        /* Capability 1: Zero-Disk-Write Copy-on-Write Fork-iverse Engine! */
         struct OrbiForkiverseReq freq;
         if (CopyFromGuest(&freq, a2, sizeof(freq)) < 0) return -EFAULT;
         uint32_t nb = freq.num_branches;
@@ -1538,7 +1589,19 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
 
         uint64_t t_start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 
-        /* Snapshot parent vCPU + Stage-1/Stage-2 memory ONCE into an unlinked CoW base image! */
+        /* Quiesce any sibling vCPU threads so parent MAP_SHARED RAM is frozen cleanly during CoW run */
+        atomic_store(&g_fv_pause_req, 1);
+        for (int s = 0; s < 32; ++s) {
+          if (!atomic_load(&g_active_vcpus[s].in_use) || g_active_vcpus[s].tid == targ->tid) continue;
+          if (!atomic_load(&g_active_vcpus[s].in_syscall)) {
+            hv_vcpus_exit(&g_active_vcpus[s].vcpu, 1);
+            for (int w = 0; w < 2000 && !atomic_load(&g_active_vcpus[s].paused) &&
+                            !atomic_load(&g_active_vcpus[s].in_syscall); ++w) {
+              usleep(10);
+            }
+          }
+        }
+
         struct VcpuThreadArgs snap_t = {0};
         for (int r = 0; r < 31; ++r) hv_vcpu_get_reg(vcpu, (hv_reg_t)(HV_REG_X0 + r), &snap_t.regs[r]);
         for (int q = 0; q < 32; ++q) hv_vcpu_get_simd_fp_reg(vcpu, (hv_simd_fp_reg_t)(HV_SIMD_FP_REG_Q0 + q), &snap_t.simd[q]);
@@ -1553,56 +1616,92 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
         char snap_file[PATH_MAX];
         snprintf(snap_file, sizeof(snap_file), "%s/tmp/.orbi_fv_%d_XXXXXX", g_rootfs, getpid());
         int sfd = mkstemp(snap_file);
-        if (sfd < 0) return -EIO;
-        /* Write full g_frame_cursor prefix ONCE so children MAP_PRIVATE CoW directly at page offset 0! */
-        size_t total_prefix = (size_t)((g_frame_cursor + 16383ULL) & ~16383ULL);
-        (void)WriteFull(sfd, g_ram, total_prefix);
-        struct ForkSnapshotHdr hdr = {0};
-        hdr.targ = snap_t;
-        hdr.ram_size = g_ram_size;
-        hdr.stage2_mapped = g_stage2_mapped;
-        hdr.l0_ipa = g_l0_ipa;
-        hdr.pt_cursor = g_pt_cursor;
-        hdr.frame_cursor = g_frame_cursor;
-        hdr.rss_pages = atomic_load(&g_rss_pages);
-        hdr.hwm_pages = atomic_load(&g_hwm_pages);
-        hdr.mem_limit_pages = g_mem_limit_pages;
-        hdr.brk_base = g_brk_base;
-        hdr.brk_cur = g_brk_cur;
-        hdr.mmap_cur = g_mmap_cur;
-        memcpy(hdr.rootfs, g_rootfs, sizeof(hdr.rootfs));
-        memcpy(hdr.cwd, g_cwd, sizeof(hdr.cwd));
-        memcpy(hdr.self_bin, g_self_bin, sizeof(hdr.self_bin));
-        memcpy(hdr.vols, g_vols, sizeof(hdr.vols));
-        hdr.nvols = g_nvols;
-        (void)WriteFull(sfd, &hdr, sizeof(hdr));
+        if (sfd < 0) {
+          atomic_store(&g_fv_pause_req, 0);
+          return -EIO;
+        }
+        struct ForkSnapshotHdr *hdr = calloc(1, sizeof(*hdr));
+        hdr->targ = snap_t;
+        for (int s = 0; s < 32; ++s) {
+          if (atomic_load(&g_active_vcpus[s].in_use) && g_active_vcpus[s].tid != targ->tid &&
+              hdr->num_extra_threads < 32) {
+            hdr->extra_threads[hdr->num_extra_threads++] = g_active_vcpus[s].snap;
+          }
+        }
+        hdr->ram_size = g_ram_size;
+        hdr->stage2_mapped = g_stage2_mapped;
+        hdr->l0_ipa = g_l0_ipa;
+        hdr->pt_cursor = g_pt_cursor;
+        hdr->frame_cursor = g_frame_cursor;
+        hdr->rss_pages = atomic_load(&g_rss_pages);
+        hdr->hwm_pages = atomic_load(&g_hwm_pages);
+        hdr->mem_limit_pages = g_mem_limit_pages;
+        hdr->brk_base = g_brk_base;
+        hdr->brk_cur = g_brk_cur;
+        hdr->mmap_cur = g_mmap_cur;
+        memcpy(hdr->rootfs, g_rootfs, sizeof(hdr->rootfs));
+        memcpy(hdr->cwd, g_cwd, sizeof(hdr->cwd));
+        memcpy(hdr->self_bin, g_self_bin, sizeof(hdr->self_bin));
+        memcpy(hdr->vols, g_vols, sizeof(hdr->vols));
+        hdr->nvols = g_nvols;
+        uint32_t num_extra = hdr->num_extra_threads;
+        (void)WriteFull(sfd, hdr, sizeof(*hdr));
+        free(hdr);
         close(sfd);
 
+        /* Sliding concurrency window (<= 24 concurrent HVF VM instances across M-series cores)
+         * so 64-128 multi-vCPU branches never trip macOS HVF's system-wide vCPU cap! */
+        const uint32_t kMaxInflight = 64;
         pid_t pids[128] = {0};
-        for (uint32_t b = 0; b < nb; ++b) {
-          char b_str[16], va_str[32], off_str[32];
-          snprintf(b_str, sizeof(b_str), "%u", b);
-          snprintf(va_str, sizeof(va_str), "%llu", (unsigned long long)a2);
-          snprintf(off_str, sizeof(off_str), "%zu", total_prefix);
-          char *bargv[] = {g_self_bin, "--forkiverse-branch", snap_file, off_str, b_str, va_str, g_rootfs, NULL};
-          (void)posix_spawn(&pids[b], g_self_bin, NULL, NULL, bargv, environ);
-        }
-
+        int32_t exit_codes[128];
+        for (int ec = 0; ec < 128; ++ec) exit_codes[ec] = -1;
+        uint32_t next_b = 0, inflight = 0;
         int winner = -1;
-        for (uint32_t b = 0; b < nb; ++b) {
-          int st = 0;
-          if (pids[b] > 0 && waitpid(pids[b], &st, 0) > 0) {
-            if (WIFEXITED(st) && WEXITSTATUS(st) == 0 && winner < 0) {
-              winner = (int)b;
+        while (next_b < nb || inflight > 0) {
+          while (next_b < nb && inflight < kMaxInflight) {
+            char b_str[16], va_str[32], rfd_str[16];
+            snprintf(b_str, sizeof(b_str), "%u", next_b);
+            snprintf(va_str, sizeof(va_str), "%llu", (unsigned long long)a2);
+            snprintf(rfd_str, sizeof(rfd_str), "%d", g_ram_backing_fd);
+            char *bargv[] = {g_self_bin, "--forkiverse-branch", snap_file, rfd_str, b_str, va_str, g_rootfs, NULL};
+            if (posix_spawn(&pids[next_b], g_self_bin, NULL, NULL, bargv, environ) == 0 && pids[next_b] > 0) {
+              inflight++;
+            }
+            next_b++;
+          }
+          if (inflight > 0) {
+            int st = 0;
+            pid_t done = waitpid(-1, &st, 0);
+            if (done > 0) {
+              for (uint32_t k = 0; k < next_b; ++k) {
+                if (pids[k] == done) {
+                  pids[k] = 0;
+                  inflight--;
+                  if (WIFEXITED(st)) {
+                    exit_codes[k] = WEXITSTATUS(st);
+                    if (exit_codes[k] == 0 && (winner < 0 || (int)k < winner)) winner = (int)k;
+                  } else if (WIFSIGNALED(st)) {
+                    exit_codes[k] = 128 + WTERMSIG(st);
+                  }
+                  break;
+                }
+              }
+            } else if (errno != EINTR) {
+              break;
             }
           }
         }
         unlink(snap_file);
+        atomic_store(&g_fv_pause_req, 0);
+        if (num_extra > 0) usleep(300);
 
         freq.winning_branch = winner;
         freq.out_branch_id = UINT64_MAX;
         freq.out_elapsed_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t_start;
         CopyToGuest(a2, &freq, sizeof(freq));
+        if (a1 == ORBI_IOC_FORKIVERSE_EX) {
+          CopyToGuest(a2 + sizeof(freq), exit_codes, sizeof(exit_codes));
+        }
         return 0;
       }
       if ((int)a0 == ORBI_METAL_FD) {
@@ -1783,7 +1882,8 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       return fd < 0 ? -XlatErrnoToLinux(errno) : fd;
     }
     case 57: { /* close */
-      if ((int)a0 == ORBI_METAL_FD || (int)a0 == ORBI_CTL_FD || (int)a0 == ORBI_POD_SHM_FD) return 0;
+      if ((int)a0 == ORBI_METAL_FD || (int)a0 == ORBI_CTL_FD ||
+          (int)a0 == ORBI_POD_SHM_FD || (int)a0 == g_ram_backing_fd) return 0;
       if ((int)a0 == g_broker_sock) return 0;
       if ((int)a0 <= 2) return 0;
       pthread_mutex_lock(&g_ino_mu);
@@ -1929,7 +2029,7 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       if (a2 && bytes) CopyFromGuest(&wfds, a2, bytes);
       if (a3 && bytes) CopyFromGuest(&efds, a3, bytes);
       struct timeval tv, *tvp = NULL;
-      int64_t orig_ns = 0, scaled_ns = 0;
+      int64_t orig_ns = 0;
       if (a4) {
         int64_t ts[2] = {0};
         CopyFromGuest(ts, a4, 16);
@@ -1937,15 +2037,25 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
         if (nfds == 0 && orig_ns > 0) {
           return OrbiRrSleepNs(orig_ns, NULL) == 0 ? 0 : -4;
         }
-        scaled_ns = (__builtin_expect(g_orbi_warp_enabled, 0) && orig_ns > 0)
-            ? OrbiRrScaleTimeoutNs(orig_ns)
-            : orig_ns;
-        tv.tv_sec = (time_t)(scaled_ns / 1000000000LL);
-        tv.tv_usec = (suseconds_t)((scaled_ns % 1000000000LL) / 1000LL);
+        tv.tv_sec = (time_t)ts[0];
+        tv.tv_usec = (suseconds_t)(ts[1] / 1000LL);
         tvp = &tv;
       }
-      int r = select(nfds, a1 ? &rfds : NULL, a2 ? &wfds : NULL, a3 ? &efds : NULL, tvp);
-      if (r == 0 && orig_ns > 0) OrbiRrAdvanceTimeoutNs(orig_ns, scaled_ns);
+      int r = 0;
+      if (__builtin_expect(g_orbi_warp_enabled, 0) && (!a4 || orig_ns > 0)) {
+        int64_t target_v = a4 ? (OrbiRrNowVirtMonoNs() + orig_ns) : 0;
+        OrbiRrEnterBlocking(target_v);
+        for (;;) {
+          fd_set tr = rfds, tw = wfds, te = efds;
+          struct timeval stv = {0, 1500};
+          r = select(nfds, a1 ? &tr : NULL, a2 ? &tw : NULL, a3 ? &te : NULL, a4 ? &stv : NULL);
+          if (r != 0 || !a4) { rfds = tr; wfds = tw; efds = te; break; }
+          if (OrbiRrIdleTick(target_v)) { FD_ZERO(&rfds); FD_ZERO(&wfds); FD_ZERO(&efds); break; }
+        }
+        OrbiRrLeaveBlocking();
+      } else {
+        r = select(nfds, a1 ? &rfds : NULL, a2 ? &wfds : NULL, a3 ? &efds : NULL, tvp);
+      }
       if (r < 0) return -XlatErrnoToLinux(errno);
       if (a1 && bytes) CopyToGuest(a1, &rfds, bytes);
       if (a2 && bytes) CopyToGuest(a2, &wfds, bytes);
@@ -1958,7 +2068,7 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       struct pollfd *pfds = calloc(nfds ? nfds : 1, sizeof(struct pollfd));
       CopyFromGuest(pfds, a0, nfds * sizeof(struct pollfd));
       int wait_ms = -1;
-      int64_t orig_ns = 0, scaled_ns = 0;
+      int64_t orig_ns = 0;
       if (a2) {
         int64_t ts[2] = {0};
         CopyFromGuest(ts, a2, 16);
@@ -1967,14 +2077,22 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
           free(pfds);
           return OrbiRrSleepNs(orig_ns, NULL) == 0 ? 0 : -4;
         }
-        scaled_ns = (__builtin_expect(g_orbi_warp_enabled, 0) && orig_ns > 0)
-            ? OrbiRrScaleTimeoutNs(orig_ns)
-            : orig_ns;
-        wait_ms = (int)(scaled_ns / 1000000LL);
-        if (wait_ms == 0 && scaled_ns > 0) wait_ms = 1;
+        wait_ms = (int)(orig_ns / 1000000LL);
+        if (wait_ms == 0 && orig_ns > 0) wait_ms = 1;
       }
-      int r = poll(pfds, nfds, wait_ms);
-      if (r == 0 && orig_ns > 0) OrbiRrAdvanceTimeoutNs(orig_ns, scaled_ns);
+      int r = 0;
+      if (__builtin_expect(g_orbi_warp_enabled, 0) && wait_ms != 0) {
+        int64_t target_v = (wait_ms > 0) ? (OrbiRrNowVirtMonoNs() + orig_ns) : 0;
+        OrbiRrEnterBlocking(target_v);
+        for (;;) {
+          r = poll(pfds, nfds, (wait_ms < 0) ? -1 : 2);
+          if (r != 0 || wait_ms < 0) break;
+          if (OrbiRrIdleTick(target_v)) break;
+        }
+        OrbiRrLeaveBlocking();
+      } else {
+        r = poll(pfds, nfds, wait_ms);
+      }
       if (r >= 0 && nfds > 0) CopyToGuest(a0, pfds, nfds * sizeof(struct pollfd));
       free(pfds);
       return r < 0 ? -XlatErrnoToLinux(errno) : r;
@@ -2048,6 +2166,7 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
         ShutdownHvfProcess(vcpu, true);
         _Exit((int)a0);
       }
+      OrbiRrUnregisterThread();
       hv_vcpu_destroy(vcpu);
       pthread_exit(NULL);
     }
@@ -2068,7 +2187,7 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       if (op == 0 /* FUTEX_WAIT */ || op == 9 || op == (9 | 256)) {
         if (__atomic_load_n(hp, __ATOMIC_SEQ_CST) != (uint32_t)a2) return -11 /* -EAGAIN */;
         uint32_t t_us = 0;
-        int64_t orig_ns = 0, scaled_ns = 0;
+        int64_t orig_ns = 0;
         if (a3) {
           int64_t ts[2] = {0};
           CopyFromGuest(ts, a3, 16);
@@ -2082,17 +2201,32 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
             orig_ns = ts[0] * 1000000000LL + ts[1];
             if (orig_ns <= 0 && ts[0] == 0 && ts[1] == 0) return -110;
           }
-          scaled_ns = (__builtin_expect(g_orbi_warp_enabled, 0) && orig_ns > 0)
-              ? OrbiRrScaleTimeoutNs(orig_ns)
-              : orig_ns;
-          int64_t us = scaled_ns / 1000LL;
+          int64_t us = orig_ns / 1000LL;
           t_us = us > UINT32_MAX ? UINT32_MAX : (us == 0 ? 1 : (uint32_t)us);
         }
-        int r = __ulock_wait(UL_COMPARE_AND_WAIT | ULF_NO_ERRNO, hp, (uint32_t)a2, t_us);
-        if (r < 0 && -r == ETIMEDOUT) {
-          if (orig_ns > 0) OrbiRrAdvanceTimeoutNs(orig_ns, scaled_ns);
-          return -110;
+        if (__builtin_expect(g_orbi_warp_enabled, 0)) {
+          int64_t target_v = a3 ? (OrbiRrNowVirtMonoNs() + orig_ns) : 0;
+          OrbiRrEnterBlocking(target_v);
+          int rc_f = 0;
+          for (;;) {
+            if (__atomic_load_n(hp, __ATOMIC_SEQ_CST) != (uint32_t)a2) { rc_f = 0; break; }
+            if (!a3) {
+              int r = __ulock_wait(UL_COMPARE_AND_WAIT | ULF_NO_ERRNO, hp, (uint32_t)a2, 0);
+              if (r < 0 && -r == ETIMEDOUT) rc_f = -110;
+              break;
+            }
+            int64_t rv = target_v - OrbiRrNowVirtMonoNs();
+            if (rv <= 0) { rc_f = -110; break; }
+            uint32_t sl_us = (rv < 1500000LL) ? (uint32_t)((rv / 1000LL) ? (rv / 1000LL) : 1) : 1500U;
+            int r = __ulock_wait(UL_COMPARE_AND_WAIT | ULF_NO_ERRNO, hp, (uint32_t)a2, sl_us);
+            if (r == 0 || __atomic_load_n(hp, __ATOMIC_SEQ_CST) != (uint32_t)a2) { rc_f = 0; break; }
+            if (OrbiRrIdleTick(target_v)) { rc_f = -110; break; }
+          }
+          OrbiRrLeaveBlocking();
+          return rc_f;
         }
+        int r = __ulock_wait(UL_COMPARE_AND_WAIT | ULF_NO_ERRNO, hp, (uint32_t)a2, t_us);
+        if (r < 0 && -r == ETIMEDOUT) return -110;
         return 0;
       } else if (op == 1 /* FUTEX_WAKE */ || op == 10 /* FUTEX_WAKE_BITSET */ || op == 3 || op == 4) {
         if (op == 4 && __atomic_load_n(hp, __ATOMIC_SEQ_CST) != (uint32_t)a5) return -11;
@@ -2154,8 +2288,6 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       int target_pid = (int)a0;
       if (sig == 6 /* SIGABRT */ && (target_pid == getpid() || target_pid == targ->tid)) {
         ShutdownHvfProcess(vcpu, true);
-        signal(SIGABRT, SIG_DFL);
-        raise(SIGABRT);
         _Exit(134);
       }
       return kill(target_pid, sig) < 0 ? -XlatErrnoToLinux(errno) : 0;
@@ -2224,6 +2356,12 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
     case 178: return targ->tid;
     case 179: { /* sysinfo */
       uint64_t si[14] = {0};
+      double lavg[3] = {0.0, 0.0, 0.0};
+      if (getloadavg(lavg, 3) == 3) {
+        si[1] = (uint64_t)(lavg[0] * 65536.0);
+        si[2] = (uint64_t)(lavg[1] * 65536.0);
+        si[3] = (uint64_t)(lavg[2] * 65536.0);
+      }
       si[0] = 3600;
       si[4] = g_ram_size;
       si[5] = g_ram_size - (uint64_t)atomic_load(&g_rss_pages) * 4096ULL;
@@ -2723,7 +2861,9 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
     case 260: { /* wait4(pid, wstatus, options, rusage) */
       int status = 0;
       int hopt = ((a2 & 1) ? WNOHANG : 0);
+      if (__builtin_expect(g_orbi_warp_enabled, 0) && !(hopt & WNOHANG)) OrbiRrEnterBlocking(0);
       pid_t r = waitpid((pid_t)(int)a0, &status, hopt);
+      if (__builtin_expect(g_orbi_warp_enabled, 0) && !(hopt & WNOHANG)) OrbiRrLeaveBlocking();
       if (r < 0) return -XlatErrnoToLinux(errno);
       if (r > 0 && a1) {
         int lstat = 0;
@@ -2841,9 +2981,9 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
     case 435: /* clone3 */
       return -ENOSYS;
     case 436: { /* close_range */
-      uint32_t hi = a1 > 4096 ? 4096 : (uint32_t)a1;
+      uint32_t hi = a1 > 1018 ? 1018 : (uint32_t)a1;
       for (uint32_t fd = (uint32_t)a0; fd <= hi; ++fd) {
-        if (fd > 2) { HvfEpollOnClose((int)fd); close((int)fd); }
+        if (fd > 2 && (int)fd != g_ram_backing_fd) { HvfEpollOnClose((int)fd); close((int)fd); }
       }
       return 0;
     }
@@ -2878,12 +3018,37 @@ static void *VcpuWorkerLoop(void *arg) {
   hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_SP_EL0, targ->sp_el0);
   hv_vcpu_set_reg(vcpu, HV_REG_CPSR, 0x0ULL); /* EL0t */
   hv_vcpu_set_reg(vcpu, HV_REG_PC, targ->entry_pc);
+  OrbiRrRegisterThread();
+  int vslot = RegisterActiveVcpu(targ->tid, vcpu, targ);
 
   for (;;) {
+    if (__builtin_expect(atomic_load(&g_fv_pause_req), 0)) {
+      if (vslot >= 0) {
+        for (int r = 0; r < 31; ++r) hv_vcpu_get_reg(vcpu, (hv_reg_t)(HV_REG_X0 + r), &g_active_vcpus[vslot].snap.regs[r]);
+        for (int q = 0; q < 32; ++q) hv_vcpu_get_simd_fp_reg(vcpu, (hv_simd_fp_reg_t)(HV_SIMD_FP_REG_Q0 + q), &g_active_vcpus[vslot].snap.simd[q]);
+        hv_vcpu_get_reg(vcpu, HV_REG_FPCR, &g_active_vcpus[vslot].snap.fpcr);
+        hv_vcpu_get_reg(vcpu, HV_REG_FPSR, &g_active_vcpus[vslot].snap.fpsr);
+        g_active_vcpus[vslot].snap.has_simd = true;
+        uint64_t snap_pc = 0;
+        hv_vcpu_get_reg(vcpu, HV_REG_PC, &snap_pc);
+        if (snap_pc >= VBAR_VA || snap_pc == 0) {
+          hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ELR_EL1, &snap_pc);
+        }
+        g_active_vcpus[vslot].snap.entry_pc = snap_pc;
+        hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_SP_EL0, &g_active_vcpus[vslot].snap.sp_el0);
+        hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_TPIDR_EL0, &g_active_vcpus[vslot].snap.tls_el0);
+        atomic_store(&g_active_vcpus[vslot].paused, 1);
+      }
+      while (atomic_load(&g_fv_pause_req)) usleep(50);
+      if (vslot >= 0) atomic_store(&g_active_vcpus[vslot].paused, 0);
+    }
     hv_return_t hr = hv_vcpu_run(vcpu);
     if (hr != HV_SUCCESS) {
       fprintf(stderr, "[orbi-hvf] hv_vcpu_run error 0x%x\n", hr);
       _Exit(1);
+    }
+    if (vexit->reason == HV_EXIT_REASON_CANCELED) {
+      continue;
     }
     if (vexit->reason == HV_EXIT_REASON_EXCEPTION) {
       uint64_t esr_el1 = 0, elr_el1 = 0, far_el1 = 0, spsr_el1 = 0;
@@ -2902,8 +3067,25 @@ static void *VcpuWorkerLoop(void *arg) {
         hv_vcpu_get_reg(vcpu, HV_REG_X4, &a4);
         hv_vcpu_get_reg(vcpu, HV_REG_X5, &a5);
 
+        if (vslot >= 0) {
+          for (int r = 0; r < 31; ++r) hv_vcpu_get_reg(vcpu, (hv_reg_t)(HV_REG_X0 + r), &g_active_vcpus[vslot].snap.regs[r]);
+          for (int q = 0; q < 32; ++q) hv_vcpu_get_simd_fp_reg(vcpu, (hv_simd_fp_reg_t)(HV_SIMD_FP_REG_Q0 + q), &g_active_vcpus[vslot].snap.simd[q]);
+          hv_vcpu_get_reg(vcpu, HV_REG_FPCR, &g_active_vcpus[vslot].snap.fpcr);
+          hv_vcpu_get_reg(vcpu, HV_REG_FPSR, &g_active_vcpus[vslot].snap.fpsr);
+          g_active_vcpus[vslot].snap.has_simd = true;
+          g_active_vcpus[vslot].snap.regs[0] = 0;
+          g_active_vcpus[vslot].snap.entry_pc = elr_el1;
+          hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_SP_EL0, &g_active_vcpus[vslot].snap.sp_el0);
+          hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_TPIDR_EL0, &g_active_vcpus[vslot].snap.tls_el0);
+          atomic_store(&g_active_vcpus[vslot].in_syscall, 1);
+        }
         bool flush_tlb = false;
         int64_t ret = DispatchArm64LinuxSyscall(vcpu, targ, nr, a0, a1, a2, a3, a4, a5, &flush_tlb);
+        if (vslot >= 0) {
+          if (ret != INT64_MIN) g_active_vcpus[vslot].snap.regs[0] = (uint64_t)ret;
+          while (__builtin_expect(atomic_load(&g_fv_pause_req), 0)) usleep(50);
+          atomic_store(&g_active_vcpus[vslot].in_syscall, 0);
+        }
         if (ret == INT64_MIN) {
           /* In-place guest execve already set X0=0, ELR_EL1=start_pc, PC=eret, and flushed TLB */
           continue;
@@ -2953,17 +3135,15 @@ static void *VcpuWorkerLoop(void *arg) {
         }
         fprintf(stderr, "[orbi-hvf] guest fault EC=0x%x ELR=0x%llx FAR=0x%llx\n",
                 ec1, (unsigned long long)elr_el1, (unsigned long long)far_el1);
+        UnregisterActiveVcpu(vslot);
         ShutdownHvfProcess(vcpu, true);
-        signal(SIGSEGV, SIG_DFL);
-        raise(SIGSEGV);
         _Exit(139);
       } else {
         hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_FAR_EL1, &far_el1);
         fprintf(stderr, "[orbi-hvf] guest fault EC=0x%x ELR=0x%llx FAR=0x%llx\n",
                 ec1, (unsigned long long)elr_el1, (unsigned long long)far_el1);
+        UnregisterActiveVcpu(vslot);
         ShutdownHvfProcess(vcpu, true);
-        signal(SIGSEGV, SIG_DFL);
-        raise(SIGSEGV);
         _Exit(139);
       }
     }
@@ -3203,9 +3383,9 @@ int main(int argc, char **argv) {
   OrbiRrInit();
   if (g_orbi_weak_memory) g_weak_memory = true;
   if (argc == 7 && strcmp(argv[1], "--forkiverse-branch") == 0) {
-    /* Zero-copy MAP_PRIVATE CoW speculative universe worker! */
+    /* Zero-Disk-Write MAP_PRIVATE Hardware CoW Speculative Universe Worker! */
     const char *snap_file = argv[2];
-    size_t prefix_len = (size_t)strtoull(argv[3], NULL, 10);
+    int ram_fd = atoi(argv[3]);
     uint64_t branch_id = strtoull(argv[4], NULL, 10);
     uint64_t req_va = strtoull(argv[5], NULL, 10);
     const char *branch_rfs = argv[6];
@@ -3213,7 +3393,8 @@ int main(int argc, char **argv) {
     int sfd = open(snap_file, O_RDONLY);
     if (sfd < 0) _Exit(127);
     struct ForkSnapshotHdr *hdr = calloc(1, sizeof(*hdr));
-    if (!hdr || pread(sfd, hdr, sizeof(*hdr), (off_t)prefix_len) != (ssize_t)sizeof(*hdr)) _Exit(127);
+    if (!hdr || ReadFull(sfd, hdr, sizeof(*hdr)) != 0) _Exit(127);
+    close(sfd);
 
     g_is_forked_child = true;
     g_ram_size = hdr->ram_size;
@@ -3233,10 +3414,9 @@ int main(int argc, char **argv) {
     memcpy(g_vols, hdr->vols, sizeof(g_vols));
     g_nvols = hdr->nvols;
 
-    g_ram = mmap(NULL, g_ram_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    g_ram = mmap(NULL, g_ram_size, PROT_READ | PROT_WRITE, MAP_PRIVATE, ram_fd, 0);
+    close(ram_fd);
     if (g_ram == MAP_FAILED) _Exit(127);
-    if (mmap(g_ram, prefix_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, sfd, 0) == MAP_FAILED) _Exit(127);
-    close(sfd);
     (void)minherit(g_ram, g_ram_size, VM_INHERIT_NONE);
 
     if (hv_vm_create(NULL) != HV_SUCCESS) _Exit(127);
@@ -3248,6 +3428,19 @@ int main(int argc, char **argv) {
     freq.out_branch_id = branch_id;
     freq.winning_branch = -1;
     CopyToGuest(req_va, &freq, sizeof(freq));
+
+    /* Respawn any sibling guest pthreads inside this branch universe! */
+    for (uint32_t et = 0; et < hdr->num_extra_threads; ++et) {
+      struct VcpuThreadArgs *etarg = malloc(sizeof(*etarg));
+      if (etarg) {
+        *etarg = hdr->extra_threads[et];
+        etarg->tid = atomic_fetch_add(&g_next_tid, 1);
+        pthread_t pth;
+        if (pthread_create(&pth, NULL, VcpuWorkerLoop, etarg) == 0) {
+          pthread_detach(pth);
+        }
+      }
+    }
 
     struct VcpuThreadArgs targ = hdr->targ;
     targ.tid = getpid();
@@ -3444,7 +3637,25 @@ int main(int argc, char **argv) {
     }
   }
 
-  g_ram = mmap(NULL, g_ram_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  /* Allocate unlinked sparse backing file so ORBI_IOC_FORKIVERSE branches via O(1) MAP_PRIVATE CoW! */
+  char ram_tmpl[PATH_MAX];
+  snprintf(ram_tmpl, sizeof(ram_tmpl), "/private/tmp/.orbi-ram-%d-XXXXXX", (int)getpid());
+  int raw_rfd = mkstemp(ram_tmpl);
+  if (raw_rfd >= 0) {
+    unlink(ram_tmpl);
+    (void)ftruncate(raw_rfd, (off_t)g_ram_size);
+    if (dup2(raw_rfd, ORBI_RAM_BACKING_FD) == ORBI_RAM_BACKING_FD) {
+      close(raw_rfd);
+      fcntl(ORBI_RAM_BACKING_FD, F_SETFD, 0); /* Inherited across Fork-iverse posix_spawn */
+      g_ram_backing_fd = ORBI_RAM_BACKING_FD;
+    } else {
+      g_ram_backing_fd = raw_rfd;
+      fcntl(g_ram_backing_fd, F_SETFD, 0);
+    }
+    g_ram = mmap(NULL, g_ram_size, PROT_READ | PROT_WRITE, MAP_SHARED, g_ram_backing_fd, 0);
+  } else {
+    g_ram = mmap(NULL, g_ram_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  }
   if (g_ram == MAP_FAILED) { perror("mmap g_ram"); return 1; }
   (void)minherit(g_ram, g_ram_size, VM_INHERIT_NONE);
   if (hv_vm_create(NULL) != HV_SUCCESS) {

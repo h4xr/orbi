@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-Orbi Zero-Knowledge Secret & Capability Broker Proxy (RCE-Proof AI Sandboxes)
-Runs OUTSIDE the container's Seatbelt jail. The container never receives raw API keys
-in environment variables or memory; instead, it talks through this capability broker,
-which verifies the target `Host` against an explicit cryptographic/policy allowlist
-before injecting secret headers in-flight. Exfiltration to any non-allowlisted host
-is rejected with HTTP 403 and zero secret exposure.
+Orbi Host-Side Credential Injection Broker Proxy
+Runs OUTSIDE the container's Seatbelt jail. Raw API key bytes stay in the host
+broker outside container environment variables and guest RAM; requests to
+non-allowlisted hosts are rejected with HTTP 403. Note: a compromised guest can
+still make authorized requests to allow-listed hosts via the broker, so host
+allow-list policy scoping remains essential.
 """
 import http.client
 import http.server

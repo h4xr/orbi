@@ -291,9 +291,12 @@ MapError:
   return (uintptr_t)efault0();
 }
 
-u8 *LookupAddress2(struct Machine *m, i64 virt, u64 mask, u64 need) {
+static u8 *LookupAddress2Impl(struct Machine *m, i64 virt, u64 mask, u64 need, bool flush_weak) {
   u8 *host;
   u64 entry;
+  if (UNLIKELY(flush_weak && g_orbi_weak_memory)) {
+    OrbiWeakFlushIfPending();
+  }
   if (LIKELY(!m->insyscall && !m->metal && m->mode.omode == XED_MODE_LONG &&
              !atomic_load_explicit(&m->invalidated, memory_order_relaxed))) {
     i64 vpage = virt & -4096;
@@ -348,6 +351,10 @@ u8 *LookupAddress2(struct Machine *m, i64 virt, u64 mask, u64 need) {
     m->segvcode = SEGV_MAPERR_LINUX;
     return (u8 *)efault0();
   }
+}
+
+u8 *LookupAddress2(struct Machine *m, i64 virt, u64 mask, u64 need) {
+  return LookupAddress2Impl(m, virt, mask, need, true);
 }
 
 u8 *LookupAddress(struct Machine *m, i64 virt) {
@@ -476,10 +483,13 @@ void CommitStash(struct Machine *m) {
   m->stashaddr = 0;
 }
 
-u8 *ReserveAddress(struct Machine *m, i64 v, size_t n, bool writable) {
+static u8 *ReserveAddressImpl(struct Machine *m, i64 v, size_t n, bool writable, bool flush_weak) {
   long k;
   u64 mask, need;
   u8 *res, *p1, *p2;
+  if (UNLIKELY(flush_weak && g_orbi_weak_memory)) {
+    OrbiWeakFlushIfPending();
+  }
   if (HasLinearMapping()) {
     return ToHost(v);
   }
@@ -520,9 +530,10 @@ u8 *ReserveAddress(struct Machine *m, i64 v, size_t n, bool writable) {
     need = 0;
   }
   if ((v & 4095) + n <= 4096) {
-    if ((res = LookupAddress2(m, v, mask, need))) {
+    if ((res = LookupAddress2Impl(m, v, mask, need, flush_weak))) {
       if (!IsRomAddressImpl(m, res, writable))
         return res;
+      if (!flush_weak) OrbiWeakFlushIfPending();
       p1 = res;
       m->stashaddr = v;
       m->opcache->stashsize = n;
@@ -536,6 +547,7 @@ u8 *ReserveAddress(struct Machine *m, i64 v, size_t n, bool writable) {
       ThrowSegmentationFault(m, v);
     }
   }
+  if (!flush_weak) OrbiWeakFlushIfPending();
   STATISTIC(++page_overlaps);
   unassert(n <= 4096);
   m->stashaddr = v;
@@ -543,8 +555,8 @@ u8 *ReserveAddress(struct Machine *m, i64 v, size_t n, bool writable) {
   m->opcache->writable = writable;
   res = m->opcache->stash;
   k = 4096 - (v & 4095);
-  if ((p1 = LookupAddress2(m, v, mask, need))) {
-    if ((p2 = LookupAddress2(m, v + k, mask, need))) {
+  if ((p1 = LookupAddress2Impl(m, v, mask, need, true))) {
+    if ((p2 = LookupAddress2Impl(m, v + k, mask, need, true))) {
       IGNORE_RACES_START();
       memcpy(res, p1, k);
       memcpy(res + k, p2, n - k);
@@ -556,6 +568,14 @@ u8 *ReserveAddress(struct Machine *m, i64 v, size_t n, bool writable) {
   } else {
     ThrowSegmentationFault(m, v);
   }
+}
+
+u8 *ReserveAddress(struct Machine *m, i64 v, size_t n, bool writable) {
+  return ReserveAddressImpl(m, v, n, writable, true);
+}
+
+u8 *ReserveAddressWeak(struct Machine *m, i64 v, size_t n, bool writable) {
+  return ReserveAddressImpl(m, v, n, writable, false);
 }
 
 static u8 *AccessRam2(struct Machine *m, i64 v, size_t n, void *p[2], u8 *tmp,

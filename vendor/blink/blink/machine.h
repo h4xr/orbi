@@ -576,6 +576,7 @@ u8 *Load(struct Machine *, i64, size_t, u8 *);
 u8 *MallocPage(void);
 u8 *RealAddress(struct Machine *, i64);
 u8 *ReserveAddress(struct Machine *, i64, size_t, bool);
+u8 *ReserveAddressWeak(struct Machine *, i64, size_t, bool);
 u8 *ResolveAddress(struct Machine *, i64);
 u8 *GetAddress(struct Machine *, i64);
 void CommitStash(struct Machine *);

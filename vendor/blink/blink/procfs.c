@@ -1411,7 +1411,8 @@ static int ProcfsPiddirStatusRead(struct VfsInfo *info,
       "voluntary_ctxt_switches:\t1\n"
       "nonvoluntary_ctxt_switches:\t1\n"
       "OrbiHwTSO:\t%d\n"
-      "OrbiWeakMemory:\t%d\n",
+      "OrbiWeakMemory:\t%d\n"
+      "OrbiChaosHits:\t%llu\n",
       comm, pid, pid, ppid,
       uid, euid, uid, euid,
       gid, egid, gid, egid,
@@ -1424,7 +1425,8 @@ static int ProcfsPiddirStatusRead(struct VfsInfo *info,
       (unsigned long long)rss_kb,
       threads,
       g_orbi_weak_memory ? 0 : 1,
-      g_orbi_weak_memory ? 1 : 0);
+      g_orbi_weak_memory ? 1 : 0,
+      (unsigned long long)atomic_load_explicit(&g_orbi_chaos_hits, memory_order_relaxed));
   openfile->index = 1;
   return 0;
 }

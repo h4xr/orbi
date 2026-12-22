@@ -705,6 +705,7 @@ def cmd_run(args):
 
     m["cmd"] = " ".join(args.command)
     save_meta(name, m)
+    rc = 1
     try:
         rc = run_supervised(name, full_cmd, env)
     finally:
@@ -716,26 +717,26 @@ def cmd_run(args):
                 os.remove(wshm)
             except OSError:
                 pass
-    if args.rm:
-        for ext in (".json", ".log", ".pgids.json"):
-            p = os.path.join(CTRS_DIR, f".{name}{ext}")
-            if os.path.exists(p):
+        if args.rm:
+            for ext in (".json", ".log", ".pgids.json"):
+                p = os.path.join(CTRS_DIR, f".{name}{ext}")
+                if os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+            if os.path.exists(m["rootfs"]):
+                trash = os.path.join(CTRS_DIR, f".trash-{name}-{os.getpid()}")
                 try:
-                    os.remove(p)
+                    os.rename(m["rootfs"], trash)
+                    subprocess.Popen(
+                        ["/bin/rm", "-rf", trash],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
                 except OSError:
-                    pass
-        if os.path.exists(m["rootfs"]):
-            trash = os.path.join(CTRS_DIR, f".trash-{name}-{os.getpid()}")
-            try:
-                os.rename(m["rootfs"], trash)
-                subprocess.Popen(
-                    ["/bin/rm", "-rf", trash],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
-            except OSError:
-                shutil.rmtree(m["rootfs"], ignore_errors=True)
+                    shutil.rmtree(m["rootfs"], ignore_errors=True)
     sys.exit(rc)
 
 def cmd_exec(args):

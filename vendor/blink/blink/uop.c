@@ -1927,7 +1927,8 @@ static unsigned JitterImpl(P, const char *fmt, va_list va, unsigned k,
                       "c"         // call function (turn virtual into pointer)
                       "t"         // arg0 = pointer
                       LOADSTORE,  // call micro-op (read vector shared memory)
-                 (u64)0, (u64)(1 << log2sz), ReserveAddress,
+                 (u64)0, (u64)(1 << log2sz),
+                 wm ? ReserveAddressWeak : ReserveAddress,
                  wm ? kWeakLoad[log2sz] : kLoad[log2sz]);
         }
         break;
@@ -1974,7 +1975,8 @@ static unsigned JitterImpl(P, const char *fmt, va_list va, unsigned k,
                         "s3a1="     // arg1 = sav3
                         "t"         // arg0 = res0
                         LOADSTORE,  // call function (write word to shared memory)
-                   (u64)1, (u64)(1 << log2sz), ReserveAddress,
+                   (u64)1, (u64)(1 << log2sz),
+                   wm ? ReserveAddressWeak : ReserveAddress,
                    wm ? kWeakStore[log2sz] : kStore[log2sz]);
           }
         } else {

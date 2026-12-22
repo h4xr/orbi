@@ -35,6 +35,7 @@ struct Futexes {
 struct ChildRssSlot {
   _Atomic(int) pid;
   _Atomic(long) hwm_pages;
+  _Atomic(int) termsig;
 };
 
 struct Bus {

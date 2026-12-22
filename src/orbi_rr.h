@@ -1,6 +1,7 @@
 #ifndef ORBI_RR_H_
 #define ORBI_RR_H_
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -22,17 +23,23 @@ extern bool g_orbi_rr_enabled;
 extern bool g_orbi_sched_rr_enabled;
 extern bool g_orbi_warp_enabled;
 extern bool g_orbi_weak_memory;
+extern _Thread_local int g_orbi_sb_count;
+extern atomic_uint_fast64_t g_orbi_chaos_hits;
 
 void OrbiRrInit(void);
 void OrbiRrFlush(void);
+void OrbiRrRegisterThread(void);
+void OrbiRrUnregisterThread(void);
 
 double OrbiRrGetWarpFactor(void);
 int64_t OrbiRrGetVirtualOffsetNs(void);
+int64_t OrbiRrNowVirtMonoNs(void);
 
-/* Sleep & timeout virtual time-warp */
+/* Idle-gated discrete-event blocking & virtual time-warp */
+void OrbiRrEnterBlocking(int64_t wake_virt_mono_ns);
+void OrbiRrLeaveBlocking(void);
+bool OrbiRrIdleTick(int64_t my_wake_virt_mono_ns);
 int OrbiRrSleepNs(int64_t req_ns, int64_t *rem_ns);
-int64_t OrbiRrScaleTimeoutNs(int64_t timeout_ns);
-void OrbiRrAdvanceTimeoutNs(int64_t orig_ns, int64_t scaled_ns);
 
 /* Deterministic clock, RDTSC/CNTVCT, and CSPRNG record/replay */
 int OrbiRrClockGettime(int kind, clockid_t host_clk, struct timespec *out);
@@ -47,7 +54,7 @@ void OrbiRrSchedBegin(void);
 void OrbiRrSchedEndEx(bool committed);
 static inline void OrbiRrSchedEnd(void) { OrbiRrSchedEndEx(true); }
 
-/* Weak-Memory Store-Buffer Simulation (exposes x86 TSO StoreLoad bugs on amd64) */
+/* Strict-FIFO Byte-Exact x86-TSO / Weak-Memory Store Buffer */
 uint8_t OrbiWeakLoad8(uint8_t *p);
 uint16_t OrbiWeakLoad16(uint8_t *p);
 uint32_t OrbiWeakLoad32(uint8_t *p);
@@ -57,6 +64,9 @@ void OrbiWeakStore16(uint8_t *p, uint64_t x);
 void OrbiWeakStore32(uint8_t *p, uint64_t x);
 void OrbiWeakStore64(uint8_t *p, uint64_t x);
 void OrbiWeakFenceFlush(void);
+static inline void OrbiWeakFlushIfPending(void) {
+  if (__builtin_expect(g_orbi_sb_count > 0, 0)) OrbiWeakFenceFlush();
+}
 
 #ifdef __cplusplus
 }

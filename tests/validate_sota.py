@@ -7,7 +7,7 @@ Verifies:
   3. Tri-Silicon Unified AI Fabric (Drop-in Linux `libcuda.so.1` + Zero-Copy MPSGraph/Metal)
   4. Cross-OS Shared-Memory Polyglot Pod (Linux arm64 <-> Windows arm64 Zero-Exit RAM IPC)
   5. Cross-ISA Live Container Teleportation (linux/amd64 -> linux/arm64 mid-execution)
-  6. Zero-Knowledge Secret & Capability Broker (RCE-proof credential injection & exfil block)
+  6. Host-Side Secret Broker (raw key outside guest RAM & non-allowlisted host block)
   7. Production Syscall Long-Tail (`inotify`->`kqueue`, SysV `shmget`/`semop`) + `orbi build` + `orbi compose`
 """
 import http.server
@@ -502,7 +502,7 @@ int main(int argc, char **argv) {
 
 
 def test_6_zero_knowledge_secret_broker(td: str):
-    section("6. ZERO-KNOWLEDGE SECRET BROKER: RCE-Proof Credential Injection & Exfil Block")
+    section("6. HOST-SIDE SECRET BROKER: Out-of-Guest Credential Injection & Allowlist Policy")
     vault_seen = []
     evil_seen = []
 

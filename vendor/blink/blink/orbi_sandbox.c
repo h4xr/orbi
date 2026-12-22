@@ -72,8 +72,9 @@ bool OrbiLookupLazyVma(uint64_t page, uint64_t *out_key) {
 }
 
 void OrbiChaosPoint(void) {
-  if (g_orbi_weak_memory) OrbiWeakFenceFlush();
+  if (g_orbi_weak_memory) OrbiWeakFlushIfPending();
   if (!g_orbi_chaos) return;
+  atomic_fetch_add_explicit(&g_orbi_chaos_hits, 1U, memory_order_relaxed);
   /* Probabilistic Concurrency Testing (PCT) scheduler perturbation:
      fast xorshift PRNG injects rare 60-200 us thread delays at C++ atomic/futex points
      while sibling threads run unthrottled, opening narrow UAF/reload race windows. */

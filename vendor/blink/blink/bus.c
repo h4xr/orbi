@@ -76,6 +76,7 @@ void InitBus(void) {
 }
 
 void LockBus(const u8 *locality) {
+  if (__builtin_expect(g_orbi_weak_memory, 0)) OrbiWeakFlushIfPending();
 #ifdef HAVE_THREADS
   /* A locked instruction is guaranteed to lock only the area of memory
      defined by the destination operand, but may be interpreted by the

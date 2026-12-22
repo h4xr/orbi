@@ -153,10 +153,8 @@ static void PrintDiagnostics(struct Machine *m) {
 }
 
 void TerminateSignal(struct Machine *m, int sig, int code) {
-  int syssig;
-  struct sigaction sa;
-  sigset_t unblock;
   unassert(!IsSignalIgnoredByDefault(sig));
+  OrbiRrFlush();
   ReapProcessFutexes(m->system->pid);
   if (IsSignalSerious(sig)) {
     ERRF("terminating due to %s ("
@@ -167,20 +165,17 @@ void TerminateSignal(struct Machine *m, int sig, int code) {
          m->insyscall ? " while blink was running a system call" : "");
     PrintDiagnostics(m);
   }
-  if ((syssig = XlatSignal(sig)) == -1)
-    syssig = SIGABRT;
-  memset(&sa, 0, sizeof(sa));
-  sa.sa_handler = SIG_DFL;
-  sigemptyset(&sa.sa_mask);
-  if (syssig != SIGKILL && syssig != SIGSTOP) {
-    (void)sigaction(syssig, &sa, 0);
+  if (g_bus && m->system->pid > 0) {
+    long cur_p = atomic_load_explicit(&m->system->rss, memory_order_relaxed);
+    long hwm_p = atomic_load_explicit(&g_orbi_rss_hwm_pages, memory_order_relaxed);
+    if (hwm_p < cur_p) hwm_p = cur_p;
+    struct ChildRssSlot *slot = &g_bus->child_rss[m->system->pid & (kChildRssSlots - 1)];
+    atomic_store_explicit(&slot->pid, m->system->pid, memory_order_relaxed);
+    atomic_store_explicit(&slot->hwm_pages, hwm_p, memory_order_relaxed);
+    atomic_store_explicit(&slot->termsig, sig & 127, memory_order_release);
   }
-  sigemptyset(&unblock);
-  sigaddset(&unblock, syssig);
-  (void)pthread_sigmask(SIG_UNBLOCK, &unblock, 0);
-  (void)kill(getpid(), syssig);
-  (void)raise(syssig);
-  _Exit(128 + syssig);
+  /* Exit directly with 128 + Linux signal number so macOS ReportCrash never writes .ips reports! */
+  _Exit(128 + (sig & 127));
 }
 
 static void OnFatalSystemSignal(int sig, siginfo_t *si, void *ptr) {

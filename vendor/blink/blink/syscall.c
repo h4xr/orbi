@@ -480,9 +480,11 @@ _Noreturn void SysExitGroup(struct Machine *m, int rc) {
 _Noreturn void SysExit(struct Machine *m, int rc) {
 #ifdef HAVE_THREADS
   THR_LOGF("pid=%d tid=%d SysExit", m->system->pid, m->tid);
+  if (__builtin_expect(g_orbi_weak_memory, 0)) OrbiWeakFlushIfPending();
   if (IsOrphan(m)) {
     SysExitGroup(m, rc);
   } else {
+    OrbiRrUnregisterThread();
     ClearChildTid(m);
     FreeMachine(m);
     pthread_exit(EXIT_SUCCESS);
@@ -825,6 +827,8 @@ static int SysFutexWait(struct Machine *m,  //
   bool check_intr = false;
   const struct timespec_linux *gtimeout;
   struct timespec now, timeout, deadline;
+  int64_t warp_target_virt = 0;
+  if (__builtin_expect(g_orbi_weak_memory, 0)) OrbiWeakFlushIfPending();
   now = GetTime();
   if (has_timeout) {
     if (!(gtimeout = (const struct timespec_linux *)SchlepR(
@@ -836,9 +840,18 @@ static int SysFutexWait(struct Machine *m,  //
     if (!(0 <= timeout.tv_nsec && timeout.tv_nsec < 1000000000)) {
       return einval();
     }
+    int64_t rel_ns = 0;
     if ((op & 0x7f) == FUTEX_WAIT_BITSET_LINUX) {
       if (op & FUTEX_CLOCK_REALTIME_LINUX) {
-        deadline = timeout;
+        struct timespec rt_now;
+        OrbiRrClockGettime(ORBI_CLK_REALTIME, CLOCK_REALTIME, &rt_now);
+        if (CompareTime(timeout, rt_now) > 0) {
+          struct timespec rel = SubtractTime(timeout, rt_now);
+          rel_ns = (int64_t)rel.tv_sec * 1000000000LL + rel.tv_nsec;
+          deadline = AddTime(now, rel);
+        } else {
+          deadline = now;
+        }
       } else {
         clockid_t gclk;
         struct timespec mono_now;
@@ -846,24 +859,18 @@ static int SysFutexWait(struct Machine *m,  //
         OrbiRrClockGettime(ORBI_CLK_MONOTONIC, gclk, &mono_now);
         if (CompareTime(timeout, mono_now) > 0) {
           struct timespec rel = SubtractTime(timeout, mono_now);
-          if (__builtin_expect(g_orbi_warp_enabled, 0)) {
-            int64_t rns = OrbiRrScaleTimeoutNs(rel.tv_sec * 1000000000LL + rel.tv_nsec);
-            rel.tv_sec = (time_t)(rns / 1000000000LL);
-            rel.tv_nsec = (long)(rns % 1000000000LL);
-          }
+          rel_ns = (int64_t)rel.tv_sec * 1000000000LL + rel.tv_nsec;
           deadline = AddTime(now, rel);
         } else {
           deadline = now;
         }
       }
     } else {
-      struct timespec rel = timeout;
-      if (__builtin_expect(g_orbi_warp_enabled, 0)) {
-        int64_t rns = OrbiRrScaleTimeoutNs(rel.tv_sec * 1000000000LL + rel.tv_nsec);
-        rel.tv_sec = (time_t)(rns / 1000000000LL);
-        rel.tv_nsec = (long)(rns % 1000000000LL);
-      }
-      deadline = AddTime(now, rel);
+      rel_ns = (int64_t)timeout.tv_sec * 1000000000LL + timeout.tv_nsec;
+      deadline = AddTime(now, timeout);
+    }
+    if (__builtin_expect(g_orbi_warp_enabled, 0) && rel_ns > 0) {
+      warp_target_virt = OrbiRrNowVirtMonoNs() + rel_ns;
     }
   } else {
     deadline = GetMaxTime();
@@ -890,6 +897,9 @@ static int SysFutexWait(struct Machine *m,  //
   atomic_store_explicit(&m->waiting_futex, f, memory_order_release);
   UNLOCK(&g_bus->futexes.lock);
 
+  if (__builtin_expect(g_orbi_warp_enabled, 0)) {
+    OrbiRrEnterBlocking(warp_target_virt);
+  }
   for (;;) {
     if (atomic_load_explicit(&m->killed, memory_order_acquire)) {
       rc = EAGAIN;
@@ -917,10 +927,28 @@ static int SysFutexWait(struct Machine *m,  //
     }
     if (!has_timeout) {
       rc = pthread_cond_wait(&f->cond, &f->lock);
+      UNLOCK(&f->lock);
+    } else if (__builtin_expect(g_orbi_warp_enabled, 0) && warp_target_virt > 0) {
+      int64_t rem_v = warp_target_virt - OrbiRrNowVirtMonoNs();
+      if (rem_v <= 0) {
+        UNLOCK(&f->lock);
+        rc = ETIMEDOUT;
+        break;
+      }
+      int64_t sl_ns = rem_v < 1500000LL ? rem_v : 1500000LL;
+      struct timespec sl_dl = AddTime(GetTime(), FromNanoseconds(sl_ns));
+      rc = pthread_cond_timedwait(&f->cond, &f->lock, &sl_dl);
+      UNLOCK(&f->lock);
+      if (rc == ETIMEDOUT) {
+        if (OrbiRrIdleTick(warp_target_virt)) {
+          break;
+        }
+        continue;
+      }
     } else {
       rc = pthread_cond_timedwait(&f->cond, &f->lock, &deadline);
+      UNLOCK(&f->lock);
     }
-    UNLOCK(&f->lock);
     if (rc == ETIMEDOUT) {
       break;
     }
@@ -934,6 +962,10 @@ static int SysFutexWait(struct Machine *m,  //
       break;
     }
   }
+  if (__builtin_expect(g_orbi_warp_enabled, 0)) {
+    OrbiRrLeaveBlocking();
+  }
+  if (__builtin_expect(g_orbi_weak_memory, 0)) OrbiWeakFlushIfPending();
 
   /* Release futex BEFORE running any guest signal handler that might pthread_exit/longjmp! */
   ReleaseMachineFutex(m);
@@ -4515,7 +4547,9 @@ static int SysWait4(struct Machine *m, int pid, i64 opt_out_wstatus_addr,
     return -1;
   }
 #ifdef HAVE_WAIT4
+  if (__builtin_expect(g_orbi_warp_enabled, 0) && !(options & WNOHANG)) OrbiRrEnterBlocking(0);
   RESTARTABLE(rc = wait4(pid, &wstatus, options, &hrusage));
+  if (__builtin_expect(g_orbi_warp_enabled, 0) && !(options & WNOHANG)) OrbiRrLeaveBlocking();
 #else
   memset(&hrusage, 0, sizeof(hrusage));
   if (opt_out_rusage_addr && (!pid || pid == -1)) {
@@ -4523,7 +4557,9 @@ static int SysWait4(struct Machine *m, int pid, i64 opt_out_wstatus_addr,
   } else {
     getrusage(pid < 0 ? -pid : pid, &hrusage);
   }
+  if (__builtin_expect(g_orbi_warp_enabled, 0) && !(options & WNOHANG)) OrbiRrEnterBlocking(0);
   RESTARTABLE(rc = waitpid(pid, &wstatus, options));
+  if (__builtin_expect(g_orbi_warp_enabled, 0) && !(options & WNOHANG)) OrbiRrLeaveBlocking();
 #endif
   if (rc != -1 && rc != 0) {
     if (opt_out_wstatus_addr) {
@@ -4534,9 +4570,19 @@ static int SysWait4(struct Machine *m, int pid, i64 opt_out_wstatus_addr,
       } else
 #endif
           if (WIFEXITED(wstatus)) {
-        int exitcode;
-        exitcode = WEXITSTATUS(wstatus) & 255;
-        gwstatus = exitcode << 8;
+        int exitcode = WEXITSTATUS(wstatus) & 255;
+        int gsig = 0;
+        if (g_bus && rc > 0 && exitcode >= 129 && exitcode <= 192) {
+          struct ChildRssSlot *tslot = &g_bus->child_rss[rc & (kChildRssSlots - 1)];
+          if (atomic_load_explicit(&tslot->pid, memory_order_acquire) == rc) {
+            gsig = atomic_exchange_explicit(&tslot->termsig, 0, memory_order_acq_rel);
+          }
+        }
+        if (gsig > 0) {
+          gwstatus = gsig & 127;
+        } else {
+          gwstatus = exitcode << 8;
+        }
         SYS_LOGF("pid %d exited %d", rc, exitcode);
       } else if (WIFSTOPPED(wstatus)) {
         int stopsig;
@@ -5630,15 +5676,13 @@ static i32 Select(struct Machine *m,          //
   struct timespec now, wait, remain, deadline = {0};
   struct Fd *fd;
   int (*poll_impl)(struct pollfd *, nfds_t, int);
+  int64_t sel_target_virt = 0;
   if (timeoutp) {
     int64_t t_ns = (int64_t)timeoutp->tv_sec * 1000000000LL + timeoutp->tv_nsec;
     if (__builtin_expect(g_orbi_warp_enabled, 0) && t_ns > 0) {
-      int64_t sc_ns = OrbiRrScaleTimeoutNs(t_ns);
-      deadline = AddTime(GetTime(), FromNanoseconds(sc_ns));
-      OrbiRrAdvanceTimeoutNs(t_ns, sc_ns);
-    } else {
-      deadline = AddTime(GetTime(), *timeoutp);
+      sel_target_virt = OrbiRrNowVirtMonoNs() + t_ns;
     }
+    deadline = AddTime(GetTime(), *timeoutp);
   }
   setsize = MIN(FD_SETSIZE, FD_SETSIZE_LINUX);
   if (nfds < 0 || nfds > setsize) {
@@ -5721,18 +5765,29 @@ static i32 Select(struct Machine *m,          //
 
     int wait_ms = -1;
     if (timeoutp) {
-      now = GetTime();
-      if (CompareTime(now, deadline) >= 0) {
-        wait_ms = 0;
+      if (__builtin_expect(g_orbi_warp_enabled, 0) && sel_target_virt > 0) {
+        int64_t rv = sel_target_virt - OrbiRrNowVirtMonoNs();
+        wait_ms = (rv <= 0) ? 0 : 2;
       } else {
-        remain = SubtractTime(deadline, now);
-        long long ms = ToMilliseconds(remain);
-        if (ms == 0 && (remain.tv_sec > 0 || remain.tv_nsec > 0)) ms = 1;
-        wait_ms = (ms > INT_MAX) ? INT_MAX : (int)ms;
+        now = GetTime();
+        if (CompareTime(now, deadline) >= 0) {
+          wait_ms = 0;
+        } else {
+          remain = SubtractTime(deadline, now);
+          long long ms = ToMilliseconds(remain);
+          if (ms == 0 && (remain.tv_sec > 0 || remain.tv_nsec > 0)) ms = 1;
+          wait_ms = (ms > INT_MAX) ? INT_MAX : (int)ms;
+        }
       }
     }
 
+    if (__builtin_expect(g_orbi_warp_enabled, 0) && wait_ms != 0) OrbiRrEnterBlocking(sel_target_virt);
     int prc = VfsPoll(pfds, (nfds_t)k, wait_ms);
+    bool sel_warped_done = false;
+    if (__builtin_expect(g_orbi_warp_enabled, 0) && wait_ms != 0) {
+      if (prc == 0 && sel_target_virt > 0) sel_warped_done = OrbiRrIdleTick(sel_target_virt);
+      OrbiRrLeaveBlocking();
+    }
     if (prc == -1) {
       if (errno == EINTR) {
         if (CheckInterrupt(m, false)) {
@@ -5769,7 +5824,8 @@ static i32 Select(struct Machine *m,          //
         }
       }
     }
-    if (rc != 0 || (timeoutp && (wait_ms == 0 || CompareTime(GetTime(), deadline) >= 0))) {
+    if (rc != 0 || wait_ms == 0 || sel_warped_done ||
+        (timeoutp && !sel_target_virt && CompareTime(GetTime(), deadline) >= 0)) {
       break;
     }
   }
@@ -5920,6 +5976,15 @@ static int Poll(struct Machine *m, i64 fdsaddr, u64 nfds,
     CopyFromUserRead(m, gfds, fdsaddr, gfdssize);
   }
 
+  int64_t poll_target_virt = 0;
+  if (__builtin_expect(g_orbi_warp_enabled, 0) && deadline.tv_sec != GetMaxTime().tv_sec) {
+    struct timespec n0 = GetTime();
+    if (CompareTime(n0, deadline) < 0) {
+      struct timespec d0 = SubtractTime(deadline, n0);
+      poll_target_virt = OrbiRrNowVirtMonoNs() + (int64_t)d0.tv_sec * 1000000000LL + d0.tv_nsec;
+    }
+  }
+
   rc = 0;
   for (;;) {
     if (CheckInterrupt(m, false)) {
@@ -5964,18 +6029,29 @@ static int Poll(struct Machine *m, i64 fdsaddr, u64 nfds,
 
     int wait_ms = -1;
     if (deadline.tv_sec != GetMaxTime().tv_sec) {
-      now = GetTime();
-      if (CompareTime(now, deadline) >= 0) {
-        wait_ms = 0;
+      if (__builtin_expect(g_orbi_warp_enabled, 0) && poll_target_virt > 0) {
+        int64_t rv = poll_target_virt - OrbiRrNowVirtMonoNs();
+        wait_ms = (rv <= 0) ? 0 : 2;
       } else {
-        remain = SubtractTime(deadline, now);
-        long long ms = ToMilliseconds(remain);
-        if (ms == 0 && (remain.tv_sec > 0 || remain.tv_nsec > 0)) ms = 1;
-        wait_ms = (ms > INT_MAX) ? INT_MAX : (int)ms;
+        now = GetTime();
+        if (CompareTime(now, deadline) >= 0) {
+          wait_ms = 0;
+        } else {
+          remain = SubtractTime(deadline, now);
+          long long ms = ToMilliseconds(remain);
+          if (ms == 0 && (remain.tv_sec > 0 || remain.tv_nsec > 0)) ms = 1;
+          wait_ms = (ms > INT_MAX) ? INT_MAX : (int)ms;
+        }
       }
     }
 
+    if (__builtin_expect(g_orbi_warp_enabled, 0) && wait_ms != 0) OrbiRrEnterBlocking(poll_target_virt);
     int prc = VfsPoll(hfds, (nfds_t)nfds, wait_ms);
+    bool poll_warped_done = false;
+    if (__builtin_expect(g_orbi_warp_enabled, 0) && wait_ms != 0) {
+      if (prc == 0 && poll_target_virt > 0) poll_warped_done = OrbiRrIdleTick(poll_target_virt);
+      OrbiRrLeaveBlocking();
+    }
     if (prc == -1) {
       if (errno == EINTR) {
         if (CheckInterrupt(m, false)) {
@@ -6009,8 +6085,8 @@ static int Poll(struct Machine *m, i64 fdsaddr, u64 nfds,
       }
     }
 
-    if (rc > 0 || wait_ms == 0 ||
-        (deadline.tv_sec != GetMaxTime().tv_sec && CompareTime(GetTime(), deadline) >= 0)) {
+    if (rc > 0 || wait_ms == 0 || poll_warped_done ||
+        (deadline.tv_sec != GetMaxTime().tv_sec && !poll_target_virt && CompareTime(GetTime(), deadline) >= 0)) {
       break;
     }
   }
@@ -6023,19 +6099,12 @@ static int Poll(struct Machine *m, i64 fdsaddr, u64 nfds,
 
 static int SysPoll(struct Machine *m, i64 fdsaddr, u64 nfds, i32 timeout_ms) {
   struct timespec deadline;
-  int64_t orig_ns = 0, scaled_ns = 0;
   if (timeout_ms < 0) {
     deadline = GetMaxTime();
-  } else if (__builtin_expect(g_orbi_warp_enabled, 0) && timeout_ms > 0) {
-    orig_ns = (int64_t)timeout_ms * 1000000LL;
-    scaled_ns = OrbiRrScaleTimeoutNs(orig_ns);
-    deadline = AddTime(GetTime(), FromNanoseconds(scaled_ns));
   } else {
     deadline = AddTime(GetTime(), FromMilliseconds(timeout_ms));
   }
-  int r = Poll(m, fdsaddr, nfds, deadline);
-  if (r == 0 && orig_ns > 0) OrbiRrAdvanceTimeoutNs(orig_ns, scaled_ns);
-  return r;
+  return Poll(m, fdsaddr, nfds, deadline);
 }
 
 static int SysPpoll(struct Machine *m, i64 fdsaddr, u64 nfds, i64 timeoutaddr,
@@ -6061,16 +6130,8 @@ static int SysPpoll(struct Machine *m, i64 fdsaddr, u64 nfds, i64 timeoutaddr,
     if (timeoutaddr) {
       if (LoadTimespecRW(m, timeoutaddr, &timeout) == -1)
         return -1;
-      int64_t orig_ns = (int64_t)timeout.tv_sec * 1000000000LL + timeout.tv_nsec;
-      int64_t scaled_ns = orig_ns;
-      if (__builtin_expect(g_orbi_warp_enabled, 0) && orig_ns > 0) {
-        scaled_ns = OrbiRrScaleTimeoutNs(orig_ns);
-        deadline = AddTime(GetTime(), FromNanoseconds(scaled_ns));
-      } else {
-        deadline = AddTime(GetTime(), timeout);
-      }
+      deadline = AddTime(GetTime(), timeout);
       rc = Poll(m, fdsaddr, nfds, deadline);
-      if (rc == 0 && orig_ns > 0) OrbiRrAdvanceTimeoutNs(orig_ns, scaled_ns);
       now = GetTime();
       if (CompareTime(now, deadline) >= 0) {
         remain = FromMilliseconds(0);
@@ -6835,6 +6896,17 @@ void OpSyscall(P) {
   r0 = Get64(m->r10);
   r8 = Get64(m->r8);
   r9 = Get64(m->r9);
+  bool blk_io_sys = false;
+  if (__builtin_expect(g_orbi_warp_enabled, 0)) {
+    u64 nrx = ax & 0xfff;
+    if (nrx == 0x000 /* read */ || nrx == 0x013 /* readv */ ||
+        nrx == 0x02a /* connect */ || nrx == 0x02b /* accept */ ||
+        nrx == 0x02d /* recvfrom */ || nrx == 0x02f /* recvmsg */ ||
+        nrx == 0x120 /* accept4 */) {
+      blk_io_sys = true;
+      OrbiRrEnterBlocking(0);
+    }
+  }
   switch (ax & 0xfff) {
     SYSCALL(3, 0x000, "read", SysRead, STRACE_READ);
     SYSCALL(3, 0x001, "write", SysWrite, STRACE_WRITE);
@@ -7093,6 +7165,9 @@ void OpSyscall(P) {
       LOGF("missing syscall 0x%03" PRIx64, ax);
       ax = enosys();
       break;
+  }
+  if (__builtin_expect(blk_io_sys, 0)) {
+    OrbiRrLeaveBlocking();
   }
   if (!m->interrupted) {
     Put64(m->ax, ax != -1 ? ax : -(XlatErrno(errno) & 0xfff));
