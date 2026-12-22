@@ -416,6 +416,7 @@ static void ClearChildTid(struct Machine *m) {
 
 _Noreturn void SysExitGroup(struct Machine *m, int rc) {
   THR_LOGF("pid=%d tid=%d SysExitGroup", m->system->pid, m->tid);
+  OrbiRrFlush();
   if (g_bus && m->system->pid > 0) {
     long cur_p = atomic_load_explicit(&m->system->rss, memory_order_relaxed);
     long hwm_p = atomic_load_explicit(&g_orbi_rss_hwm_pages, memory_order_relaxed);
@@ -842,15 +843,27 @@ static int SysFutexWait(struct Machine *m,  //
         clockid_t gclk;
         struct timespec mono_now;
         XlatClock(CLOCK_MONOTONIC_LINUX, &gclk);
-        clock_gettime(gclk, &mono_now);
+        OrbiRrClockGettime(ORBI_CLK_MONOTONIC, gclk, &mono_now);
         if (CompareTime(timeout, mono_now) > 0) {
-          deadline = AddTime(now, SubtractTime(timeout, mono_now));
+          struct timespec rel = SubtractTime(timeout, mono_now);
+          if (__builtin_expect(g_orbi_warp_enabled, 0)) {
+            int64_t rns = OrbiRrScaleTimeoutNs(rel.tv_sec * 1000000000LL + rel.tv_nsec);
+            rel.tv_sec = (time_t)(rns / 1000000000LL);
+            rel.tv_nsec = (long)(rns % 1000000000LL);
+          }
+          deadline = AddTime(now, rel);
         } else {
           deadline = now;
         }
       }
     } else {
-      deadline = AddTime(now, timeout);
+      struct timespec rel = timeout;
+      if (__builtin_expect(g_orbi_warp_enabled, 0)) {
+        int64_t rns = OrbiRrScaleTimeoutNs(rel.tv_sec * 1000000000LL + rel.tv_nsec);
+        rel.tv_sec = (time_t)(rns / 1000000000LL);
+        rel.tv_nsec = (long)(rns % 1000000000LL);
+      }
+      deadline = AddTime(now, rel);
     }
   } else {
     deadline = GetMaxTime();
@@ -1386,7 +1399,20 @@ static int SysMprotect(struct Machine *m, i64 addr, u64 size, int prot) {
   }
   BEGIN_NO_PAGE_FAULTS;
   LOCK(&m->system->mmap_lock);
-  rc = ProtectVirtual(m->system, addr, size, prot, false);
+  u64 lkey = Prot2Page(prot);
+  if (lkey != (u64)-1 && size >= (256ULL << 20)) {
+    OrbiRecordLazyVma(addr, (i64)size, lkey);
+    rc = 0;
+  } else {
+    rc = ProtectVirtual(m->system, addr, size, prot, false);
+    if (rc == -1 && errno == ENOMEM) {
+      u64 probe_k = 0;
+      if (lkey != (u64)-1 && OrbiLookupLazyVma((u64)(addr & -4096), &probe_k)) {
+        OrbiRecordLazyVma(addr, (i64)size, lkey);
+        rc = 0;
+      }
+    }
+  }
   unassert(CheckMemoryInvariants(m->system));
   UNLOCK(&m->system->mmap_lock);
   END_NO_PAGE_FAULTS;
@@ -1507,8 +1533,10 @@ static i64 SysBrk(struct Machine *m, i64 addr) {
 
 static int SysMunmap(struct Machine *m, i64 virt, u64 size) {
   int rc;
+  if (__builtin_expect(g_orbi_weak_memory, 0)) OrbiWeakFenceFlush();
   BEGIN_NO_PAGE_FAULTS;
   LOCK(&m->system->mmap_lock);
+  OrbiRecordLazyVma(virt, (i64)size, UINT64_MAX);
   rc = FreeVirtual(m->system, virt, size);
   unassert(CheckMemoryInvariants(m->system));
   UNLOCK(&m->system->mmap_lock);
@@ -1606,6 +1634,24 @@ static i64 SysMmapImpl(struct Machine *m, i64 virt, i64 size, int prot,
       errno = EACCES;
       return -1;
     }
+  }
+  if ((flags & MAP_ANONYMOUS_LINUX) && !HasLinearMapping() &&
+      ((flags & 0x4000 /* MAP_NORESERVE_LINUX */) || size >= (256LL << 20))) {
+    i64 svirt = virt;
+    if (!svirt && !(flags & (MAP_FIXED_LINUX | MAP_FIXED_NOREPLACE_LINUX))) {
+      svirt = OrbiAllocSparseAddr(size);
+    } else if ((flags & MAP_FIXED_NOREPLACE_LINUX) && !IsFullyUnmapped(m->system, svirt, MIN(size, 65536))) {
+      errno = EEXIST;
+      return -1;
+    }
+    if (flags & MAP_FIXED_LINUX) {
+      /* Release any small already-materialized pages if small overlap; for multi-GB keep sparse */
+      if (size <= (64LL << 20)) {
+        (void)FreeVirtual(m->system, svirt, size);
+      }
+    }
+    OrbiRecordLazyVma(svirt, size, key);
+    return svirt;
   }
   newautomap = -1;
   fixedmap = false;
@@ -4935,6 +4981,16 @@ static int SysSetitimer(struct Machine *m, int which, i64 neuaddr,
 // That costs a few extra wakeups, but avoids overshooting by more than a
 // few microseconds.
 static int HostNanosleep(const struct timespec *req, struct timespec *rem) {
+  if (__builtin_expect(g_orbi_warp_enabled || g_orbi_rr_enabled, 0)) {
+    int64_t rns = (int64_t)req->tv_sec * 1000000000LL + req->tv_nsec;
+    int64_t rem_ns = 0;
+    int r = OrbiRrSleepNs(rns, &rem_ns);
+    if (r != 0 && rem) {
+      rem->tv_sec = (time_t)(rem_ns / 1000000000LL);
+      rem->tv_nsec = (long)(rem_ns % 1000000000LL);
+    }
+    return r;
+  }
 #ifdef HAVE_TIMER_LEEWAY
   clockid_t clock;
   struct timespec now, deadline, ts;
@@ -4986,6 +5042,19 @@ static int SysNanosleep(struct Machine *m, i64 req, i64 rem) {
     return einval();
   if (!(0 <= ts.tv_nsec && ts.tv_nsec < 1000000000))
     return einval();
+  if (__builtin_expect(g_orbi_warp_enabled || g_orbi_rr_enabled, 0)) {
+    int64_t rns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+    int64_t rem_ns = 0;
+    if (OrbiRrSleepNs(rns, &rem_ns) != 0) {
+      if (CheckInterrupt(m, false) && rem) {
+        Write64(gt.sec, rem_ns / 1000000000LL);
+        Write64(gt.nsec, rem_ns % 1000000000LL);
+        CopyToUserWrite(m, rem, &gt, sizeof(gt));
+      }
+      return -1;
+    }
+    return 0;
+  }
   deadline = AddTime(now, ts);
   for (;;) {
     if (CompareTime(now, deadline) >= 0)
@@ -5032,6 +5101,30 @@ static int SysClockNanosleep(struct Machine *m, int clock, int flags,
   }
   req.tv_sec = Read64(gtimespec.sec);
   req.tv_nsec = Read64(gtimespec.nsec);
+  if (__builtin_expect(g_orbi_warp_enabled || g_orbi_rr_enabled, 0)) {
+    int64_t rns = 0;
+    if (flags & TIMER_ABSTIME_LINUX) {
+      struct timespec cur;
+      int knd = (clock == CLOCK_REALTIME_LINUX) ? ORBI_CLK_REALTIME : ORBI_CLK_MONOTONIC;
+      OrbiRrClockGettime(knd, sysclock, &cur);
+      if (CompareTime(cur, req) < 0) {
+        struct timespec d = SubtractTime(req, cur);
+        rns = (int64_t)d.tv_sec * 1000000000LL + d.tv_nsec;
+      }
+    } else {
+      rns = (int64_t)req.tv_sec * 1000000000LL + req.tv_nsec;
+    }
+    int64_t rem_ns = 0;
+    if (rns > 0 && OrbiRrSleepNs(rns, &rem_ns) != 0) {
+      if (CheckInterrupt(m, false) && !(flags & TIMER_ABSTIME_LINUX) && remaddr) {
+        Write64(gtimespec.sec, rem_ns / 1000000000LL);
+        Write64(gtimespec.nsec, rem_ns % 1000000000LL);
+        CopyToUserWrite(m, remaddr, &gtimespec, sizeof(gtimespec));
+      }
+      return -1;
+    }
+    return 0;
+  }
 TryAgain:
 #if defined(TIMER_ABSTIME) && !defined(__OpenBSD__)
   flags = flags & TIMER_ABSTIME_LINUX ? TIMER_ABSTIME : 0;
@@ -5196,12 +5289,14 @@ static int SysClockGettime(struct Machine *m, int clock, i64 ts) {
   clockid_t sysclock;
   struct timespec htimespec;
   struct timespec_linux gtimespec;
-  if (clock == CLOCK_REALTIME_LINUX) {
+  int kind = ORBI_CLK_MONOTONIC;
+  if (clock == CLOCK_REALTIME_LINUX || clock == 5 /* CLOCK_REALTIME_COARSE */) {
     sysclock = CLOCK_REALTIME;
+    kind = ORBI_CLK_REALTIME;
   } else if (XlatClock(clock, &sysclock) == -1) {
     return -1;
   }
-  if ((rc = clock_gettime(sysclock, &htimespec)) != -1) {
+  if ((rc = OrbiRrClockGettime(kind, sysclock, &htimespec)) != -1) {
     if (ts) {
       Write64(gtimespec.sec, htimespec.tv_sec);
       Write64(gtimespec.nsec, htimespec.tv_nsec);
@@ -5256,7 +5351,18 @@ static int SysGettimeofday(struct Machine *m, i64 tv, i64 tz) {
 #else
   htimezonep = 0;
 #endif
-  if ((rc = gettimeofday(&htimeval, htimezonep)) != -1) {
+  if (__builtin_expect(g_orbi_warp_enabled || g_orbi_rr_enabled, 0)) {
+    struct timespec rts;
+    rc = OrbiRrClockGettime(ORBI_CLK_GETTIMEOFDAY, CLOCK_REALTIME, &rts);
+    htimeval.tv_sec = rts.tv_sec;
+    htimeval.tv_usec = (suseconds_t)(rts.tv_nsec / 1000);
+    if (htimezonep) (void)gettimeofday(&htimeval, htimezonep);
+    htimeval.tv_sec = rts.tv_sec;
+    htimeval.tv_usec = (suseconds_t)(rts.tv_nsec / 1000);
+  } else {
+    rc = gettimeofday(&htimeval, htimezonep);
+  }
+  if (rc != -1) {
     Write64(gtimeval.sec, htimeval.tv_sec);
     Write64(gtimeval.usec, htimeval.tv_usec);
     if (CopyToUserWrite(m, tv, &gtimeval, sizeof(gtimeval)) == -1) {
@@ -5282,8 +5388,15 @@ static int SysGettimeofday(struct Machine *m, i64 tv, i64 tz) {
 static i64 SysTime(struct Machine *m, i64 addr) {
   u8 buf[8];
   time_t secs;
-  if ((secs = time(0)) == (time_t)-1)
-    return -1;
+  if (__builtin_expect(g_orbi_warp_enabled || g_orbi_rr_enabled, 0)) {
+    struct timespec rts;
+    if (OrbiRrClockGettime(ORBI_CLK_TIME_SEC, CLOCK_REALTIME, &rts) == -1)
+      return -1;
+    secs = rts.tv_sec;
+  } else {
+    if ((secs = time(0)) == (time_t)-1)
+      return -1;
+  }
   if (addr) {
     Write64(buf, secs);
     if (CopyToUserWrite(m, addr, buf, sizeof(buf)) == -1)
@@ -5518,7 +5631,14 @@ static i32 Select(struct Machine *m,          //
   struct Fd *fd;
   int (*poll_impl)(struct pollfd *, nfds_t, int);
   if (timeoutp) {
-    deadline = AddTime(GetTime(), *timeoutp);
+    int64_t t_ns = (int64_t)timeoutp->tv_sec * 1000000000LL + timeoutp->tv_nsec;
+    if (__builtin_expect(g_orbi_warp_enabled, 0) && t_ns > 0) {
+      int64_t sc_ns = OrbiRrScaleTimeoutNs(t_ns);
+      deadline = AddTime(GetTime(), FromNanoseconds(sc_ns));
+      OrbiRrAdvanceTimeoutNs(t_ns, sc_ns);
+    } else {
+      deadline = AddTime(GetTime(), *timeoutp);
+    }
   }
   setsize = MIN(FD_SETSIZE, FD_SETSIZE_LINUX);
   if (nfds < 0 || nfds > setsize) {
@@ -5903,12 +6023,19 @@ static int Poll(struct Machine *m, i64 fdsaddr, u64 nfds,
 
 static int SysPoll(struct Machine *m, i64 fdsaddr, u64 nfds, i32 timeout_ms) {
   struct timespec deadline;
+  int64_t orig_ns = 0, scaled_ns = 0;
   if (timeout_ms < 0) {
     deadline = GetMaxTime();
+  } else if (__builtin_expect(g_orbi_warp_enabled, 0) && timeout_ms > 0) {
+    orig_ns = (int64_t)timeout_ms * 1000000LL;
+    scaled_ns = OrbiRrScaleTimeoutNs(orig_ns);
+    deadline = AddTime(GetTime(), FromNanoseconds(scaled_ns));
   } else {
     deadline = AddTime(GetTime(), FromMilliseconds(timeout_ms));
   }
-  return Poll(m, fdsaddr, nfds, deadline);
+  int r = Poll(m, fdsaddr, nfds, deadline);
+  if (r == 0 && orig_ns > 0) OrbiRrAdvanceTimeoutNs(orig_ns, scaled_ns);
+  return r;
 }
 
 static int SysPpoll(struct Machine *m, i64 fdsaddr, u64 nfds, i64 timeoutaddr,
@@ -5934,8 +6061,16 @@ static int SysPpoll(struct Machine *m, i64 fdsaddr, u64 nfds, i64 timeoutaddr,
     if (timeoutaddr) {
       if (LoadTimespecRW(m, timeoutaddr, &timeout) == -1)
         return -1;
-      deadline = AddTime(GetTime(), timeout);
+      int64_t orig_ns = (int64_t)timeout.tv_sec * 1000000000LL + timeout.tv_nsec;
+      int64_t scaled_ns = orig_ns;
+      if (__builtin_expect(g_orbi_warp_enabled, 0) && orig_ns > 0) {
+        scaled_ns = OrbiRrScaleTimeoutNs(orig_ns);
+        deadline = AddTime(GetTime(), FromNanoseconds(scaled_ns));
+      } else {
+        deadline = AddTime(GetTime(), timeout);
+      }
       rc = Poll(m, fdsaddr, nfds, deadline);
+      if (rc == 0 && orig_ns > 0) OrbiRrAdvanceTimeoutNs(orig_ns, scaled_ns);
       now = GetTime();
       if (CompareTime(now, deadline) >= 0) {
         remain = FromMilliseconds(0);
@@ -6646,6 +6781,7 @@ void OpSyscall(P) {
   size_t mark;
   u64 ax, di, si, dx, r0, r8, r9;
   unassert(!m->nofault);
+  if (__builtin_expect(g_orbi_weak_memory, 0)) OrbiWeakFenceFlush();
   if (__builtin_expect(g_win64_syscall_hook != 0, 0) &&
       (Get64(m->ax) & 0xFFFFFFFFFFFF0000ULL) == 0x57490000ULL) {
     g_win64_syscall_hook(m, (u32)(Get64(m->ax) & 0xFFFFULL));

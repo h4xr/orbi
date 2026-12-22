@@ -25,6 +25,7 @@
 #include "jit.h"
 #include "machine.h"
 #include "modrm.h"
+#include "orbi_sandbox.h"
 
 #ifdef HAVE_SCHED_H
 #include <sched.h>
@@ -65,6 +66,9 @@ void OpRdtsc(P) {
   c += ts.tv_nsec;
   c *= 3;  // the fudge factor
 #endif
+  if (__builtin_expect(g_orbi_warp_enabled || g_orbi_rr_enabled, 0)) {
+    c = OrbiRrReadCounter(c, 1152000000ULL);
+  }
   Put64(m->ax, (c & 0x00000000ffffffff) >> 000);
   Put64(m->dx, (c & 0xffffffff00000000) >> 040);
 }

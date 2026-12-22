@@ -61,9 +61,9 @@ extern int64_t g_skew;
 #define kFutexMax      4096
 #define kRedzoneSize   128
 #define kSmcQueueSize  32
-#define kMaxMapSize    (UINT64_C(8) * 1024 * 1024 * 1024)
+#define kMaxMapSize    (UINT64_C(32) * 1024 * 1024 * 1024 * 1024)
 #define kMaxResident   (UINT64_C(8) * 1024 * 1024 * 1024)
-#define kMaxVirtual    (kMaxResident * 8)
+#define kMaxVirtual    (UINT64_C(64) * 1024 * 1024 * 1024 * 1024)
 #define kMaxAncillary  1000
 #define kMaxShebang    512
 #define kMaxSigDepth   8

@@ -24,6 +24,7 @@
 #include "endian.h"
 #include "machine.h"
 #include "modrm.h"
+#include "orbi_sandbox.h"
 #include "thread.h"
 
 void OpXchgGbEb(P) {
@@ -47,6 +48,9 @@ void OpXchgGbEb(P) {
 void OpXchgGvqpEvqp(P) {
   u8 *q = RegRexrReg(m, rde);
   u8 *p = GetModrmRegisterWordPointerWriteOszRexw(A);
+  if (!IsModrmRegister(rde)) {
+    if (__builtin_expect(g_orbi_chaos || g_orbi_weak_memory, 0)) OrbiChaosPoint();
+  }
   if (Rexw(rde)) {
 #if CAN_64BIT
     if (!IsModrmRegister(rde) && !((uintptr_t)p & 7)) {

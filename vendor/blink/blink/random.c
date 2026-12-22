@@ -28,6 +28,7 @@
 #include "linux.h"
 #include "log.h"
 #include "macros.h"
+#include "orbi_sandbox.h"
 #include "types.h"
 #include "util.h"
 
@@ -107,6 +108,9 @@ static ssize_t GetWeakRandom(char *p, size_t n) {
 // getrandom().
 
 ssize_t GetRandom(void *p, size_t n, int flags) {
+  if (__builtin_expect(g_orbi_rr_enabled, 0) && OrbiRrRandom(p, n)) {
+    return (ssize_t)n;
+  }
 #ifdef GRND_RANDOM
   _Static_assert(GRND_RANDOM == GRND_RANDOM_LINUX, "");
 #endif

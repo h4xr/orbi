@@ -31,6 +31,7 @@
 #include "machine.h"
 #include "macros.h"
 #include "modrm.h"
+#include "orbi_sandbox.h"
 #include "pun.h"
 #include "rde.h"
 #include "stats.h"
@@ -882,6 +883,32 @@ static const store_f kStore[] = {
     (store_f)NativeStore128,  //
 };
 
+static XMM_TYPE OrbiWeakLoad128(u8 *p) {
+  OrbiWeakFenceFlush();
+  return NativeLoad128(p);
+}
+
+static void OrbiWeakStore128(u8 *p, u64 x, u64 y) {
+  OrbiWeakFenceFlush();
+  NativeStore128(p, x, y);
+}
+
+static const load_f kWeakLoad[] = {
+    (load_f)OrbiWeakLoad8,
+    (load_f)OrbiWeakLoad16,
+    (load_f)OrbiWeakLoad32,
+    (load_f)OrbiWeakLoad64,
+    (load_f)OrbiWeakLoad128,
+};
+
+static const store_f kWeakStore[] = {
+    (store_f)OrbiWeakStore8,
+    (store_f)OrbiWeakStore16,
+    (store_f)OrbiWeakStore32,
+    (store_f)OrbiWeakStore64,
+    (store_f)OrbiWeakStore128,
+};
+
 #else
 #define LOADSTORE "c"
 
@@ -1214,28 +1241,32 @@ MICRO_OP static i64 FastAnd32(struct Machine *m, u64 x, u64 y) {
   return z;
 }
 MICRO_OP static i64 FastSub32(struct Machine *m, u64 x, u64 y) {
-  u32 z = x - y;
-  int c = x < z;
+  u32 x32 = (u32)x, y32 = (u32)y;
+  u32 z = x32 - y32;
+  int c = x32 < z;
   m->flags = (m->flags & ~(CF | ZF)) | c << FLAGS_CF | !z << FLAGS_ZF;
   return z;
 }
 MICRO_OP static i64 FastAdd32(struct Machine *m, u64 x, u64 y) {
-  u32 z = x + y;
-  int c = z < y;
+  u32 x32 = (u32)x, y32 = (u32)y;
+  u32 z = x32 + y32;
+  int c = z < y32;
   m->flags = (m->flags & ~(CF | ZF)) | c << FLAGS_CF | !z << FLAGS_ZF;
   return z;
 }
 MICRO_OP static i64 FastAdc32(struct Machine *m, u64 x, u64 y) {
-  u32 t = x + !!(m->flags & CF);
-  u32 z = t + y;
-  int c = (t < x) | (z < y);
+  u32 x32 = (u32)x, y32 = (u32)y;
+  u32 t = x32 + !!(m->flags & CF);
+  u32 z = t + y32;
+  int c = (t < x32) | (z < y32);
   m->flags = (m->flags & ~(CF | ZF)) | c << FLAGS_CF | !z << FLAGS_ZF;
   return z;
 }
 MICRO_OP static i64 FastSbb32(struct Machine *m, u64 x, u64 y) {
-  u32 t = x - !!(m->flags & CF);
-  u32 z = t - y;
-  int c = (x < t) | (t < z);
+  u32 x32 = (u32)x, y32 = (u32)y;
+  u32 t = x32 - !!(m->flags & CF);
+  u32 z = t - y32;
+  int c = (x32 < t) | (t < z);
   m->flags = (m->flags & ~(CF | ZF)) | c << FLAGS_CF | !z << FLAGS_ZF;
   return z;
 }
@@ -1256,28 +1287,32 @@ MICRO_OP static i64 FastAnd16(struct Machine *m, u64 x, u64 y) {
   return z;
 }
 MICRO_OP static i64 FastSub16(struct Machine *m, u64 x, u64 y) {
-  u16 z = x - y;
-  int c = x < z;
+  u16 x16 = (u16)x, y16 = (u16)y;
+  u16 z = x16 - y16;
+  int c = x16 < z;
   m->flags = (m->flags & ~(CF | ZF)) | c << FLAGS_CF | !z << FLAGS_ZF;
   return z;
 }
 MICRO_OP static i64 FastAdd16(struct Machine *m, u64 x, u64 y) {
-  u16 z = x + y;
-  int c = z < y;
+  u16 x16 = (u16)x, y16 = (u16)y;
+  u16 z = x16 + y16;
+  int c = z < y16;
   m->flags = (m->flags & ~(CF | ZF)) | c << FLAGS_CF | !z << FLAGS_ZF;
   return z;
 }
 MICRO_OP static i64 FastAdc16(struct Machine *m, u64 x, u64 y) {
-  u16 t = x + !!(m->flags & CF);
-  u16 z = t + y;
-  int c = (t < x) | (z < y);
+  u16 x16 = (u16)x, y16 = (u16)y;
+  u16 t = x16 + !!(m->flags & CF);
+  u16 z = t + y16;
+  int c = (t < x16) | (z < y16);
   m->flags = (m->flags & ~(CF | ZF)) | c << FLAGS_CF | !z << FLAGS_ZF;
   return z;
 }
 MICRO_OP static i64 FastSbb16(struct Machine *m, u64 x, u64 y) {
-  u16 t = x - !!(m->flags & CF);
-  u16 z = t - y;
-  int c = (x < t) | (t < z);
+  u16 x16 = (u16)x, y16 = (u16)y;
+  u16 t = x16 - !!(m->flags & CF);
+  u16 z = t - y16;
+  int c = (x16 < t) | (t < z);
   m->flags = (m->flags & ~(CF | ZF)) | c << FLAGS_CF | !z << FLAGS_ZF;
   return z;
 }
@@ -1298,28 +1333,32 @@ MICRO_OP i64 FastAnd8(struct Machine *m, u64 x, u64 y) {
   return z;
 }
 MICRO_OP i64 FastSub8(struct Machine *m, u64 x, u64 y) {
-  u8 z = x - y;
-  int c = x < z;
+  u8 x8 = (u8)x, y8 = (u8)y;
+  u8 z = x8 - y8;
+  int c = x8 < z;
   m->flags = (m->flags & ~(CF | ZF)) | c << FLAGS_CF | !z << FLAGS_ZF;
   return z;
 }
 MICRO_OP static i64 FastAdd8(struct Machine *m, u64 x, u64 y) {
-  u8 z = x + y;
-  int c = z < y;
+  u8 x8 = (u8)x, y8 = (u8)y;
+  u8 z = x8 + y8;
+  int c = z < y8;
   m->flags = (m->flags & ~(CF | ZF)) | c << FLAGS_CF | !z << FLAGS_ZF;
   return z;
 }
 MICRO_OP static i64 FastAdc8(struct Machine *m, u64 x, u64 y) {
-  u8 t = x + !!(m->flags & CF);
-  u8 z = t + y;
-  int c = (t < x) | (z < y);
+  u8 x8 = (u8)x, y8 = (u8)y;
+  u8 t = x8 + !!(m->flags & CF);
+  u8 z = t + y8;
+  int c = (t < x8) | (z < y8);
   m->flags = (m->flags & ~(CF | ZF)) | c << FLAGS_CF | !z << FLAGS_ZF;
   return z;
 }
 MICRO_OP static i64 FastSbb8(struct Machine *m, u64 x, u64 y) {
-  u8 t = x - !!(m->flags & CF);
-  u8 z = t - y;
-  int c = (x < t) | (t < z);
+  u8 x8 = (u8)x, y8 = (u8)y;
+  u8 t = x8 - !!(m->flags & CF);
+  u8 z = t - y8;
+  int c = (x8 < t) | (t < z);
   m->flags = (m->flags & ~(CF | ZF)) | c << FLAGS_CF | !z << FLAGS_ZF;
   return z;
 }
@@ -1875,16 +1914,21 @@ static unsigned JitterImpl(P, const char *fmt, va_list va, unsigned k,
                    (u64)kSkew, ResolveHost, kLoad[log2sz]);
           }
         } else {
+          bool is_stk = (SibExists(rde) && RexbBase(rde) == 4) ||
+                        (ModrmMod(rde) != 0 && RexbRm(rde) == 5);
+          bool wm = (__builtin_expect(g_orbi_weak_memory, 0) && log2sz < 4 && !is_stk);
           Jitter(A,
-                 "L"         // load effective address
-                 "a3i"       // arg3 = false
-                 "a2i"       // arg2 = bytes to read
-                 "r0a1="     // arg1 = virtual address
-                 "q"         // arg0 = machine
-                 "c"         // call function (turn virtual into pointer)
-                 "t"         // arg0 = pointer
-                 LOADSTORE,  // call micro-op (read vector shared memory)
-                 (u64)0, (u64)(1 << log2sz), ReserveAddress, kLoad[log2sz]);
+                 wm ? "L" "a3i" "a2i" "r0a1=" "q" "c" "t" "c"
+                    : "L"         // load effective address
+                      "a3i"       // arg3 = false
+                      "a2i"       // arg2 = bytes to read
+                      "r0a1="     // arg1 = virtual address
+                      "q"         // arg0 = machine
+                      "c"         // call function (turn virtual into pointer)
+                      "t"         // arg0 = pointer
+                      LOADSTORE,  // call micro-op (read vector shared memory)
+                 (u64)0, (u64)(1 << log2sz), ReserveAddress,
+                 wm ? kWeakLoad[log2sz] : kLoad[log2sz]);
         }
         break;
 
@@ -1915,18 +1959,23 @@ static unsigned JitterImpl(P, const char *fmt, va_list va, unsigned k,
                      (u64)kSkew, ResolveHost, kStore[log2sz]);
             }
           } else {
+            bool is_stk = (SibExists(rde) && RexbBase(rde) == 4) ||
+                          (ModrmMod(rde) != 0 && RexbRm(rde) == 5);
+            bool wm = (__builtin_expect(g_orbi_weak_memory, 0) && log2sz < 4 && !is_stk);
             Jitter(A,
-                   "s3="       // sav3 = <pop>
-                   "L"         // load effective address
-                   "a3i"       // arg3 = true
-                   "a2i"       // arg2 = byte width of write operation
-                   "r0a1="     // arg1 = res0
-                   "q"         // arg0 = machine
-                   "c"         // call function (turn virtual into pointer)
-                   "s3a1="     // arg1 = sav3
-                   "t"         // arg0 = res0
-                   LOADSTORE,  // call function (write word to shared memory)
-                   (u64)1, (u64)(1 << log2sz), ReserveAddress, kStore[log2sz]);
+                   wm ? "s3=" "L" "a3i" "a2i" "r0a1=" "q" "c" "s3a1=" "t" "c"
+                      : "s3="       // sav3 = <pop>
+                        "L"         // load effective address
+                        "a3i"       // arg3 = true
+                        "a2i"       // arg2 = byte width of write operation
+                        "r0a1="     // arg1 = res0
+                        "q"         // arg0 = machine
+                        "c"         // call function (turn virtual into pointer)
+                        "s3a1="     // arg1 = sav3
+                        "t"         // arg0 = res0
+                        LOADSTORE,  // call function (write word to shared memory)
+                   (u64)1, (u64)(1 << log2sz), ReserveAddress,
+                   wm ? kWeakStore[log2sz] : kStore[log2sz]);
           }
         } else {
           if (IsModrmRegister(rde)) {

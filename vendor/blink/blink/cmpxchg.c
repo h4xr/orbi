@@ -47,12 +47,14 @@ static void LockCmpxchgMem32(struct Machine *m, u64 rde, u8 *p) {
   bool didit;
   q = RegRexrReg(m, rde);
   if (!((uintptr_t)p & 3)) {
-    if (__builtin_expect(g_orbi_chaos, 0)) OrbiChaosPoint();
+    if (__builtin_expect(g_orbi_chaos || g_orbi_weak_memory, 0)) OrbiChaosPoint();
+    if (__builtin_expect(g_orbi_sched_rr_enabled, 0)) OrbiRrSchedBegin();
     x = atomic_load_explicit((_Atomic(u32) *)m->ax, memory_order_relaxed);
     didit = atomic_compare_exchange_strong_explicit(
         (_Atomic(u32) *)p, &x,
         atomic_load_explicit((_Atomic(u32) *)q, memory_order_relaxed),
         memory_order_acq_rel, memory_order_acquire);
+    if (__builtin_expect(g_orbi_sched_rr_enabled, 0)) OrbiRrSchedEndEx(didit);
     z = Get32(m->ax) - Little32(x);
     c = Get32(m->ax) < z;
     m->flags = (m->flags & ~(CF | ZF)) | c << FLAGS_CF | !z << FLAGS_ZF;
@@ -79,12 +81,14 @@ static void Cmpxchg(struct Machine *m, u64 rde, u8 *p) {
     u64 x;
 #if CAN_64BIT
     if (Lock(rde) && !((uintptr_t)p & 7)) {
-      if (__builtin_expect(g_orbi_chaos, 0)) OrbiChaosPoint();
+      if (__builtin_expect(g_orbi_chaos || g_orbi_weak_memory, 0)) OrbiChaosPoint();
+      if (__builtin_expect(g_orbi_sched_rr_enabled, 0)) OrbiRrSchedBegin();
       x = atomic_load_explicit((_Atomic(u64) *)m->ax, memory_order_relaxed);
-      atomic_compare_exchange_strong_explicit(
+      didit = atomic_compare_exchange_strong_explicit(
           (_Atomic(u64) *)p, &x,
           atomic_load_explicit((_Atomic(u64) *)q, memory_order_relaxed),
           memory_order_acq_rel, memory_order_acquire);
+      if (__builtin_expect(g_orbi_sched_rr_enabled, 0)) OrbiRrSchedEndEx(didit);
       Sub64(m, Get64(m->ax), Little64(x));
       atomic_store_explicit((_Atomic(u64) *)m->ax, x, memory_order_relaxed);
       return;
@@ -111,13 +115,15 @@ static void Cmpxchg(struct Machine *m, u64 rde, u8 *p) {
     }
   } else if (!Osz(rde)) {
     if (Lock(rde) && !((uintptr_t)p & 3)) {
-      if (__builtin_expect(g_orbi_chaos, 0)) OrbiChaosPoint();
+      if (__builtin_expect(g_orbi_chaos || g_orbi_weak_memory, 0)) OrbiChaosPoint();
+      if (__builtin_expect(g_orbi_sched_rr_enabled, 0)) OrbiRrSchedBegin();
       u32 ax =
           atomic_load_explicit((_Atomic(u32) *)m->ax, memory_order_relaxed);
       didit = atomic_compare_exchange_strong_explicit(
           (_Atomic(u32) *)p, &ax,
           atomic_load_explicit((_Atomic(u32) *)q, memory_order_relaxed),
           memory_order_acq_rel, memory_order_acquire);
+      if (__builtin_expect(g_orbi_sched_rr_enabled, 0)) OrbiRrSchedEndEx(didit);
       Sub32(m, Get32(m->ax), Little32(ax));
       if (!didit)
         Put64(m->ax, Little32(ax));

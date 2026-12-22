@@ -21,7 +21,9 @@
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
+#include <libgen.h>
 #include "orbi_metal_bridge.h"
+#include "orbi_rr.h"
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -116,12 +118,37 @@ static pthread_mutex_t g_broker_mu = PTHREAD_MUTEX_INITIALIZER;
 #define POD_SHM_BYTES     65536ULL
 static uint8_t *g_pod_shm = NULL;
 
-/* Time-Warp & Deterministic Flight Recorder / Replayer */
-static double g_time_warp = 1.0;
-static atomic_llong g_virtual_ns_offset = 0;
-static int g_record_fd = -1;
-static int g_replay_fd = -1;
-static pthread_mutex_t g_rr_mu = PTHREAD_MUTEX_INITIALIZER;
+/* Sparse Demand-Paged VMAs (supports 16-20 TiB AddressSanitizer shadow reservations!) */
+struct HvfLazyVma {
+  uint64_t start;
+  uint64_t end;
+  int prot; /* -1 = unmapped tombstone */
+};
+static struct HvfLazyVma g_hvf_lazy_vmas[256];
+static int g_hvf_lazy_cnt = 0;
+static uint64_t g_hvf_sparse_cur = 0x0000010000000000ULL; /* 1 TiB+ sparse arena */
+
+static void HvfRecordLazyVmaLocked(uint64_t start, size_t len, int prot) {
+  if (g_hvf_lazy_cnt >= 256) {
+    memmove(&g_hvf_lazy_vmas[0], &g_hvf_lazy_vmas[1], 255 * sizeof(struct HvfLazyVma));
+    g_hvf_lazy_cnt = 255;
+  }
+  g_hvf_lazy_vmas[g_hvf_lazy_cnt].start = start;
+  g_hvf_lazy_vmas[g_hvf_lazy_cnt].end = start + len;
+  g_hvf_lazy_vmas[g_hvf_lazy_cnt].prot = prot;
+  ++g_hvf_lazy_cnt;
+}
+
+static bool HvfLookupLazyVmaLocked(uint64_t va_page, int *out_prot) {
+  for (int i = g_hvf_lazy_cnt - 1; i >= 0; --i) {
+    if (va_page >= g_hvf_lazy_vmas[i].start && va_page < g_hvf_lazy_vmas[i].end) {
+      if (g_hvf_lazy_vmas[i].prot < 0) return false;
+      *out_prot = g_hvf_lazy_vmas[i].prot;
+      return true;
+    }
+  }
+  return false;
+}
 
 /* Linux inotify -> macOS kqueue(EVFILT_VNODE) Watch Table */
 struct InotifyWatch {
@@ -331,25 +358,79 @@ static int GuestContigSlabOffset(uint64_t va, size_t byte_len, size_t *out_off) 
 static void UnmapGuestRangeLocked(uint64_t va_start, size_t len) {
   uint64_t va = va_start & ~0xfffULL;
   uint64_t end = (va_start + len + 0xfffULL) & ~0xfffULL;
-  for (; va < end; va += 4096) {
-    uint64_t *slot = GetL3SlotLocked(va, false);
-    if (slot && ((*slot & 1) || (*slot & (1ULL << 55)))) {
+  uint64_t *l0 = (uint64_t *)(g_ram + (g_l0_ipa - IPA_BASE));
+  while (va < end) {
+    uint64_t i0 = (va >> 39) & 0x1ff;
+    if (!(l0[i0] & 1)) {
+      uint64_t next = ((va >> 39) + 1ULL) << 39;
+      if (next <= va) break;
+      va = next;
+      continue;
+    }
+    uint64_t *l1 = (uint64_t *)(g_ram + ((l0[i0] & 0xfffffffff000ULL) - IPA_BASE));
+    uint64_t i1 = (va >> 30) & 0x1ff;
+    if (!(l1[i1] & 1)) {
+      uint64_t next = ((va >> 30) + 1ULL) << 30;
+      if (next <= va) break;
+      va = next;
+      continue;
+    }
+    uint64_t *l2 = (uint64_t *)(g_ram + ((l1[i1] & 0xfffffffff000ULL) - IPA_BASE));
+    uint64_t i2 = (va >> 21) & 0x1ff;
+    if (!(l2[i2] & 1)) {
+      uint64_t next = ((va >> 21) + 1ULL) << 21;
+      if (next <= va) break;
+      va = next;
+      continue;
+    }
+    uint64_t *l3 = (uint64_t *)(g_ram + ((l2[i2] & 0xfffffffff000ULL) - IPA_BASE));
+    uint64_t i3 = (va >> 12) & 0x1ff;
+    uint64_t *slot = &l3[i3];
+    if ((*slot & 1) || (*slot & (1ULL << 55))) {
       uint64_t ipa = *slot & 0xfffffffff000ULL;
       *slot = 0;
       FreeDataFrameLocked(ipa);
     }
+    va += 4096;
   }
 }
 
 static void ProtectGuestRangeLocked(uint64_t va_start, size_t len, int prot) {
   uint64_t va = va_start & ~0xfffULL;
   uint64_t end = (va_start + len + 0xfffULL) & ~0xfffULL;
-  for (; va < end; va += 4096) {
-    uint64_t *slot = GetL3SlotLocked(va, false);
-    if (slot && ((*slot & 1) || (*slot & (1ULL << 55)))) {
+  uint64_t *l0 = (uint64_t *)(g_ram + (g_l0_ipa - IPA_BASE));
+  while (va < end) {
+    uint64_t i0 = (va >> 39) & 0x1ff;
+    if (!(l0[i0] & 1)) {
+      uint64_t next = ((va >> 39) + 1ULL) << 39;
+      if (next <= va) break;
+      va = next;
+      continue;
+    }
+    uint64_t *l1 = (uint64_t *)(g_ram + ((l0[i0] & 0xfffffffff000ULL) - IPA_BASE));
+    uint64_t i1 = (va >> 30) & 0x1ff;
+    if (!(l1[i1] & 1)) {
+      uint64_t next = ((va >> 30) + 1ULL) << 30;
+      if (next <= va) break;
+      va = next;
+      continue;
+    }
+    uint64_t *l2 = (uint64_t *)(g_ram + ((l1[i1] & 0xfffffffff000ULL) - IPA_BASE));
+    uint64_t i2 = (va >> 21) & 0x1ff;
+    if (!(l2[i2] & 1)) {
+      uint64_t next = ((va >> 21) + 1ULL) << 21;
+      if (next <= va) break;
+      va = next;
+      continue;
+    }
+    uint64_t *l3 = (uint64_t *)(g_ram + ((l2[i2] & 0xfffffffff000ULL) - IPA_BASE));
+    uint64_t i3 = (va >> 12) & 0x1ff;
+    uint64_t *slot = &l3[i3];
+    if ((*slot & 1) || (*slot & (1ULL << 55))) {
       uint64_t ipa = *slot & 0xfffffffff000ULL;
       *slot = MakePte(ipa, true, prot);
     }
+    va += 4096;
   }
 }
 
@@ -1023,7 +1104,7 @@ static int OpenSyntheticProc(const char *gpath) {
     return pfds[0];
   }
 
-  char content[4096];
+  char content[16384];
   int len = -1;
   if (strcmp(gpath, "/proc/self/status") == 0 || strcmp(gpath, self_status) == 0) {
     long rss_kb = atomic_load_explicit(&g_rss_pages, memory_order_relaxed) * 4L;
@@ -1032,16 +1113,38 @@ static int OpenSyntheticProc(const char *gpath) {
         "Name:\thvf-guest\nState:\tR (running)\nPid:\t%d\nPPid:\t%d\n"
         "Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n"
         "VmHWM:\t%8ld kB\nVmRSS:\t%8ld kB\nVmData:\t%8ld kB\nThreads:\t1\n"
-        "OrbiBroker:\t%s\nOrbiHwTSO:\t%d\nOrbiMetalGPU:\t%d\n",
+        "OrbiBroker:\t%s\nOrbiHwTSO:\t%d\nOrbiWeakMemory:\t%d\nOrbiMetalGPU:\t%d\n",
         getpid(), getppid(), hwm_kb, rss_kb, rss_kb,
         g_broker_sock >= 0 ? "scm_rights_enforced" : "direct",
-        atomic_load(&g_hw_tso), g_gpu_enabled ? 1 : 0);
+        atomic_load(&g_hw_tso), g_weak_memory ? 1 : 0, g_gpu_enabled ? 1 : 0);
   } else if (strcmp(gpath, "/proc/cpuinfo") == 0) {
-    len = snprintf(content, sizeof(content),
-        "processor\t: 0\nBogoMIPS\t: 48.00\n"
-        "Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp lrcpc dcpop uscat%s\n"
-        "CPU implementer\t: 0x61\nCPU architecture: 8\nmodel name\t: Apple Silicon HVF 4KB-Ring\n",
-        atomic_load(&g_hw_tso) ? " apple_hw_tso" : "");
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu < 1) ncpu = 1;
+    if (ncpu > 32) ncpu = 32;
+    size_t pos = 0;
+    for (long i = 0; i < ncpu; ++i) {
+      int n = snprintf(content + pos, sizeof(content) - pos,
+          "processor\t: %ld\nBogoMIPS\t: 48.00\n"
+          "Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp lrcpc dcpop uscat%s\n"
+          "CPU implementer\t: 0x61\nCPU architecture: 8\nCPU variant\t: 0x0\nCPU part\t: 0x000\n"
+          "model name\t: Apple Silicon HVF 4KB-Ring\n\n",
+          i, atomic_load(&g_hw_tso) ? " apple_hw_tso" : "");
+      if (n <= 0 || (size_t)n >= sizeof(content) - pos) break;
+      pos += (size_t)n;
+    }
+    len = (int)pos;
+  } else if (strcmp(gpath, "/proc/loadavg") == 0) {
+    double avg[3] = {0.0, 0.0, 0.0};
+    (void)getloadavg(avg, 3);
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu < 1) ncpu = 1;
+    len = snprintf(content, sizeof(content), "%.2f %.2f %.2f 1/%ld %d\n",
+                   avg[0], avg[1], avg[2], ncpu, (int)getpid());
+  } else if (strcmp(gpath, "/proc/uptime") == 0) {
+    struct timespec uts;
+    OrbiRrClockGettime(ORBI_CLK_MONOTONIC, CLOCK_UPTIME_RAW, &uts);
+    double up = (double)uts.tv_sec + (double)uts.tv_nsec / 1e9;
+    len = snprintf(content, sizeof(content), "%.2f %.2f\n", up, up * 0.5);
   } else if (strcmp(gpath, "/proc/self/stat") == 0 || strcmp(gpath, self_stat) == 0) {
     struct rusage ru;
     getrusage(RUSAGE_SELF, &ru);
@@ -1100,7 +1203,9 @@ static void ConfigureVcpuMmu(hv_vcpu_t vcpu) {
   hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_TTBR0_EL1, g_l0_ipa);
   hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_VBAR_EL1, VBAR_VA);
   hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_CPACR_EL1, 3ULL << 20);
-  hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_CNTKCTL_EL1, 3ULL);
+  /* Trap EL0 CNTVCT_EL0 reads into EC=0x18 ONLY when time-warp or record/replay is active! */
+  hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_CNTKCTL_EL1,
+                      (g_orbi_warp_enabled || g_orbi_rr_enabled) ? 0ULL : 3ULL);
 
   uint64_t sctlr = 0;
   hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_SCTLR_EL1, &sctlr);
@@ -1128,8 +1233,7 @@ static void ConfigureVcpuMmu(hv_vcpu_t vcpu) {
 static void ShutdownHvfProcess(hv_vcpu_t vcpu, bool has_vcpu) {
   static atomic_flag shutting_down = ATOMIC_FLAG_INIT;
   if (atomic_flag_test_and_set(&shutting_down)) return;
-  if (g_record_fd >= 0) { close(g_record_fd); g_record_fd = -1; }
-  if (g_replay_fd >= 0) { close(g_replay_fd); g_replay_fd = -1; }
+  OrbiRrFlush();
   if (has_vcpu) {
     (void)hv_vcpu_destroy(vcpu);
   }
@@ -1284,12 +1388,18 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       int cap = maxev > 128 ? 128 : maxev;
       struct kevent kevs[256];
       struct timespec ts, *tsp = NULL;
+      int64_t orig_ns = 0, scaled_ns = 0;
       if (tms >= 0) {
-        ts.tv_sec = tms / 1000;
-        ts.tv_nsec = (tms % 1000) * 1000000L;
+        orig_ns = (int64_t)tms * 1000000LL;
+        scaled_ns = (__builtin_expect(g_orbi_warp_enabled, 0) && orig_ns > 0)
+            ? OrbiRrScaleTimeoutNs(orig_ns)
+            : orig_ns;
+        ts.tv_sec = (time_t)(scaled_ns / 1000000000LL);
+        ts.tv_nsec = (long)(scaled_ns % 1000000000LL);
         tsp = &ts;
       }
       int n = kevent(epfd, NULL, 0, kevs, cap * 2, tsp);
+      if (n == 0 && orig_ns > 0) OrbiRrAdvanceTimeoutNs(orig_ns, scaled_ns);
       if (n < 0) return (errno == EINTR) ? -4 : -XlatErrnoToLinux(errno);
       struct EpollEventArm64 out[128];
       int out_fds[128];
@@ -1809,19 +1919,62 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       free(tmp);
       return n < 0 ? -XlatErrnoToLinux(errno) : n;
     }
+    case 72: { /* pselect6(nfds, readfds, writefds, exceptfds, timeout_ts, sigmask) */
+      int nfds = (int)a0;
+      if (nfds < 0 || nfds > FD_SETSIZE) return -EINVAL;
+      fd_set rfds, wfds, efds;
+      FD_ZERO(&rfds); FD_ZERO(&wfds); FD_ZERO(&efds);
+      size_t bytes = (size_t)((nfds + 63) / 64) * 8;
+      if (a1 && bytes) CopyFromGuest(&rfds, a1, bytes);
+      if (a2 && bytes) CopyFromGuest(&wfds, a2, bytes);
+      if (a3 && bytes) CopyFromGuest(&efds, a3, bytes);
+      struct timeval tv, *tvp = NULL;
+      int64_t orig_ns = 0, scaled_ns = 0;
+      if (a4) {
+        int64_t ts[2] = {0};
+        CopyFromGuest(ts, a4, 16);
+        orig_ns = ts[0] * 1000000000LL + ts[1];
+        if (nfds == 0 && orig_ns > 0) {
+          return OrbiRrSleepNs(orig_ns, NULL) == 0 ? 0 : -4;
+        }
+        scaled_ns = (__builtin_expect(g_orbi_warp_enabled, 0) && orig_ns > 0)
+            ? OrbiRrScaleTimeoutNs(orig_ns)
+            : orig_ns;
+        tv.tv_sec = (time_t)(scaled_ns / 1000000000LL);
+        tv.tv_usec = (suseconds_t)((scaled_ns % 1000000000LL) / 1000LL);
+        tvp = &tv;
+      }
+      int r = select(nfds, a1 ? &rfds : NULL, a2 ? &wfds : NULL, a3 ? &efds : NULL, tvp);
+      if (r == 0 && orig_ns > 0) OrbiRrAdvanceTimeoutNs(orig_ns, scaled_ns);
+      if (r < 0) return -XlatErrnoToLinux(errno);
+      if (a1 && bytes) CopyToGuest(a1, &rfds, bytes);
+      if (a2 && bytes) CopyToGuest(a2, &wfds, bytes);
+      if (a3 && bytes) CopyToGuest(a3, &efds, bytes);
+      return r;
+    }
     case 73: { /* ppoll(fds, nfds, tmo_p, sigmask, sigsetsize) */
       nfds_t nfds = (nfds_t)a1;
       if (nfds > 4096) return -EINVAL;
       struct pollfd *pfds = calloc(nfds ? nfds : 1, sizeof(struct pollfd));
       CopyFromGuest(pfds, a0, nfds * sizeof(struct pollfd));
       int wait_ms = -1;
+      int64_t orig_ns = 0, scaled_ns = 0;
       if (a2) {
         int64_t ts[2] = {0};
         CopyFromGuest(ts, a2, 16);
-        wait_ms = (int)(ts[0] * 1000 + ts[1] / 1000000);
-        if (wait_ms == 0 && ts[1] > 0) wait_ms = 1;
+        orig_ns = ts[0] * 1000000000LL + ts[1];
+        if (nfds == 0 && orig_ns > 0) {
+          free(pfds);
+          return OrbiRrSleepNs(orig_ns, NULL) == 0 ? 0 : -4;
+        }
+        scaled_ns = (__builtin_expect(g_orbi_warp_enabled, 0) && orig_ns > 0)
+            ? OrbiRrScaleTimeoutNs(orig_ns)
+            : orig_ns;
+        wait_ms = (int)(scaled_ns / 1000000LL);
+        if (wait_ms == 0 && scaled_ns > 0) wait_ms = 1;
       }
       int r = poll(pfds, nfds, wait_ms);
+      if (r == 0 && orig_ns > 0) OrbiRrAdvanceTimeoutNs(orig_ns, scaled_ns);
       if (r >= 0 && nfds > 0) CopyToGuest(a0, pfds, nfds * sizeof(struct pollfd));
       free(pfds);
       return r < 0 ? -XlatErrnoToLinux(errno) : r;
@@ -1907,28 +2060,39 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
     case 98: { /* futex — Direct XNU __ulock_wait / __ulock_wake on shared physical memory! */
       uint32_t *hp = (uint32_t *)GuestVaToHost(a0);
       if (!hp) return -EFAULT;
+      if (__builtin_expect(g_orbi_sched_rr_enabled, 0)) {
+        OrbiRrSchedBegin();
+        OrbiRrSchedEnd();
+      }
       int op = (int)(a1 & ~128);
       if (op == 0 /* FUTEX_WAIT */ || op == 9 || op == (9 | 256)) {
         if (__atomic_load_n(hp, __ATOMIC_SEQ_CST) != (uint32_t)a2) return -11 /* -EAGAIN */;
         uint32_t t_us = 0;
+        int64_t orig_ns = 0, scaled_ns = 0;
         if (a3) {
           int64_t ts[2] = {0};
           CopyFromGuest(ts, a3, 16);
           if ((op & 0x7f) == 9) {
             struct timespec now;
-            clock_gettime((op & 256) ? CLOCK_REALTIME : CLOCK_UPTIME_RAW, &now);
-            int64_t diff_ns = (ts[0] - now.tv_sec) * 1000000000LL + (ts[1] - now.tv_nsec);
-            if (diff_ns <= 0) return -110 /* -ETIMEDOUT */;
-            int64_t us = diff_ns / 1000LL;
-            t_us = us > UINT32_MAX ? UINT32_MAX : (us == 0 ? 1 : (uint32_t)us);
+            OrbiRrClockGettime((op & 256) ? ORBI_CLK_REALTIME : ORBI_CLK_MONOTONIC,
+                               (op & 256) ? CLOCK_REALTIME : CLOCK_UPTIME_RAW, &now);
+            orig_ns = (ts[0] - now.tv_sec) * 1000000000LL + (ts[1] - now.tv_nsec);
+            if (orig_ns <= 0) return -110 /* -ETIMEDOUT */;
           } else {
-            int64_t us = ts[0] * 1000000LL + ts[1] / 1000LL;
-            if (us <= 0 && (ts[0] == 0 && ts[1] == 0)) return -110;
-            t_us = us > UINT32_MAX ? UINT32_MAX : (us == 0 ? 1 : (uint32_t)us);
+            orig_ns = ts[0] * 1000000000LL + ts[1];
+            if (orig_ns <= 0 && ts[0] == 0 && ts[1] == 0) return -110;
           }
+          scaled_ns = (__builtin_expect(g_orbi_warp_enabled, 0) && orig_ns > 0)
+              ? OrbiRrScaleTimeoutNs(orig_ns)
+              : orig_ns;
+          int64_t us = scaled_ns / 1000LL;
+          t_us = us > UINT32_MAX ? UINT32_MAX : (us == 0 ? 1 : (uint32_t)us);
         }
         int r = __ulock_wait(UL_COMPARE_AND_WAIT | ULF_NO_ERRNO, hp, (uint32_t)a2, t_us);
-        if (r < 0 && -r == ETIMEDOUT) return -110;
+        if (r < 0 && -r == ETIMEDOUT) {
+          if (orig_ns > 0) OrbiRrAdvanceTimeoutNs(orig_ns, scaled_ns);
+          return -110;
+        }
         return 0;
       } else if (op == 1 /* FUTEX_WAKE */ || op == 10 /* FUTEX_WAKE_BITSET */ || op == 3 || op == 4) {
         if (op == 4 && __atomic_load_n(hp, __ATOMIC_SEQ_CST) != (uint32_t)a5) return -11;
@@ -1939,41 +2103,36 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
     }
     case 99: return 0; /* set_robust_list */
     case 101:
-    case 115: { /* nanosleep / clock_nanosleep — supports Virtual Time-Warp! */
+    case 115: { /* nanosleep / clock_nanosleep — supports Virtual Time-Warp & TIMER_ABSTIME! */
       int64_t ts[2] = {0};
       uint64_t req_va = (nr == 101) ? a0 : a2;
+      uint64_t rem_va = (nr == 101) ? a1 : a3;
       CopyFromGuest(ts, req_va, 16);
-      int64_t req_ns = ts[0] * 1000000000LL + ts[1];
-      if (g_time_warp > 1.0 && req_ns > 0) {
-        int64_t real_ns = (int64_t)((double)req_ns / g_time_warp);
-        struct timespec hts = {(time_t)(real_ns / 1000000000LL), (long)(real_ns % 1000000000LL)};
-        if (real_ns > 0) nanosleep(&hts, NULL);
-        atomic_fetch_add(&g_virtual_ns_offset, req_ns - real_ns);
+      int64_t req_ns = 0;
+      if (nr == 115 && (a1 & 1 /* TIMER_ABSTIME */)) {
+        struct timespec cur;
+        OrbiRrClockGettime((a0 == 0) ? ORBI_CLK_REALTIME : ORBI_CLK_MONOTONIC,
+                           (a0 == 0) ? CLOCK_REALTIME : CLOCK_UPTIME_RAW, &cur);
+        req_ns = (ts[0] - cur.tv_sec) * 1000000000LL + (ts[1] - cur.tv_nsec);
       } else {
-        struct timespec hts = {(time_t)ts[0], (long)ts[1]};
-        nanosleep(&hts, NULL);
+        req_ns = ts[0] * 1000000000LL + ts[1];
+      }
+      int64_t rem_ns = 0;
+      if (req_ns > 0 && OrbiRrSleepNs(req_ns, &rem_ns) != 0) {
+        if (rem_va && !(nr == 115 && (a1 & 1))) {
+          int64_t r2[2] = {rem_ns / 1000000000LL, rem_ns % 1000000000LL};
+          CopyToGuest(rem_va, r2, 16);
+        }
+        return -4; /* -EINTR */
       }
       return 0;
     }
     case 113: { /* clock_gettime — supports Virtual Time-Warp + Deterministic Record/Replay! */
-      int64_t out[2] = {0};
-      if (g_replay_fd >= 0) {
-        pthread_mutex_lock(&g_rr_mu);
-        (void)ReadFull(g_replay_fd, out, 16);
-        pthread_mutex_unlock(&g_rr_mu);
-      } else {
-        struct timespec ts;
-        clockid_t clk = (a0 == 0) ? CLOCK_REALTIME : CLOCK_UPTIME_RAW;
-        clock_gettime(clk, &ts);
-        int64_t tot_ns = ts.tv_sec * 1000000000LL + ts.tv_nsec + atomic_load(&g_virtual_ns_offset);
-        out[0] = tot_ns / 1000000000LL;
-        out[1] = tot_ns % 1000000000LL;
-        if (g_record_fd >= 0) {
-          pthread_mutex_lock(&g_rr_mu);
-          (void)WriteFull(g_record_fd, out, 16);
-          pthread_mutex_unlock(&g_rr_mu);
-        }
-      }
+      struct timespec ts = {0, 0};
+      int kind = (a0 == 0 || a0 == 5) ? ORBI_CLK_REALTIME : ORBI_CLK_MONOTONIC;
+      clockid_t clk = (a0 == 0 || a0 == 5) ? CLOCK_REALTIME : CLOCK_UPTIME_RAW;
+      OrbiRrClockGettime(kind, clk, &ts);
+      int64_t out[2] = {(int64_t)ts.tv_sec, (int64_t)ts.tv_nsec};
       CopyToGuest(a1, out, 16);
       return 0;
     }
@@ -2050,23 +2209,9 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       return 0;
     }
     case 169: { /* gettimeofday */
-      int64_t out[2] = {0};
-      if (g_replay_fd >= 0) {
-        pthread_mutex_lock(&g_rr_mu);
-        (void)ReadFull(g_replay_fd, out, 16);
-        pthread_mutex_unlock(&g_rr_mu);
-      } else {
-        struct timeval tv;
-        gettimeofday(&tv, NULL);
-        int64_t tot_us = tv.tv_sec * 1000000LL + tv.tv_usec + atomic_load(&g_virtual_ns_offset) / 1000LL;
-        out[0] = tot_us / 1000000LL;
-        out[1] = tot_us % 1000000LL;
-        if (g_record_fd >= 0) {
-          pthread_mutex_lock(&g_rr_mu);
-          (void)WriteFull(g_record_fd, out, 16);
-          pthread_mutex_unlock(&g_rr_mu);
-        }
-      }
+      struct timespec ts = {0, 0};
+      OrbiRrClockGettime(ORBI_CLK_GETTIMEOFDAY, CLOCK_REALTIME, &ts);
+      int64_t out[2] = {(int64_t)ts.tv_sec, (int64_t)(ts.tv_nsec / 1000)};
       if (a0) CopyToGuest(a0, out, 16);
       return 0;
     }
@@ -2324,6 +2469,7 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
     }
     case 215: { /* munmap */
       pthread_mutex_lock(&g_mmu_mu);
+      HvfRecordLazyVmaLocked(a0 & ~0xfffULL, ((size_t)a1 + 0xfffULL) & ~0xfffULL, -1);
       UnmapGuestRangeLocked(a0, (size_t)a1);
       pthread_mutex_unlock(&g_mmu_mu);
       *need_tlb_flush = true;
@@ -2523,7 +2669,7 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       uint64_t str_cur = GUEST_STACK_TOP - 0x10000ULL;
       uint64_t rand_va = str_cur;
       uint8_t rbytes[16];
-      (void)getentropy(rbytes, 16);
+      if (!OrbiRrRandom(rbytes, 16)) (void)getentropy(rbytes, 16);
       CopyToGuest(rand_va, rbytes, 16);
       str_cur += 16;
 
@@ -2603,6 +2749,29 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
         *need_tlb_flush = true;
         return (int64_t)va;
       }
+      /* Sparse demand-paged VMA for MAP_NORESERVE or >=256MB anonymous reservations (e.g. ASan shadow!) */
+      if ((a3 & 0x20 /* MAP_ANONYMOUS */) && ((a3 & 0x4000 /* MAP_NORESERVE */) || alen >= (256ULL << 20))) {
+        pthread_mutex_lock(&g_mmu_mu);
+        uint64_t sva;
+        bool overlaps_core = (a0 < GUEST_STACK_TOP && a0 + alen > PIE_LOAD_BASE);
+        if (a3 & 0x10 /* MAP_FIXED */) {
+          sva = a0 & ~0xfffULL;
+          if (alen <= (64ULL << 20)) UnmapGuestRangeLocked(sva, alen);
+        } else if ((a3 & 0x100000 /* MAP_FIXED_NOREPLACE */) && a0 >= 0x10000ULL) {
+          if (overlaps_core) { pthread_mutex_unlock(&g_mmu_mu); return -17 /* -EEXIST */; }
+          sva = a0 & ~0xfffULL;
+        } else if (a0 >= 0x10000ULL && !overlaps_core) {
+          sva = a0 & ~0xfffULL;
+        } else {
+          g_hvf_sparse_cur = (g_hvf_sparse_cur + 0xffffULL) & ~0xffffULL;
+          sva = g_hvf_sparse_cur;
+          g_hvf_sparse_cur += alen + 0x10000ULL;
+        }
+        HvfRecordLazyVmaLocked(sva, alen, (int)a2);
+        pthread_mutex_unlock(&g_mmu_mu);
+        *need_tlb_flush = true;
+        return (int64_t)sva;
+      }
       pthread_mutex_lock(&g_mmu_mu);
       uint64_t va;
       if (a3 & 0x10 /* MAP_FIXED */) {
@@ -2633,6 +2802,11 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
     }
     case 226: { /* mprotect */
       pthread_mutex_lock(&g_mmu_mu);
+      size_t plen = ((size_t)a1 + 0xfffULL) & ~0xfffULL;
+      int tmp_prot = 0;
+      if (plen >= (256ULL << 20) || HvfLookupLazyVmaLocked(a0 & ~0xfffULL, &tmp_prot)) {
+        HvfRecordLazyVmaLocked(a0 & ~0xfffULL, plen, (int)a2);
+      }
       ProtectGuestRangeLocked(a0, (size_t)a1, (int)a2);
       pthread_mutex_unlock(&g_mmu_mu);
       *need_tlb_flush = true;
@@ -2650,21 +2824,12 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
     }
     case 278: { /* getrandom — supports Deterministic Record/Replay! */
       void *tmp = malloc(a1 ? (size_t)a1 : 1);
-      if (g_replay_fd >= 0 && a1 > 0) {
-        pthread_mutex_lock(&g_rr_mu);
-        (void)ReadFull(g_replay_fd, tmp, (size_t)a1);
-        pthread_mutex_unlock(&g_rr_mu);
-      } else {
+      if (a1 == 0 || !OrbiRrRandom(tmp, (size_t)a1)) {
         size_t rem = (size_t)a1, off = 0;
         while (rem > 0) {
           size_t ch = rem > 256 ? 256 : rem;
           (void)getentropy((uint8_t *)tmp + off, ch);
           off += ch; rem -= ch;
-        }
-        if (g_record_fd >= 0 && a1 > 0) {
-          pthread_mutex_lock(&g_rr_mu);
-          (void)WriteFull(g_record_fd, tmp, (size_t)a1);
-          pthread_mutex_unlock(&g_rr_mu);
         }
       }
       if (a1) CopyToGuest(a0, tmp, (size_t)a1);
@@ -2750,12 +2915,39 @@ static void *VcpuWorkerLoop(void *arg) {
           /* Resume at `eret` (VBAR_VA + 0x404) -> returns straight to EL0 at ELR_EL1! */
           hv_vcpu_set_reg(vcpu, HV_REG_PC, VBAR_VA + 0x404ULL);
         }
-      } else if (ec1 == 0x24 /* Data Abort from EL0 — demand-grow stack up to 8 MB! */) {
+      } else if (ec1 == 0x18 /* Trapped EL0 MRS CNTVCT_EL0 / CNTFRQ_EL0 for Time-Warp + Replay! */) {
+        uint32_t rt = (uint32_t)((esr_el1 >> 5) & 0x1f);
+        uint32_t crn = (uint32_t)((esr_el1 >> 10) & 0xf);
+        uint32_t op2 = (uint32_t)((esr_el1 >> 17) & 0x7);
+        uint64_t val = 0;
+        if (crn == 14 && op2 == 0) {
+          val = 24000000ULL; /* CNTFRQ_EL0 = 24 MHz */
+        } else {
+          uint64_t raw = 0;
+          asm volatile("mrs %0, cntvct_el0" : "=r"(raw));
+          val = OrbiRrReadCounter(raw, 24000000ULL);
+        }
+        if (rt < 31) hv_vcpu_set_reg(vcpu, (hv_reg_t)(HV_REG_X0 + rt), val);
+        hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_ELR_EL1, elr_el1 + 4ULL);
+        hv_vcpu_set_reg(vcpu, HV_REG_PC, VBAR_VA + 0x404ULL);
+        continue;
+      } else if (ec1 == 0x24 /* Data Abort from EL0 — demand-grow stack & sparse LazyVMAs! */) {
         hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_FAR_EL1, &far_el1);
         if (far_el1 >= GUEST_STACK_TOP - GUEST_STACK_SIZE && far_el1 < GUEST_STACK_TOP) {
           pthread_mutex_lock(&g_mmu_mu);
           MapGuestRangeLocked(far_el1 & ~0xfffULL, 4096, PROT_READ | PROT_WRITE);
           pthread_mutex_unlock(&g_mmu_mu);
+          FlushGuestTlbOnVcpu(vcpu, elr_el1, spsr_el1);
+          continue;
+        }
+        int lazy_prot = 0;
+        pthread_mutex_lock(&g_mmu_mu);
+        bool is_lazy = HvfLookupLazyVmaLocked(far_el1 & ~0xfffULL, &lazy_prot);
+        if (is_lazy && lazy_prot != 0) {
+          MapGuestRangeLocked(far_el1 & ~0xfffULL, 4096, lazy_prot);
+        }
+        pthread_mutex_unlock(&g_mmu_mu);
+        if (is_lazy && lazy_prot != 0) {
           FlushGuestTlbOnVcpu(vcpu, elr_el1, spsr_el1);
           continue;
         }
@@ -2907,11 +3099,31 @@ static void EnterSeatbeltIfConfigured(void) {
         "(allow network-outbound (remote ip \"localhost:*\"))\n");
   }
 
+  char rr_rules[4096] = "";
+  size_t rr_pos = 0;
+  const char *rr_paths[3] = {getenv("ORBI_WARP_SHM"), getenv("ORBI_RECORD"), getenv("ORBI_REPLAY")};
+  for (int i = 0; i < 3; ++i) {
+    if (!rr_paths[i] || !rr_paths[i][0]) continue;
+    char rp[PATH_MAX];
+    if (!realpath(rr_paths[i], rp)) {
+      char dc[PATH_MAX], bc[PATH_MAX], rd[PATH_MAX];
+      snprintf(dc, sizeof(dc), "%s", rr_paths[i]);
+      snprintf(bc, sizeof(bc), "%s", rr_paths[i]);
+      if (realpath(dirname(dc), rd)) snprintf(rp, sizeof(rp), "%s/%s", rd, basename(bc));
+      else snprintf(rp, sizeof(rp), "%s", rr_paths[i]);
+    }
+    rr_pos += (size_t)snprintf(rr_rules + rr_pos, sizeof(rr_rules) - rr_pos,
+                               i == 2 ? "(allow file-read* (literal \"%s\"))\n"
+                                      : "(allow file-read* file-write* (literal \"%s\"))\n", rp);
+  }
+
   char fs_rules[8192] = "";
   if (g_broker_sock < 0) {
     snprintf(fs_rules, sizeof(fs_rules),
-             "(allow file-read* file-write* (subpath \"%s\"))\n%s",
-             g_rootfs, vol_rules);
+             "(allow file-read* file-write* (subpath \"%s\"))\n%s%s",
+             g_rootfs, vol_rules, rr_rules);
+  } else {
+    snprintf(fs_rules, sizeof(fs_rules), "%s", rr_rules);
   }
 
   char gpu_rules[512] = "";
@@ -2988,6 +3200,8 @@ static void EnterSeatbeltIfConfigured(void) {
 
 int main(int argc, char **argv) {
   signal(SIGPIPE, SIG_IGN);
+  OrbiRrInit();
+  if (g_orbi_weak_memory) g_weak_memory = true;
   if (argc == 7 && strcmp(argv[1], "--forkiverse-branch") == 0) {
     /* Zero-copy MAP_PRIVATE CoW speculative universe worker! */
     const char *snap_file = argv[2];
@@ -3202,21 +3416,9 @@ int main(int argc, char **argv) {
   if (gpu_env && strcmp(gpu_env, "1") == 0) {
     if (OrbiMetalInit() == 0) g_gpu_enabled = true;
   }
-  const char *tw_env = getenv("ORBI_TIME_WARP");
-  if (tw_env && atof(tw_env) > 1.0) {
-    g_time_warp = atof(tw_env);
-  }
   const char *wm_env = getenv("ORBI_WEAK_MEMORY");
-  if (wm_env && strcmp(wm_env, "1") == 0) {
+  if ((wm_env && strcmp(wm_env, "1") == 0) || g_orbi_weak_memory) {
     g_weak_memory = true;
-  }
-  const char *rec_env = getenv("ORBI_RECORD");
-  if (rec_env && rec_env[0]) {
-    g_record_fd = open(rec_env, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-  }
-  const char *rep_env = getenv("ORBI_REPLAY");
-  if (rep_env && rep_env[0]) {
-    g_replay_fd = open(rep_env, O_RDONLY | O_CLOEXEC);
   }
   const char *pod_env_pre = getenv("ORBI_POD_SHM");
   int pod_fd_pre = -1;
@@ -3323,7 +3525,7 @@ int main(int argc, char **argv) {
   uint64_t str_cur = GUEST_STACK_TOP - 0x10000ULL;
   uint64_t rand_va = str_cur;
   uint8_t rbytes[16];
-  (void)getentropy(rbytes, 16);
+  if (!OrbiRrRandom(rbytes, 16)) (void)getentropy(rbytes, 16);
   CopyToGuest(rand_va, rbytes, 16);
   str_cur += 16;
 

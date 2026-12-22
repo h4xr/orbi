@@ -49,7 +49,7 @@ Because Orbi executes containers directly inside an Apple Silicon HVF 4 KB proce
 | # | Capability | CLI / API Surface | Measured Result on Apple M4 |
 | :--- | :--- | :--- | :--- |
 | **1** | **Fork-iverse Speculative Execution** | `ioctl(/dev/orbi-ctl, ORBI_IOC_FORKIVERSE)` | **64 live warmed CoW universes** branched, raced & reaped in **`29.0–36.0 ms` (`0.45–0.56 ms/universe`)** |
-| **2** | **Time-Warp, Deterministic Replay & Dynamic TSO** | `--time-warp 1000`, `--record`, `--replay`, `--weak-memory` | **60s guest sleep in `121.8 ms`**, bit-exact clock + CSPRNG replay, live `ACTLR_EL1` TSO <-> Weak ARM toggle |
+| **2** | **Time-Warp, Deterministic Replay & Weak-Memory (`amd64` + `arm64`)** | `--time-warp 1000`, `--record`, `--replay`, `--weak-memory` | Fork-safe `sleep 30` in **`130–360 ms`**, RLE multi-thread race schedule replay, `ACTLR_EL1` (`arm64`) + StoreLoad buffer (`amd64`) |
 | **3** | **Tri-Silicon Unified AI Fabric (`libcuda.so.1`)** | `orbi run --gpu ...` (auto-mounts `libcuda.so.1`) | **`2,023–2,245 GFLOPS` (`2.02–2.24 TFLOPS`, `7.65–8.49 ms`)** `2048²` FP32 GEMM via `MPSMatrixMultiplication` (`zero_copy=1`) |
 | **4** | **Cross-OS Shared-RAM Polyglot Pods** | `--pod-shm <file>` (`/dev/orbi-pod-shm` <-> `Global\OrbiPod`) | **`59.0 ns/RPC`** (`200,000` round-trips in `11.81 ms`) between Linux `arm64` ELF & Windows `arm64` PE32+ |
 | **5** | **Cross-ISA Live Container Teleportation** | `orbi teleport <ckpt> --to linux/arm64 --image ...` | Mid-flight `linux/amd64` state (`step=500`, FD offsets, accumulator) resumed natively on `linux/arm64` HVF |
@@ -58,8 +58,8 @@ Because Orbi executes containers directly inside an Apple Silicon HVF 4 KB proce
 ### Production Engine & `x86_64` Fidelity Upgrades
 
 - **16 MB `O(1)`-Generation Software L1 TLB + `__int128` `MULQ` Micro-Ops (`orbi-linux-x86_64`):** Cut `python3 -c "import grpc"` startup from `~9.0s` to **`1.68s` (`5.3×` faster)**, `det_crash.py` from `14.1s` to **`4.46s` (`3.1×` faster)**, `c0028` memory-growth throughput from `28 MiB/s` to **`45.8 MiB/s`**, and `c0204` (`MODE=none`) to **`3,614 conn/s`**.
-- **BoringSSL TLS 1.3 Fix + Multi-Tier PCT `--chaos` Atomic Scheduler:** Resolved silent BoringSSL `ADX`/`BMI2` ECDHE corruption (`50/50` TLS 1.3 handshakes pass) and added PCT delays across 32/64-bit `LOCK CMPXCHG`/`XADD`/`ADD`/`SUB`/`INC`/`DEC`—reproducing gRPC's `c0204` dynamic-cert UAF crash in **`0.5–6s`** (`7–40×` faster than Docker's `43s` / `195,522` reloads) with zero false crashes on `MODE=none`.
-- **Syscall Long-Tail + `orbi build` + `orbi compose`:** Added Linux `inotify` (backed by XNU `EVFILT_VNODE`), SysV IPC (`shmget`/`shmat`/`semget`/`semop`), `AF_NETLINK`, `sendmsg`/`recvmsg`, `19.8 ms` APFS-CoW `Dockerfile` builds (`orbi build`), and multi-service stacks (`orbi compose up/down`).
+- **True Upstream `FastAdd8/16/32` Fix (`ADX`+`BMI2` Native + TLS 1.3) & PCT `--chaos`:** Fixed Blink's non-x86 `Fast{Add,Sub,Adc,Sbb}{8,16,32}` micro-ops (`uop.c`) comparing `u8`/`u16`/`u32` results against unmasked 64-bit `u64` inputs (which corrupted `CF` on `addb` before `adcx` in BoringSSL's Curve25519 assembly), keeping **native `ADX` + `BMI2` enabled** while passing `50/50` TLS 1.3 handshakes and reproducing `c0204`'s UAF crash in **`1–11s`** (`5/5` runs with `--chaos`, vs `43s` in Docker).
+- **Syscall Long-Tail, `/proc/{cpuinfo,loadavg}`, `16 TiB` ASan Shadow & Envoy-Ready `orbi compose`:** Added `/proc/cpuinfo` & `/proc/loadavg` (`amd64` + `arm64`), demand-paged `16–64 TiB` `MAP_NORESERVE` sparse VMAs for AddressSanitizer, Linux `inotify` (`EVFILT_VNODE`), SysV IPC, `orbi build`, and multi-service `orbi compose up/down/logs`.
 
 ## Quickstart
 

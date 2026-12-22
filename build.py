@@ -58,7 +58,8 @@ UOP_EXTRA = [
 def compile_one(src_path: str) -> str:
     base = os.path.basename(src_path)
     obj_path = os.path.join(OBJ_DIR, base[:-2] + ".o")
-    latest_hdr = max((os.path.getmtime(h) for h in glob.glob(os.path.join(BLINK_SRC_DIR, "*.h"))), default=0)
+    hdrs = glob.glob(os.path.join(BLINK_SRC_DIR, "*.h")) + glob.glob(os.path.join(ROOT, "src", "*.h"))
+    latest_hdr = max((os.path.getmtime(h) for h in hdrs), default=0)
     if os.path.exists(obj_path) and os.path.getmtime(obj_path) >= max(os.path.getmtime(src_path), latest_hdr):
         return obj_path
     cmd = list(COMMON_FLAGS)
@@ -177,6 +178,8 @@ def main():
 
     all_c = sorted(glob.glob(os.path.join(BLINK_SRC_DIR, "*.c")))
     lib_srcs = [p for p in all_c if os.path.basename(p) not in ("blink.c", "blinkenlights.c")]
+    rr_src = os.path.join(ROOT, "src", "orbi_rr.c")
+    lib_srcs.append(rr_src)
     blink_main = os.path.join(BLINK_SRC_DIR, "blink.c")
 
     print(f"[build] Compiling {len(lib_srcs) + 1} native arm64 translation units across {os.cpu_count()} M4 cores...")
@@ -224,10 +227,11 @@ def main():
             raise RuntimeError(f"Failed compiling orbi_metal_bridge.m:\n{r_m.stderr}")
 
         hvf_bin = os.path.join(BIN_DIR, "orbi-linux-arm64")
+        rr_obj = os.path.join(OBJ_DIR, "orbi_rr.o")
         res = subprocess.run([
             "/usr/bin/clang", "-arch", "arm64", "-std=gnu11", "-O3",
             "-pthread", "-Wno-deprecated-declarations",
-            hvf_src, metal_obj,
+            hvf_src, metal_obj, rr_obj,
             "-framework", "Hypervisor", "-framework", "Metal",
             "-framework", "MetalPerformanceShaders", "-framework", "Foundation",
             "-o", hvf_bin

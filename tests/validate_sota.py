@@ -136,7 +136,108 @@ int main(void) {
     st_tso = subprocess.check_output([ORBI, "run", "--rm", "redis-arm64", "/bin/busybox", "cat", "/proc/self/status"], text=True)
     st_weak = subprocess.check_output([ORBI, "run", "--rm", "--weak-memory", "redis-arm64", "/bin/busybox", "cat", "/proc/self/status"], text=True)
     assert "OrbiHwTSO:\t1" in st_tso and "OrbiHwTSO:\t0" in st_weak
-    print("  -> Dynamic ACTLR_EL1 memory model toggle verified: OrbiHwTSO=1 (default) <-> OrbiHwTSO=0 (--weak-memory)")
+
+    # Multi-process forked shell `sleep 30` + `date` on BOTH arm64 and amd64
+    for arch_l, img_l, sh_c in [
+        ("arm64", "redis-arm64", ["/bin/busybox", "sh", "-c", "t0=$(/bin/busybox date +%s); /bin/busybox sleep 30; t1=$(/bin/busybox date +%s); echo $t0:$t1:$((t1-t0))"]),
+        ("amd64", "py312-grpc-amd64", ["/bin/sh", "-c", "python3 -c 'import os,time; t0=time.time(); time.sleep(30); t1=time.time(); print(f\"{t0:.3f}:{t1:.3f}:{t1-t0:.1f}:{os.urandom(8).hex()}:{hash(chr(65))}\")'"]),
+    ]:
+        sh_trc = os.path.join(td, f"sh_{arch_l}.trc")
+        tw0 = time.perf_counter()
+        s_rec = subprocess.check_output([ORBI, "run", "--rm", "--time-warp", "1000", "--record", sh_trc, img_l] + sh_c, text=True).strip()
+        tw_ms = (time.perf_counter() - tw0) * 1000.0
+        s_rep = subprocess.check_output([ORBI, "run", "--rm", "--replay", sh_trc, img_l] + sh_c, text=True).strip()
+        print(f"  -> [{arch_l}] Forked shell 30s warp ({tw_ms:.1f} ms) & replay exact match: {s_rec == s_rep} ({s_rec})")
+        assert s_rec == s_rep and tw_ms < 2500.0 and float(s_rec.split(":")[2]) >= 29.0
+
+    # RLE Deterministic Thread-Schedule Recording & Replay + Weak-Memory StoreLoad Litmus on amd64
+    race_c = os.path.join(td, "sched_race.c")
+    open(race_c, "w").write(r'''
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+static volatile uint64_t g_transcript = 0xcbf29ce484222325ULL;
+static void *worker(void *arg) {
+  uint64_t id = (uint64_t)(uintptr_t)arg + 1;
+  for (int i = 0; i < 300; ++i) {
+    uint64_t old_v = __atomic_load_n(&g_transcript, __ATOMIC_RELAXED);
+    for (;;) {
+      uint64_t next_v = (old_v ^ (id * 0x9e3779b1ULL + (uint64_t)i)) * 0x100000001b3ULL;
+      if (__atomic_compare_exchange_n(&g_transcript, &old_v, next_v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+        break;
+    }
+  }
+  return NULL;
+}
+int main(void) {
+  pthread_t th[4];
+  for (int t = 0; t < 4; ++t) pthread_create(&th[t], NULL, worker, (void *)(uintptr_t)t);
+  for (int t = 0; t < 4; ++t) pthread_join(th[t], NULL);
+  printf("0x%016llx\n", (unsigned long long)g_transcript);
+  return 0;
+}
+''')
+    race_bin = os.path.join(td, "sched_race")
+    subprocess.run(["zig", "cc", "-target", "x86_64-linux-musl", "-O2", "-pthread", race_c, "-o", race_bin], check=True)
+    r_trc = os.path.join(td, "race.trc")
+    r0 = subprocess.check_output([ORBI, "run", "--rm", "--chaos", "--record", r_trc, "-v", f"{td}:/t:ro", "ubuntu-amd64", "/t/sched_race"], text=True).strip()
+    reps = [subprocess.check_output([ORBI, "run", "--rm", "--replay", r_trc, "-v", f"{td}:/t:ro", "ubuntu-amd64", "/t/sched_race"], text=True).strip() for _ in range(5)]
+    print(f"  -> [amd64] RLE 4-thread race schedule replay (5/5): rec={r0} reps={set(reps)} (trace={os.path.getsize(r_trc)} B)")
+    assert all(x == r0 for x in reps)
+
+    wm_c = os.path.join(td, "dekker.c")
+    open(wm_c, "w").write(r'''
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+static uint64_t x, y, r0, r1;
+static volatile int start_round = 0, done_cnt = 0, use_mfence = 0;
+static void *t0_fn(void *a) {
+  (void)a;
+  for (int k = 1; k <= 250; ++k) {
+    while (__atomic_load_n(&start_round, __ATOMIC_ACQUIRE) != k) {}
+    asm volatile("movq $1, %0" : "=m"(x) :: "memory");
+    if (use_mfence) asm volatile("mfence" ::: "memory");
+    asm volatile("movq %1, %0" : "=r"(r0) : "m"(y) : "memory");
+    __atomic_fetch_add(&done_cnt, 1, __ATOMIC_SEQ_CST);
+  }
+  return NULL;
+}
+static void *t1_fn(void *a) {
+  (void)a;
+  for (int k = 1; k <= 250; ++k) {
+    while (__atomic_load_n(&start_round, __ATOMIC_ACQUIRE) != k) {}
+    asm volatile("movq $1, %0" : "=m"(y) :: "memory");
+    if (use_mfence) asm volatile("mfence" ::: "memory");
+    asm volatile("movq %1, %0" : "=r"(r1) : "m"(x) : "memory");
+    __atomic_fetch_add(&done_cnt, 1, __ATOMIC_SEQ_CST);
+  }
+  return NULL;
+}
+int main(int argc, char **argv) {
+  use_mfence = (argc > 1 && argv[1][0] == '1');
+  pthread_t p0, p1;
+  pthread_create(&p0, NULL, t0_fn, NULL);
+  pthread_create(&p1, NULL, t1_fn, NULL);
+  int weak_hits = 0;
+  for (int k = 1; k <= 250; ++k) {
+    x = 0; y = 0; r0 = 1; r1 = 1;
+    __atomic_exchange_n(&done_cnt, 0, __ATOMIC_SEQ_CST);
+    __atomic_exchange_n(&start_round, k, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&done_cnt, __ATOMIC_ACQUIRE) < 2) {}
+    if (r0 == 0 && r1 == 0) ++weak_hits;
+  }
+  pthread_join(p0, NULL); pthread_join(p1, NULL);
+  printf("%d\n", weak_hits);
+  return 0;
+}
+''')
+    wm_bin = os.path.join(td, "dekker")
+    subprocess.run(["zig", "cc", "-target", "x86_64-linux-musl", "-O1", "-pthread", wm_c, "-o", wm_bin], check=True)
+    wh_unfenced = int(subprocess.check_output([ORBI, "run", "--rm", "--weak-memory", "-v", f"{td}:/t:ro", "ubuntu-amd64", "/t/dekker", "0"], text=True).strip())
+    wh_fenced = int(subprocess.check_output([ORBI, "run", "--rm", "--weak-memory", "-v", f"{td}:/t:ro", "ubuntu-amd64", "/t/dekker", "1"], text=True).strip())
+    print(f"  -> [arm64+amd64] Memory model toggle verified: ACTLR_EL1 OrbiHwTSO=1<->0 | amd64 StoreLoad hits unfenced={wh_unfenced}/250 vs mfence={wh_fenced}/250")
+    assert wh_unfenced > 0 and wh_fenced == 0
 
 
 def test_3_trisilicon_cuda_mpsgraph(td: str):
@@ -548,6 +649,37 @@ int main(void) {
         assert "PONG" in pong
     finally:
         subprocess.run([ORBI, "compose", "-f", cfile, "-p", "sotastack", "down"], check=True)
+
+    # Verify `/proc/cpuinfo` & `/proc/loadavg` + 16 TiB ASan sparse shadow on amd64 & arm64
+    p_amd = subprocess.check_output([ORBI, "run", "--rm", "ubuntu-amd64", "/bin/sh", "-c", "grep -c '^processor' /proc/cpuinfo && cat /proc/loadavg"], text=True).splitlines()
+    p_arm = subprocess.check_output([ORBI, "run", "--rm", "redis-arm64", "/bin/busybox", "sh", "-c", "/bin/busybox grep -c '^processor' /proc/cpuinfo && /bin/busybox cat /proc/loadavg"], text=True).splitlines()
+    print(f"  -> /proc/cpuinfo + /proc/loadavg: amd64=({p_amd[0]} cores, '{p_amd[1]}') | arm64=({p_arm[0]} cores, '{p_arm[1]}')")
+    assert int(p_amd[0]) >= 4 and len(p_amd[1].split()) == 5 and int(p_arm[0]) >= 4 and len(p_arm[1].split()) == 5
+
+    sp_c = os.path.join(td, "sparse_asan.c")
+    open(sp_c, "w").write(r'''
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <sys/mman.h>
+int main(void) {
+  size_t sz = (size_t)16ULL << 40;
+  uint8_t *p = (uint8_t *)mmap((void *)0x1000000000ULL, sz, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (p == MAP_FAILED) return 1;
+  if (mprotect(p + ((size_t)4ULL << 40), (size_t)4ULL << 40, PROT_NONE) != 0) return 2;
+  p[0] = 0x5a; p[((size_t)12ULL << 40) + 4096] = 0xa5;
+  printf("base=%p lo=0x%x hi=0x%x\n", (void *)p, p[0], p[((size_t)12ULL << 40) + 4096]);
+  munmap(p, sz);
+  return 0;
+}
+''')
+    for arch_s, tgt_s, img_s in [("amd64", "x86_64-linux-musl", "ubuntu-amd64"), ("arm64", "aarch64-linux-musl", "redis-arm64")]:
+        sb = os.path.join(td, f"sp_{arch_s}")
+        subprocess.run(["zig", "cc", "-target", tgt_s, "-O2", sp_c, "-o", sb], check=True)
+        so = subprocess.check_output([ORBI, "run", "--rm", "-v", f"{td}:/t:ro", img_s, f"/t/sp_{arch_s}"], text=True).strip()
+        print(f"  -> [{arch_s}] 16 TiB ASan sparse shadow: {so}")
+        assert "lo=0x5a hi=0xa5" in so
 
 
 def main():

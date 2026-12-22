@@ -41,6 +41,7 @@
 #include "macros.h"
 #include "map.h"
 #include "modrm.h"
+#include "orbi_sandbox.h"
 #include "random.h"
 #include "signal.h"
 #include "sse.h"
@@ -1424,6 +1425,7 @@ static void OpWrgsbase(P) {
 }
 
 static void OpMfence(P) {
+  if (__builtin_expect(g_orbi_weak_memory, 0)) OrbiWeakFenceFlush();
   atomic_thread_fence(memory_order_seq_cst);
 }
 
@@ -2400,6 +2402,7 @@ bool (*g_orbi_aot_hook)(struct Machine *m) = 0;
 void (*g_int80_hook)(struct Machine *m, int trapno) = 0;
 
 void ExecuteInstruction(struct Machine *m) {
+  if (UNLIKELY(g_orbi_weak_memory)) OrbiWeakFenceFlush();
 #if LOG_CPU
   LogCpu(m);
 #endif
@@ -2459,6 +2462,7 @@ void Actor(struct Machine *mm) {
 #else
   struct Machine *m;
 #endif
+  OrbiRrBindTidSeq(mm->orbi_tid_seq);
   for (g_machine = mm, m = mm;;) {
 #ifndef __CYGWIN__
     STATISTIC(++interps);

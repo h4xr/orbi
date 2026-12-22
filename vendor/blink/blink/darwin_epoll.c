@@ -21,6 +21,7 @@
 #include "log.h"
 #include "macros.h"
 #include "ndelay.h"
+#include "orbi_sandbox.h"
 #include "signal.h"
 #include "syscall.h"
 #include "timespec.h"
@@ -369,6 +370,16 @@ i32 SysDarwinEpollCtl(struct Machine *m, i32 epfd, i32 op, i32 fd, i64 eventaddr
 static i32 DarwinEpollPwaitCommon(struct Machine *m, i32 epfd, i64 eventsaddr,
                                   i32 maxevents, struct timespec deadline,
                                   i64 sigmaskaddr, u64 sigsetsize) {
+  int64_t warp_orig_ns = 0, warp_scaled_ns = 0;
+  if (__builtin_expect(g_orbi_warp_enabled, 0) && deadline.tv_sec != GetMaxTime().tv_sec) {
+    struct timespec now0 = GetTime();
+    if (CompareTime(now0, deadline) < 0) {
+      struct timespec d0 = SubtractTime(deadline, now0);
+      warp_orig_ns = (int64_t)d0.tv_sec * 1000000000LL + d0.tv_nsec;
+      warp_scaled_ns = OrbiRrScaleTimeoutNs(warp_orig_ns);
+      deadline = AddTime(now0, FromNanoseconds(warp_scaled_ns));
+    }
+  }
   if (maxevents <= 0) return einval();
   const struct sigset_linux *sigmaskp_guest = NULL;
   if (sigmaskaddr) {
@@ -530,6 +541,9 @@ static i32 DarwinEpollPwaitCommon(struct Machine *m, i32 epfd, i64 eventsaddr,
 
   if (sigmaskp_guest) {
     m->sigmask = oldmask_guest;
+  }
+  if (err_rc == 0 && out_count == 0 && warp_orig_ns > 0) {
+    OrbiRrAdvanceTimeoutNs(warp_orig_ns, warp_scaled_ns);
   }
 
   if (err_rc == 0 && out_count > 0) {

@@ -262,9 +262,22 @@ def _parse_simple_compose_yaml(text: str) -> dict:
                 else:
                     services[cur_svc][k] = v.strip("'\"")
                 cur_list_key = None
-        elif indent >= 6 and cur_svc and cur_list_key is not None:
+        elif indent == 6 and cur_svc and cur_list_key is not None:
             if s.startswith("- "):
                 services[cur_svc][cur_list_key].append(s[2:].strip().strip("'\""))
+            elif s.endswith(":"):
+                # Mapping-form `depends_on:\n      backend:\n        condition: ...`
+                key_item = s[:-1].strip().strip("'\"")
+                if cur_list_key == "depends_on":
+                    services[cur_svc][cur_list_key].append(key_item)
+            elif ":" in s:
+                # Mapping-form `environment:\n      KEY: VAL`
+                mk, mv = [x.strip() for x in s.split(":", 1)]
+                mv_clean = mv.strip("'\"")
+                if cur_list_key == "environment":
+                    services[cur_svc][cur_list_key].append(f"{mk}={mv_clean}")
+                elif cur_list_key == "depends_on":
+                    services[cur_svc][cur_list_key].append(mk)
     return {"services": services}
 
 
@@ -272,9 +285,10 @@ def cmd_compose(args):
     cfile = args.file or ("compose.yaml" if os.path.exists("compose.yaml") else "docker-compose.yml")
     if not os.path.isfile(cfile):
         sys.exit(f"[orbi compose] compose file not found: {cfile}")
+    compose_dir = os.path.dirname(os.path.abspath(cfile))
     spec = _parse_simple_compose_yaml(open(cfile, "r", encoding="utf-8").read())
     svcs = spec.get("services") or {}
-    proj = args.project or os.path.basename(os.path.dirname(os.path.abspath(cfile))) or "orbi"
+    proj = args.project or os.path.basename(compose_dir) or "orbi"
 
     if args.action == "down":
         for sname in reversed(list(svcs.keys())):
@@ -285,6 +299,15 @@ def cmd_compose(args):
 
     if args.action == "ps":
         subprocess.run([ORBI_CLI, "ps"], check=False)
+        return
+
+    if args.action == "logs":
+        for sname in svcs:
+            cname = f"{proj}-{sname}"
+            lp = os.path.join(CTRS_DIR, f".{cname}.log")
+            print(f"=== [{cname}] ===")
+            if os.path.isfile(lp):
+                print(open(lp, "r", errors="replace").read().rstrip())
         return
 
     # `up`: topological order respecting `depends_on`
@@ -310,13 +333,22 @@ def cmd_compose(args):
             p0 = str(scfg["ports"][0])
             port = p0.split(":")[0]
 
+        resolved_vols = []
+        for vol in scfg.get("volumes") or []:
+            vparts = vol.split(":")
+            if len(vparts) >= 2 and not os.path.isabs(vparts[0]) and not vparts[0].startswith("~"):
+                vparts[0] = os.path.normpath(os.path.join(compose_dir, vparts[0]))
+            resolved_vols.append(":".join(vparts))
+
         subprocess.run([ORBI_CLI, "rm", cname], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         create_cmd = [ORBI_CLI, "create", cname, "--image", image]
         if port:
             create_cmd.extend(["-p", str(port)])
+        if scfg.get("working_dir"):
+            create_cmd.extend(["-w", str(scfg["working_dir"])])
         for ev in scfg.get("environment") or []:
             create_cmd.extend(["-e", ev])
-        for vol in scfg.get("volumes") or []:
+        for vol in resolved_vols:
             create_cmd.extend(["-v", vol])
         subprocess.run(create_cmd, check=True)
 
@@ -325,16 +357,22 @@ def cmd_compose(args):
         os.makedirs(etc_dir, exist_ok=True)
         open(os.path.join(etc_dir, "hosts"), "w").write(hosts_entries)
 
+        ep_raw = scfg.get("entrypoint")
         cmd_raw = scfg.get("command")
+        ep_args = ep_raw if isinstance(ep_raw, list) else (shlex.split(ep_raw) if isinstance(ep_raw, str) else [])
         if isinstance(cmd_raw, list):
-            c_args = cmd_raw
+            c_args = ep_args + cmd_raw
         elif isinstance(cmd_raw, str):
-            c_args = shlex.split(cmd_raw)
+            c_args = ep_args + shlex.split(cmd_raw)
+        elif ep_args:
+            c_args = ep_args
         else:
             img_cfg_p = os.path.join(IMAGES_DIR, image, ".orbi-image.json")
             c_args = json.load(open(img_cfg_p)).get("cmd", ["/bin/sh"]) if os.path.exists(img_cfg_p) else ["/bin/sh"]
 
         run_cmd = [ORBI_CLI, "run", "-d", "--name", cname]
+        if scfg.get("network_mode") != "none":
+            run_cmd.append("--allow-net")
         if port:
             run_cmd.extend(["-p", str(port)])
         run_cmd.append(image)

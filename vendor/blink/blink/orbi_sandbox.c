@@ -18,9 +18,61 @@ long g_orbi_mem_limit_pages = 0;
 atomic_long g_orbi_rss_hwm_pages = 0;
 bool g_orbi_chaos = false;
 
+#include <libgen.h>
+#include <pthread.h>
 #include <sched.h>
 
+struct OrbiLazyVma {
+  int64_t start;
+  int64_t end;
+  uint64_t key; /* UINT64_MAX = unmapped tombstone */
+};
+static pthread_mutex_t g_lazy_vma_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct OrbiLazyVma g_lazy_vmas[256];
+static int g_lazy_vma_cnt = 0;
+static int64_t g_sparse_cursor = 0x30000000000LL;
+
+int64_t OrbiAllocSparseAddr(int64_t size) {
+  pthread_mutex_lock(&g_lazy_vma_mu);
+  int64_t aligned = (size + 0xffffLL) & ~0xffffLL;
+  int64_t va = g_sparse_cursor;
+  g_sparse_cursor = (g_sparse_cursor + aligned + 0x10000LL + 0xffffLL) & ~0xffffLL;
+  pthread_mutex_unlock(&g_lazy_vma_mu);
+  return va;
+}
+
+void OrbiRecordLazyVma(int64_t start, int64_t size, uint64_t pte_key) {
+  pthread_mutex_lock(&g_lazy_vma_mu);
+  if (g_lazy_vma_cnt >= 256) {
+    memmove(&g_lazy_vmas[0], &g_lazy_vmas[1], 255 * sizeof(struct OrbiLazyVma));
+    g_lazy_vma_cnt = 255;
+  }
+  g_lazy_vmas[g_lazy_vma_cnt].start = start;
+  g_lazy_vmas[g_lazy_vma_cnt].end = start + size;
+  g_lazy_vmas[g_lazy_vma_cnt].key = pte_key;
+  ++g_lazy_vma_cnt;
+  pthread_mutex_unlock(&g_lazy_vma_mu);
+}
+
+bool OrbiLookupLazyVma(uint64_t page, uint64_t *out_key) {
+  int64_t vp = (int64_t)page;
+  bool found = false;
+  pthread_mutex_lock(&g_lazy_vma_mu);
+  for (int i = g_lazy_vma_cnt - 1; i >= 0; --i) {
+    if (vp >= g_lazy_vmas[i].start && vp < g_lazy_vmas[i].end) {
+      if (g_lazy_vmas[i].key != UINT64_MAX) {
+        *out_key = g_lazy_vmas[i].key;
+        found = true;
+      }
+      break;
+    }
+  }
+  pthread_mutex_unlock(&g_lazy_vma_mu);
+  return found;
+}
+
 void OrbiChaosPoint(void) {
+  if (g_orbi_weak_memory) OrbiWeakFenceFlush();
   if (!g_orbi_chaos) return;
   /* Probabilistic Concurrency Testing (PCT) scheduler perturbation:
      fast xorshift PRNG injects rare 60-200 us thread delays at C++ atomic/futex points
@@ -40,7 +92,27 @@ void OrbiChaosPoint(void) {
   }
 }
 
+static void AppendResolvedFileRule(char *dst, size_t cap, size_t *pos, const char *p, bool rw) {
+  if (!p || !p[0]) return;
+  char rp[PATH_MAX];
+  if (!realpath(p, rp)) {
+    char dcopy[PATH_MAX], bcopy[PATH_MAX], rdir[PATH_MAX];
+    snprintf(dcopy, sizeof(dcopy), "%s", p);
+    snprintf(bcopy, sizeof(bcopy), "%s", p);
+    if (realpath(dirname(dcopy), rdir)) {
+      snprintf(rp, sizeof(rp), "%s/%s", rdir, basename(bcopy));
+    } else {
+      snprintf(rp, sizeof(rp), "%s", p);
+    }
+  }
+  *pos += (size_t)snprintf(dst + *pos, cap - *pos,
+                           rw ? "(allow file-read* file-write* (literal \"%s\"))\n"
+                              : "(allow file-read* (literal \"%s\"))\n",
+                           rp);
+}
+
 void OrbiInitLimitsFromEnv(void) {
+  OrbiRrInit();
   const char *chaos_str = getenv("ORBI_CHAOS");
   if (chaos_str && strcmp(chaos_str, "1") == 0) {
     g_orbi_chaos = true;
@@ -142,6 +214,10 @@ void OrbiEnterSandboxIfConfigured(const char *rootfs_prefix) {
     }
     free(vcopy);
   }
+  size_t rr_pos = strlen(vol_rules);
+  AppendResolvedFileRule(vol_rules, sizeof(vol_rules), &rr_pos, getenv("ORBI_WARP_SHM"), true);
+  AppendResolvedFileRule(vol_rules, sizeof(vol_rules), &rr_pos, getenv("ORBI_RECORD"), true);
+  AppendResolvedFileRule(vol_rules, sizeof(vol_rules), &rr_pos, getenv("ORBI_REPLAY"), false);
 
   char profile[12288];
   snprintf(profile, sizeof(profile),
@@ -172,6 +248,10 @@ void OrbiEnterSandboxIfConfigured(const char *rootfs_prefix) {
   unsetenv("ORBI_MEM_MB");
   unsetenv("ORBI_VOLUMES");
   unsetenv("ORBI_WORKDIR");
+  unsetenv("ORBI_TIME_WARP");
+  unsetenv("ORBI_RECORD");
+  unsetenv("ORBI_REPLAY");
+  unsetenv("ORBI_WEAK_MEMORY");
 
   char *err = NULL;
   if (sandbox_init(profile, 0, &err) != 0) {

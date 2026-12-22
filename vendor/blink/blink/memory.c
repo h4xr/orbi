@@ -33,6 +33,7 @@
 #include "log.h"
 #include "machine.h"
 #include "macros.h"
+#include "orbi_sandbox.h"
 #include "pml4t.h"
 #include "stats.h"
 #include "thread.h"
@@ -271,6 +272,21 @@ TryAgain:
   }
   return entry;
 MapError:
+  if (!m->nofault) {
+    u64 lkey = 0;
+    if (OrbiLookupLazyVma(page, &lkey)) {
+      if (!(lkey & PAGE_U)) {
+        m->segvcode = SEGV_ACCERR_LINUX;
+        return (uintptr_t)efault0();
+      }
+      LOCK(&m->system->mmap_lock);
+      if (IsFullyUnmapped(m->system, (i64)page, 4096)) {
+        (void)ReserveVirtual(m->system, (i64)page, 4096, lkey | PAGE_RSRV, -1, 0, false, true);
+      }
+      UNLOCK(&m->system->mmap_lock);
+      goto TryAgain;
+    }
+  }
   m->segvcode = SEGV_MAPERR_LINUX;
   return (uintptr_t)efault0();
 }

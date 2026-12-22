@@ -456,6 +456,7 @@ struct Machine {               //
   struct System *system;                 //
   int sigdepth;                          //
   int sysdepth;                          //
+  u32 orbi_tid_seq;                      // deterministic creation-order thread seq
   _Atomic(bool) killed;                  // [attention] slay this thread
   _Atomic(bool) invalidated;             // the tlb must be flushed
   bool restored;                         // [attention] rt_sigreturn()'d

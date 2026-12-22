@@ -408,6 +408,8 @@ def build_env(os_kind="linux", port=None, mem_mb=None, allow_net=False,
         env["ORBI_REPLAY"] = os.path.abspath(replay_path)
     if weak_memory:
         env["ORBI_WEAK_MEMORY"] = "1"
+    if time_warp or record_path or replay_path or weak_memory:
+        env["ORBI_WARP_SHM"] = f"/private/tmp/.orbi-warp-{os.getpid()}-{time.time_ns()}.shm"
     if pod_shm:
         pod_file = pod_shm if ("/" in pod_shm) else f"/tmp/orbi_pod_{pod_shm}.shm"
         env["ORBI_POD_SHM"] = pod_file
@@ -708,6 +710,12 @@ def cmd_run(args):
     finally:
         if sec_proc:
             sec_proc.terminate()
+        wshm = env.get("ORBI_WARP_SHM")
+        if wshm and os.path.exists(wshm):
+            try:
+                os.remove(wshm)
+            except OSError:
+                pass
     if args.rm:
         for ext in (".json", ".log", ".pgids.json"):
             p = os.path.join(CTRS_DIR, f".{name}{ext}")
@@ -746,9 +754,19 @@ def cmd_exec(args):
     env = build_env(
         m["os"], m.get("port"), mem_mb, args.allow_net, merged_env, vols_str, wdir,
         getattr(args, "chaos", False), getattr(args, "gpu", False),
-        getattr(args, "broker", False), aot_dylib
+        getattr(args, "broker", False), aot_dylib,
+        getattr(args, "time_warp", None), getattr(args, "record", None),
+        getattr(args, "replay", None), getattr(args, "weak_memory", False)
     )
-    rc = run_supervised(args.name, [runtime, "-C", m["rootfs"]] + args.command, env)
+    try:
+        rc = run_supervised(args.name, [runtime, "-C", m["rootfs"]] + args.command, env)
+    finally:
+        wshm = env.get("ORBI_WARP_SHM")
+        if wshm and os.path.exists(wshm):
+            try:
+                os.remove(wshm)
+            except OSError:
+                pass
     sys.exit(rc)
 
 def cmd_ps(_args):
@@ -870,7 +888,7 @@ def main():
     s_cmp.add_argument("-f", "--file", help="Path to compose.yaml / docker-compose.yml")
     s_cmp.add_argument("-p", "--project", help="Project prefix")
     s_cmp.add_argument("-d", "--detach", action="store_true", help="Run services detached")
-    s_cmp.add_argument("action", choices=["up", "down", "ps"])
+    s_cmp.add_argument("action", choices=["up", "down", "ps", "logs"])
     s_cmp.set_defaults(func=cmd_compose_wrap)
 
     s_tp = sub.add_parser("teleport", help="Cross-ISA live container checkpoint teleportation (amd64 <-> arm64)")
@@ -922,6 +940,10 @@ def main():
     s_ex.add_argument("--broker", action="store_true")
     s_ex.add_argument("--no-aot", action="store_true")
     s_ex.add_argument("--chaos", action="store_true", help="Enable randomized atomic interleaving for race reproduction")
+    s_ex.add_argument("--time-warp", type=float, help="Virtual monotonic/wall clock acceleration factor")
+    s_ex.add_argument("--record", help="Record deterministic execution trace to file")
+    s_ex.add_argument("--replay", help="Replay deterministic execution trace from file")
+    s_ex.add_argument("--weak-memory", action="store_true", help="Enable weak memory ordering simulation")
     s_ex.add_argument("name")
     s_ex.add_argument("command", nargs=argparse.REMAINDER)
     s_ex.set_defaults(func=cmd_exec)

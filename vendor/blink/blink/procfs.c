@@ -25,6 +25,7 @@
 #include "log.h"
 #include "machine.h"
 #include "timespec.h"
+#include "util.h"
 #include "vfs.h"
 
 #ifdef __EMSCRIPTEN__
@@ -53,7 +54,7 @@
 #ifndef DISABLE_VFS
 
 #define PROCFS_NAME_MAX 16
-#define PROCFS_READ_LEN 4096
+#define PROCFS_READ_LEN 16384
 #define PROCFS_DELETED  " (deleted)"
 
 struct ProcfsInfo {
@@ -104,6 +105,8 @@ enum {
   PROCFS_SELF_INO,
   PROCFS_SYS_INO,
   PROCFS_UPTIME_INO,
+  PROCFS_CPUINFO_INO,
+  PROCFS_LOADAVG_INO,
 
   PROCFS_FIRST_PID_INO
 };
@@ -116,6 +119,8 @@ enum {
   PROCFS_SELF_TYPE,
   PROCFS_SYS_TYPE,
   PROCFS_UPTIME_TYPE,
+  PROCFS_CPUINFO_TYPE,
+  PROCFS_LOADAVG_TYPE,
 
   PROCFS_PIDDIR_TYPE,
   PROCFS_PIDDIR_EXE_TYPE,
@@ -136,6 +141,8 @@ static ssize_t ProcfsSelfReadlink(struct VfsInfo *, char **);
 static ssize_t ProcfsToSelfReadlink(struct VfsInfo *, char **);
 static int ProcfsMeminfoRead(struct VfsInfo *, struct ProcfsOpenFile *);
 static int ProcfsUptimeRead(struct VfsInfo *, struct ProcfsOpenFile *);
+static int ProcfsCpuinfoRead(struct VfsInfo *, struct ProcfsOpenFile *);
+static int ProcfsLoadavgRead(struct VfsInfo *, struct ProcfsOpenFile *);
 static int ProcfsFilesystemsRead(struct VfsInfo *, struct ProcfsOpenFile *);
 
 static int ProcfsPiddirReaddir(struct VfsInfo *, struct dirent *);
@@ -169,6 +176,12 @@ static struct ProcfsInfo g_defaultinfos[] = {
     [PROCFS_UPTIME_INO] = {PROCFS_UPTIME_INO, S_IFREG | 0444, 0, 0,
                            PROCFS_UPTIME_TYPE, 0, "uptime",
                            .read = ProcfsUptimeRead},
+    [PROCFS_CPUINFO_INO] = {PROCFS_CPUINFO_INO, S_IFREG | 0444, 0, 0,
+                            PROCFS_CPUINFO_TYPE, 0, "cpuinfo",
+                            .read = ProcfsCpuinfoRead},
+    [PROCFS_LOADAVG_INO] = {PROCFS_LOADAVG_INO, S_IFREG | 0444, 0, 0,
+                            PROCFS_LOADAVG_TYPE, 0, "loadavg",
+                            .read = ProcfsLoadavgRead},
 };
 
 static struct ProcfsInfo g_piddirinfos[] = {
@@ -1396,7 +1409,9 @@ static int ProcfsPiddirStatusRead(struct VfsInfo *info,
       "CapBnd:\t0000003fffffffff\n"
       "Seccomp:\t0\n"
       "voluntary_ctxt_switches:\t1\n"
-      "nonvoluntary_ctxt_switches:\t1\n",
+      "nonvoluntary_ctxt_switches:\t1\n"
+      "OrbiHwTSO:\t%d\n"
+      "OrbiWeakMemory:\t%d\n",
       comm, pid, pid, ppid,
       uid, euid, uid, euid,
       gid, egid, gid, egid,
@@ -1407,7 +1422,9 @@ static int ProcfsPiddirStatusRead(struct VfsInfo *info,
       (unsigned long long)rss_kb,
       (unsigned long long)rss_kb,
       (unsigned long long)rss_kb,
-      threads);
+      threads,
+      g_orbi_weak_memory ? 0 : 1,
+      g_orbi_weak_memory ? 1 : 0);
   openfile->index = 1;
   return 0;
 }
@@ -1548,17 +1565,106 @@ static int ProcfsUptimeRead(struct VfsInfo *info,
     uptime = (sti.CurrentTime.QuadPart - sti.BootTime.QuadPart) / 10000000.0;
     idletime = spi.IdleTime.QuadPart / 10000000.0;
   }
+#elif defined(__APPLE__)
+  struct timespec uts;
+  if (OrbiRrClockGettime(ORBI_CLK_MONOTONIC, CLOCK_UPTIME_RAW, &uts) == 0) {
+    uptime = (double)uts.tv_sec + (double)uts.tv_nsec / 1e9;
+    idletime = uptime * 0.5;
+  }
 #elif defined(__EMSCRIPTEN__)
   uptime = EM_ASM_DOUBLE(return performance.now() / 1000);
 #endif
   if (ret != -1) {
     openfile->readbufstart = 0;
     openfile->readbufend =
-        snprintf(openfile->readbuf, sizeof(openfile->readbuf), "%lf %lf\n",
+        snprintf(openfile->readbuf, sizeof(openfile->readbuf), "%.2f %.2f\n",
                  uptime, idletime);
     openfile->index = 1;
   }
   return ret;
+}
+
+static int ProcfsCpuinfoRead(struct VfsInfo *info,
+                             struct ProcfsOpenFile *openfile) {
+  (void)info;
+  if (openfile->index > 0) {
+    openfile->readbufstart = sizeof(openfile->readbuf) + 1;
+    openfile->readbufend = sizeof(openfile->readbuf) + 1;
+    return 0;
+  }
+  unsigned ncpu = GetCpuCount();
+  if (ncpu < 1) ncpu = 1;
+  if (ncpu > 32) ncpu = 32;
+  size_t pos = 0;
+  for (unsigned i = 0; i < ncpu; ++i) {
+    int n = snprintf(
+        openfile->readbuf + pos, sizeof(openfile->readbuf) - pos,
+        "processor\t: %u\n"
+        "vendor_id\t: GenuineIntel\n"
+        "cpu family\t: 6\n"
+        "model\t\t: 151\n"
+        "model name\t: Orbi Virtual x86_64 CPU @ 4.00GHz\n"
+        "stepping\t: 2\n"
+        "cpu MHz\t\t: 4000.000\n"
+        "cache size\t: 16384 KB\n"
+        "physical id\t: 0\n"
+        "siblings\t: %u\n"
+        "core id\t\t: %u\n"
+        "cpu cores\t: %u\n"
+        "apicid\t\t: %u\n"
+        "fpu\t\t: yes\n"
+        "cpuid level\t: 13\n"
+        "wp\t\t: yes\n"
+        "flags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov "
+        "pat pse36 clflush mmx fxsr sse sse2 ht syscall nx rdtscp lm constant_tsc "
+        "rep_good nopl nonstop_tsc cpuid pni pclmulqdq ssse3 fma cx16 sse4_1 sse4_2 "
+        "movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm abm fsgsbase bmi1 "
+        "avx2 bmi2 erms rdseed adx\n"
+        "bogomips\t: 8000.00\n"
+        "clflush size\t: 64\n"
+        "address sizes\t: 48 bits physical, 48 bits virtual\n\n",
+        i, ncpu, i, ncpu, i);
+    if (n <= 0 || (size_t)n >= sizeof(openfile->readbuf) - pos) break;
+    pos += (size_t)n;
+  }
+  openfile->readbufstart = 0;
+  openfile->readbufend = pos;
+  openfile->index = 1;
+  return 0;
+}
+
+static int ProcfsLoadavgRead(struct VfsInfo *info,
+                             struct ProcfsOpenFile *openfile) {
+  (void)info;
+  if (openfile->index > 0) {
+    openfile->readbufstart = sizeof(openfile->readbuf) + 1;
+    openfile->readbufend = sizeof(openfile->readbuf) + 1;
+    return 0;
+  }
+  double avg[3] = {0.0, 0.0, 0.0};
+#if defined(__APPLE__) || defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
+  (void)getloadavg(avg, 3);
+#endif
+  int nth = 1;
+  if (g_machine && g_machine->system) {
+    int c = 0;
+    LOCK(&g_machine->system->machines_lock);
+    for (struct Dll *e = dll_first(g_machine->system->machines); e;
+         e = dll_next(g_machine->system->machines, e)) {
+      ++c;
+    }
+    UNLOCK(&g_machine->system->machines_lock);
+    if (c > 0) nth = c;
+  }
+  unsigned ncpu = GetCpuCount();
+  if ((int)ncpu < nth) ncpu = (unsigned)nth;
+  openfile->readbufstart = 0;
+  openfile->readbufend = snprintf(
+      openfile->readbuf, sizeof(openfile->readbuf),
+      "%.2f %.2f %.2f 1/%u %d\n",
+      avg[0], avg[1], avg[2], ncpu, (int)getpid());
+  openfile->index = 1;
+  return 0;
 }
 
 static int ProcfsFilesystemsRead(struct VfsInfo *info,

@@ -95,7 +95,8 @@ static void AluiUnlocked(P, u8 *p, aluop_f op) {
 }
 
 static void AluiLocked(P, u8 *p, aluop_f op) {
-  if (__builtin_expect(g_orbi_chaos, 0)) OrbiChaosPoint();
+  if (__builtin_expect(g_orbi_chaos || g_orbi_weak_memory, 0)) OrbiChaosPoint();
+  if (__builtin_expect(g_orbi_sched_rr_enabled, 0)) OrbiRrSchedBegin();
   switch (RegLog2(rde)) {
     case 3:
 #if CAN_64BIT
@@ -107,6 +108,7 @@ static void AluiLocked(P, u8 *p, aluop_f op) {
         } while (!atomic_compare_exchange_weak_explicit((_Atomic(u64) *)p, &x,
                                                         z, memory_order_release,
                                                         memory_order_relaxed));
+        if (__builtin_expect(g_orbi_sched_rr_enabled, 0)) OrbiRrSchedEnd();
         return;
       }
 #endif
@@ -123,6 +125,7 @@ static void AluiLocked(P, u8 *p, aluop_f op) {
         } while (!atomic_compare_exchange_weak_explicit((_Atomic(u32) *)p, &x,
                                                         z, memory_order_release,
                                                         memory_order_relaxed));
+        if (__builtin_expect(g_orbi_sched_rr_enabled, 0)) OrbiRrSchedEnd();
         return;
       }
       LockBus(p);
@@ -138,6 +141,7 @@ static void AluiLocked(P, u8 *p, aluop_f op) {
         } while (!atomic_compare_exchange_weak_explicit((_Atomic(u16) *)p, &x,
                                                         z, memory_order_release,
                                                         memory_order_relaxed));
+        if (__builtin_expect(g_orbi_sched_rr_enabled, 0)) OrbiRrSchedEnd();
         return;
       }
       LockBus(p);
@@ -156,6 +160,7 @@ static void AluiLocked(P, u8 *p, aluop_f op) {
     default:
       __builtin_unreachable();
   }
+  if (__builtin_expect(g_orbi_sched_rr_enabled, 0)) OrbiRrSchedEnd();
 }
 
 static void Alui(P) {

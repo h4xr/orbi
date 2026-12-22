@@ -444,6 +444,7 @@ struct Machine *NewMachine(struct System *system, struct Machine *parent) {
   // a spawned machine doesn't have a thread until SysSpawn() makes it
   m->thread = pthread_self();
   m->hasthread = !parent;
+  m->orbi_tid_seq = OrbiRrAllocTidSeq();
   Write32(m->sigaltstack.flags, SS_DISABLE_LINUX);
   if (parent) {
     m->tid = (system->next_tid++ & (kMaxThreadIds - 1)) + kMinThreadId;
