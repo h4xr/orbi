@@ -18,7 +18,7 @@
 #include <sys/time.h>
 #include <unistd.h>
 
-#define ORBI_TRACE_MAGIC "ORBITRC2"
+#define ORBI_TRACE_MAGIC "ORBITRC3"
 #define ORBI_MODE_NONE   0U
 #define ORBI_MODE_RECORD 1U
 #define ORBI_MODE_REPLAY 2U
@@ -27,46 +27,100 @@
 #define TAG_CLOCK     2U
 #define TAG_RANDOM    3U
 #define TAG_COUNTER   4U
+#define TAG_IO        5U
+#define TAG_PROC_EXIT 6U
+#define TAG_SELF_LOOP 7U
+#define TAG_FUTEX_TMO 8U
+#define TAG_FUTEX_BKT 9U
+
+#define TL_SCHED_RLE  1U
+#define TL_IO         2U
 
 #define MAX_THREAD_SLOTS 128
+#define MAX_LOCAL_TIDS   256
+#define SCHED_BUCKETS    1024U
 
 struct OrbiTraceHeader {
   char magic[8];
   uint32_t version;
-  uint32_t reserved;
+  uint32_t recorded_chaos;
   int64_t start_realtime_ns;
   int64_t start_monotonic_ns;
   int64_t final_virtual_ns_offset;
   uint64_t start_counter_ticks;
 };
 
-struct OrbiSchedRun {
+struct OrbiClockSample {
+  int64_t sec;
+  int64_t nsec;
+};
+
+struct OrbiTlItem {
+  uint8_t kind;
+  uint8_t _pad;
+  uint16_t io_op;
   uint32_t tid;
   uint32_t count;
 };
 
-struct OrbiClockEvent {
-  uint32_t kind;
-  uint32_t _pad;
-  int64_t sec;
-  int64_t nsec;
+struct OrbiVsockEv {
+  uint16_t io_op;
+  uint16_t tid_seq;
+  int32_t sub_id;
+  int64_t ret_val;
+  int32_t err_val;
+  uint32_t aux_len;
+  const uint8_t *aux_ptr;
+  uint8_t consumed;
+};
+
+struct OrbiVsockStream {
+  struct OrbiVsockEv *accept_q;
+  uint32_t accept_len, accept_cap, accept_idx;
+  struct OrbiVsockEv *rx_q;
+  uint32_t rx_len, rx_cap, rx_idx;
+  struct OrbiVsockEv *tx_q;
+  uint32_t tx_len, tx_cap, tx_idx;
+  struct OrbiVsockEv *meta_q;
+  uint32_t meta_len, meta_cap, meta_idx;
+  int64_t affinity_wait_since_ns;
+  uint32_t affinity_wait_idx;
+  bool is_listener;
+  bool saw_eof;
+  bool is_self_loop;
+  bool has_ext_io;
+};
+
+struct OrbiTidReplayStreams {
+  struct OrbiClockSample *rt;
+  uint32_t rt_len, rt_cap, rt_idx;
+  struct OrbiClockSample *mono;
+  uint32_t mono_len, mono_cap, mono_idx;
+  uint64_t *cnt;
+  uint32_t cnt_len, cnt_cap, cnt_idx;
+  uint8_t *rand_bytes;
+  uint32_t rand_len, rand_cap, rand_idx;
+  uint8_t *ftmo;
+  uint32_t ftmo_len, ftmo_cap, ftmo_idx;
 };
 
 struct OrbiThreadSlot {
   _Atomic int32_t in_use;
   _Atomic int32_t host_pid;
   _Atomic int32_t is_blocked;
+  _Atomic uint32_t proc_key;
   _Atomic uint32_t tid_seq;
+  int32_t _pad;
   _Atomic int64_t wake_virt_ns;
 };
 
-/* Shared across fork()/execve() via dynamically sized MAP_SHARED file (ORBI_WARP_SHM) */
+/* Cross-process 64 KB shared page for discrete-event time-warp + trace append cursor */
 struct OrbiSharedPage {
   uint32_t initialized;
   uint32_t mode;
   uint32_t weak_memory;
-  _Atomic uint32_t diverged;
-  uint64_t total_shm_bytes;
+  uint32_t recorded_chaos;
+  _Atomic uint32_t any_diverged;
 
   double warp_factor;
   _Atomic int64_t virtual_ns_offset;
@@ -75,42 +129,17 @@ struct OrbiSharedPage {
   int64_t replay_final_offset_ns;
   uint64_t start_counter_ticks;
 
-  _Atomic uint32_t next_tid_seq;
-  _Atomic uint32_t sched_spin;
-  _Atomic uint32_t io_spin;
+  _Atomic uint64_t write_off;
   _Atomic uint32_t warp_spin;
+  _Atomic uint32_t hdr_spin;
+  _Atomic uint32_t exec_spin;
 
-  /* Active recording RLE accumulator */
-  uint32_t rec_has_cur;
-  uint32_t rec_cur_tid;
-  uint32_t rec_cur_count;
+  struct {
+    uint32_t cmd_hash;
+    uint32_t count;
+  } exec_buckets[128];
 
-  /* Dynamically sized replay cursors & byte offsets from start of OrbiSharedPage */
-  _Atomic uint32_t rep_sched_idx;
-  uint32_t rep_sched_len;
-  uint64_t rep_sched_off;
-
-  _Atomic uint32_t rep_clock_rt_idx;
-  _Atomic uint32_t rep_clock_mono_idx;
-  uint32_t rep_clock_len;
-  uint64_t rep_clock_off;
-
-  _Atomic uint32_t rep_skip_streak;
-  _Atomic uint32_t rep_match_streak;
-
-  _Atomic uint32_t rep_cnt_idx;
-  uint32_t rep_cnt_len;
-  uint64_t rep_cnt_off;
-
-  _Atomic uint32_t rep_rand_idx;
-  uint32_t rep_rand_len;
-  uint64_t rep_rand_off;
-
-  /* Process-wide thread activity table for discrete-event idle-gated time-warp */
   struct OrbiThreadSlot slots[MAX_THREAD_SLOTS];
-  _Atomic uint8_t tid_started[256];
-  _Atomic uint8_t tid_exited[256];
-
   char trace_path[PATH_MAX];
 };
 
@@ -118,36 +147,89 @@ bool g_orbi_rr_enabled = false;
 bool g_orbi_sched_rr_enabled = false;
 bool g_orbi_warp_enabled = false;
 bool g_orbi_weak_memory = false;
+bool g_orbi_rr_recorded_chaos = false;
 _Thread_local int g_orbi_sb_count = 0;
 atomic_uint_fast64_t g_orbi_chaos_hits = 0;
 
 static struct OrbiSharedPage *g_rr_shm = NULL;
-static size_t g_rr_shm_len = 0;
 static int g_trace_fd = -1;
+static const uint8_t *g_replay_mmap = NULL;
+static size_t g_replay_mmap_len = 0;
 static bool g_rr_init_done = false;
 static pthread_mutex_t g_rr_init_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* Process-local identity & unified replay state */
+static uint32_t g_proc_key = 1U;
+static _Atomic uint32_t g_fork_seq = 0U;
+static _Atomic uint32_t g_exec_seq = 0U;
+static uint32_t g_pending_child_key = 1U;
+static _Atomic uint32_t g_local_next_tid = 0U;
+static _Atomic int32_t g_live_threads = 0;
+static _Atomic int32_t g_next_vsock_id = 0;
+static _Atomic int g_proc_has_vsocks = 0;
+static pthread_mutex_t g_vsock_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct OrbiVsockStream *g_vsocks = NULL;
+static uint32_t g_vsocks_cap = 0U;
+static struct OrbiVsockEv *g_vsock_creates = NULL;
+static uint32_t g_vsock_creates_len = 0U, g_vsock_creates_cap = 0U, g_vsock_creates_idx = 0U;
+struct OrbiSchedBucket {
+  _Atomic uint32_t spin;
+  struct OrbiTlItem *tl;
+  uint32_t tl_len;
+  uint32_t tl_cap;
+  _Atomic uint32_t idx;
+  uint32_t rec_has_cur;
+  uint32_t rec_cur_tid;
+  uint32_t rec_cur_count;
+  _Atomic uint8_t is_futex_lock;
+  uint8_t ignore_tid0;
+};
+
+static _Atomic uint32_t g_proc_diverged = 0U;
+static _Atomic uint32_t g_proc_skip_streak = 0U;
+static _Atomic uint32_t g_proc_match_streak = 0U;
+
+static _Atomic int g_proc_loaded = 0;
+static pthread_mutex_t g_proc_load_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct OrbiSchedBucket g_sbuckets[SCHED_BUCKETS];
+static bool g_proc_clean_exit = false;
+static bool g_tid0_is_supervisor = false;
+static int32_t g_proc_crash_sig = 0;
+static uint32_t g_vsock_replay_passes = 0U;
+static int64_t g_proc_load_mono_ns = 0;
+static int64_t g_proc_max_mono_ns = 0;
+static int64_t g_proc_max_rt_ns = 0;
+static _Atomic int64_t g_vsock_exhausted_since_ns = 0;
+static _Atomic int64_t g_vsock_last_progress_ns = 0;
+static struct { int32_t vsock_id; uint16_t port; bool emitted; } g_self_binds[32];
+static int g_self_binds_cnt = 0;
+static uint16_t g_self_cli_ports[128];
+static int g_self_cli_ports_cnt = 0;
+static pthread_mutex_t g_self_loop_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct OrbiTidReplayStreams g_tid_rep[MAX_LOCAL_TIDS];
+static _Atomic uint8_t g_local_tid_started[MAX_LOCAL_TIDS];
+static _Atomic uint8_t g_local_tid_exited[MAX_LOCAL_TIDS];
+
 static _Thread_local uint32_t tls_tid_seq = UINT32_MAX;
 static _Thread_local int tls_sched_depth = 0;
 static _Thread_local int tls_slot_idx = -1;
 static _Thread_local int tls_block_depth = 0;
 
+int OrbiMoveToHighFd(int fd, int min_fd) {
+  if (fd < 0 || fd >= min_fd) return fd;
+  int fl = fcntl(fd, F_GETFD);
+  int hi = fcntl(fd, (fl & FD_CLOEXEC) ? F_DUPFD_CLOEXEC : F_DUPFD, min_fd);
+  if (hi >= min_fd) {
+    close(fd);
+    return hi;
+  }
+  return fd;
+}
+
 static inline int64_t HostMonoNs(void) {
   struct timespec ts;
   clock_gettime(CLOCK_UPTIME_RAW, &ts);
   return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
-}
-
-static inline struct OrbiSchedRun *RepSchedPtr(void) {
-  return (struct OrbiSchedRun *)((uint8_t *)g_rr_shm + g_rr_shm->rep_sched_off);
-}
-static inline struct OrbiClockEvent *RepClockPtr(void) {
-  return (struct OrbiClockEvent *)((uint8_t *)g_rr_shm + g_rr_shm->rep_clock_off);
-}
-static inline uint64_t *RepCntPtr(void) {
-  return (uint64_t *)((uint8_t *)g_rr_shm + g_rr_shm->rep_cnt_off);
-}
-static inline uint8_t *RepRandPtr(void) {
-  return (uint8_t *)g_rr_shm + g_rr_shm->rep_rand_off;
 }
 
 static inline void SpinLock(_Atomic uint32_t *lk) {
@@ -170,52 +252,408 @@ static inline void SpinUnlock(_Atomic uint32_t *lk) {
   atomic_store_explicit(lk, 0U, memory_order_release);
 }
 
-static int WriteAllFd(int fd, const void *buf, size_t len) {
+static void PwriteAllFd(int fd, const void *buf, size_t len, uint64_t off) {
   const uint8_t *p = (const uint8_t *)buf;
   while (len > 0) {
-    ssize_t n = write(fd, p, len);
+    ssize_t n = pwrite(fd, p, len, (off_t)off);
     if (n < 0) {
       if (errno == EINTR) continue;
-      return -1;
+      return;
     }
     p += n;
+    off += (uint64_t)n;
     len -= (size_t)n;
   }
-  return 0;
 }
 
-static void SyncHeaderOffsetLocked(void) {
+static void AppendTraceBytes(const void *buf, size_t len) {
+  if (!g_rr_shm || g_trace_fd < 0 || len == 0) return;
+  uint64_t off = atomic_fetch_add_explicit(&g_rr_shm->write_off, (uint64_t)len, memory_order_relaxed);
+  PwriteAllFd(g_trace_fd, buf, len, off);
+}
+
+static void AppendTracePair(const void *hdr, size_t hlen, const void *payload, size_t plen) {
+  if (!g_rr_shm || g_trace_fd < 0) return;
+  uint64_t off = atomic_fetch_add_explicit(&g_rr_shm->write_off, (uint64_t)(hlen + plen), memory_order_relaxed);
+  PwriteAllFd(g_trace_fd, hdr, hlen, off);
+  if (plen > 0 && payload) {
+    PwriteAllFd(g_trace_fd, payload, plen, off + hlen);
+  }
+}
+
+static void SyncHeaderOffset(void) {
   if (!g_rr_shm || g_rr_shm->mode != ORBI_MODE_RECORD || g_trace_fd < 0) return;
+  SpinLock(&g_rr_shm->hdr_spin);
   struct OrbiTraceHeader hdr;
   memset(&hdr, 0, sizeof(hdr));
   memcpy(hdr.magic, ORBI_TRACE_MAGIC, 8);
-  hdr.version = 2;
+  hdr.version = 3;
+  hdr.recorded_chaos = g_rr_shm->recorded_chaos;
   hdr.start_realtime_ns = g_rr_shm->start_realtime_ns;
   hdr.start_monotonic_ns = g_rr_shm->start_monotonic_ns;
   hdr.final_virtual_ns_offset =
       atomic_load_explicit(&g_rr_shm->virtual_ns_offset, memory_order_relaxed);
   hdr.start_counter_ticks = g_rr_shm->start_counter_ticks;
-  (void)pwrite(g_trace_fd, &hdr, sizeof(hdr), 0);
+  PwriteAllFd(g_trace_fd, &hdr, sizeof(hdr), 0);
+  SpinUnlock(&g_rr_shm->hdr_spin);
 }
 
-static void FlushSchedRunLocked(void) {
-  if (!g_rr_shm || !g_rr_shm->rec_has_cur || g_trace_fd < 0) return;
-  uint8_t rec[9];
+static void FlushBucketSchedHeld(uint16_t b) {
+  struct OrbiSchedBucket *sb = &g_sbuckets[b];
+  if (!sb->rec_has_cur || !g_rr_shm || g_rr_shm->mode != ORBI_MODE_RECORD || g_trace_fd < 0) {
+    sb->rec_has_cur = 0;
+    sb->rec_cur_count = 0;
+    return;
+  }
+  uint8_t rec[13];
+  uint16_t tid16 = (uint16_t)sb->rec_cur_tid;
   rec[0] = TAG_SCHED_RLE;
-  memcpy(rec + 1, &g_rr_shm->rec_cur_tid, 4);
-  memcpy(rec + 5, &g_rr_shm->rec_cur_count, 4);
-  lseek(g_trace_fd, 0, SEEK_END);
-  (void)WriteAllFd(g_trace_fd, rec, sizeof(rec));
-  g_rr_shm->rec_has_cur = 0;
-  g_rr_shm->rec_cur_count = 0;
+  memcpy(rec + 1, &g_proc_key, 4);
+  memcpy(rec + 5, &tid16, 2);
+  memcpy(rec + 7, &b, 2);
+  memcpy(rec + 9, &sb->rec_cur_count, 4);
+  AppendTraceBytes(rec, sizeof(rec));
+  sb->rec_has_cur = 0;
+  sb->rec_cur_count = 0;
+}
+
+static void FlushAllSchedBuckets(void) {
+  if (!g_rr_shm || g_rr_shm->mode != ORBI_MODE_RECORD || g_trace_fd < 0) return;
+  for (uint16_t b = 0; b < SCHED_BUCKETS; ++b) {
+    SpinLock(&g_sbuckets[b].spin);
+    if (g_sbuckets[b].rec_has_cur) FlushBucketSchedHeld(b);
+    SpinUnlock(&g_sbuckets[b].spin);
+  }
+}
+
+void OrbiRrNoteChaosEnabled(void) {
+  if (g_rr_shm && g_rr_shm->mode == ORBI_MODE_RECORD) {
+    g_rr_shm->recorded_chaos = 1U;
+    SyncHeaderOffset();
+  }
+}
+
+static struct OrbiVsockStream *EnsureVsockSlotLocked(int32_t vsock_id) {
+  if (vsock_id < 0) return NULL;
+  uint32_t u = (uint32_t)vsock_id;
+  if (u >= g_vsocks_cap) {
+    uint32_t ncap = g_vsocks_cap ? g_vsocks_cap : 64U;
+    while (ncap <= u) ncap *= 2U;
+    struct OrbiVsockStream *nv =
+        (struct OrbiVsockStream *)realloc(g_vsocks, (size_t)ncap * sizeof(*nv));
+    if (!nv) return NULL;
+    memset(nv + g_vsocks_cap, 0, (size_t)(ncap - g_vsocks_cap) * sizeof(*nv));
+    g_vsocks = nv;
+    g_vsocks_cap = ncap;
+  }
+  return &g_vsocks[u];
+}
+
+static void PushVsockEv(struct OrbiVsockEv **arr, uint32_t *len, uint32_t *cap,
+                        struct OrbiVsockEv ev) {
+  if (*len == *cap) {
+    *cap = *cap ? (*cap * 2U) : 16U;
+    *arr = (struct OrbiVsockEv *)realloc(*arr, (size_t)(*cap) * sizeof(**arr));
+  }
+  (*arr)[(*len)++] = ev;
+}
+
+static void ResetLocalReplayContainers(void) {
+  atomic_store_explicit(&g_proc_loaded, 0, memory_order_relaxed);
+  pthread_mutex_init(&g_proc_load_mu, NULL);
+  pthread_mutex_init(&g_vsock_mu, NULL);
+  memset(g_sbuckets, 0, sizeof(g_sbuckets));
+  atomic_store_explicit(&g_next_vsock_id, 0, memory_order_relaxed);
+  atomic_store_explicit(&g_proc_has_vsocks, 0, memory_order_relaxed);
+  g_vsocks = NULL;
+  g_vsocks_cap = 0;
+  g_vsock_creates = NULL;
+  g_vsock_creates_len = g_vsock_creates_cap = g_vsock_creates_idx = 0;
+  g_proc_clean_exit = false;
+  memset(g_tid_rep, 0, sizeof(g_tid_rep));
+  memset(g_local_tid_started, 0, sizeof(g_local_tid_started));
+  memset(g_local_tid_exited, 0, sizeof(g_local_tid_exited));
+  atomic_store_explicit(&g_proc_diverged, 0U, memory_order_relaxed);
+  atomic_store_explicit(&g_proc_skip_streak, 0U, memory_order_relaxed);
+  atomic_store_explicit(&g_proc_match_streak, 0U, memory_order_relaxed);
+  g_proc_max_mono_ns = 0;
+  g_proc_max_rt_ns = 0;
+  g_vsock_replay_passes = 0;
+  g_tid0_is_supervisor = false;
+}
+
+static void EnsureProcReplayLoaded(void) {
+  if (__builtin_expect(atomic_load_explicit(&g_proc_loaded, memory_order_acquire), 1)) return;
+  pthread_mutex_lock(&g_proc_load_mu);
+  if (atomic_load_explicit(&g_proc_loaded, memory_order_relaxed)) {
+    pthread_mutex_unlock(&g_proc_load_mu);
+    return;
+  }
+  if (!g_replay_mmap || g_replay_mmap_len < sizeof(struct OrbiTraceHeader)) {
+    atomic_store_explicit(&g_proc_loaded, 1, memory_order_release);
+    pthread_mutex_unlock(&g_proc_load_mu);
+    return;
+  }
+
+  const uint8_t *raw = g_replay_mmap;
+  size_t fsz = g_replay_mmap_len;
+  size_t pos = sizeof(struct OrbiTraceHeader);
+  uint32_t want_pk = g_proc_key;
+
+  while (pos < fsz) {
+    uint8_t tag = raw[pos++];
+    if (tag == TAG_SCHED_RLE) {
+      if (pos + 12 > fsz) break;
+      uint32_t pk, cnt;
+      uint16_t tid16, b16;
+      memcpy(&pk, raw + pos, 4);
+      memcpy(&tid16, raw + pos + 4, 2);
+      memcpy(&b16, raw + pos + 6, 2);
+      memcpy(&cnt, raw + pos + 8, 4);
+      pos += 12;
+      if (pk == want_pk && cnt > 0) {
+        struct OrbiSchedBucket *sb = &g_sbuckets[b16 & (SCHED_BUCKETS - 1U)];
+        if (sb->tl_len == sb->tl_cap) {
+          sb->tl_cap = sb->tl_cap ? sb->tl_cap * 2U : 64U;
+          sb->tl = (struct OrbiTlItem *)realloc(sb->tl, (size_t)sb->tl_cap * sizeof(struct OrbiTlItem));
+        }
+        struct OrbiTlItem *it = &sb->tl[sb->tl_len++];
+        memset(it, 0, sizeof(*it));
+        it->kind = TL_SCHED_RLE;
+        it->tid = tid16;
+        it->count = cnt;
+      }
+    } else if (tag == TAG_IO) {
+      if (pos + 32 > fsz) break;
+      uint32_t pk, alen;
+      int32_t sub_id, vsock_id, err_val;
+      uint16_t op, tid16;
+      int64_t ret_val;
+      memcpy(&pk, raw + pos, 4);
+      memcpy(&sub_id, raw + pos + 4, 4);
+      memcpy(&op, raw + pos + 8, 2);
+      memcpy(&tid16, raw + pos + 10, 2);
+      memcpy(&vsock_id, raw + pos + 12, 4);
+      memcpy(&ret_val, raw + pos + 16, 8);
+      memcpy(&err_val, raw + pos + 24, 4);
+      memcpy(&alen, raw + pos + 28, 4);
+      pos += 32;
+      if (pos + alen > fsz) break;
+      if (pk == want_pk) {
+        atomic_store_explicit(&g_proc_has_vsocks, 1, memory_order_relaxed);
+        struct OrbiVsockEv ev;
+        ev.io_op = op;
+        ev.tid_seq = tid16;
+        ev.sub_id = sub_id;
+        ev.ret_val = ret_val;
+        ev.err_val = err_val;
+        ev.aux_len = alen;
+        ev.aux_ptr = alen ? (raw + pos) : NULL;
+        ev.consumed = 0;
+        if (op == ORBI_IO_SOCKET || op == ORBI_IO_SOCKETPAIR) {
+          PushVsockEv(&g_vsock_creates, &g_vsock_creates_len, &g_vsock_creates_cap, ev);
+          if (vsock_id >= 0) (void)EnsureVsockSlotLocked(vsock_id);
+          if (sub_id >= 0) (void)EnsureVsockSlotLocked(sub_id);
+        } else if (vsock_id >= 0) {
+          struct OrbiVsockStream *vs = EnsureVsockSlotLocked(vsock_id);
+          if (vs) {
+            if (op == ORBI_IO_LISTEN) {
+              vs->is_listener = true;
+              PushVsockEv(&vs->meta_q, &vs->meta_len, &vs->meta_cap, ev);
+            } else if (op == ORBI_IO_ACCEPT) {
+              vs->is_listener = true;
+              if (ret_val >= 0) vs->has_ext_io = true;
+              if (sub_id >= 0) (void)EnsureVsockSlotLocked(sub_id);
+              PushVsockEv(&vs->accept_q, &vs->accept_len, &vs->accept_cap, ev);
+            } else if (op == ORBI_IO_RECV || op == ORBI_IO_RECVMSG) {
+              if (ret_val >= 0) vs->has_ext_io = true;
+              PushVsockEv(&vs->rx_q, &vs->rx_len, &vs->rx_cap, ev);
+            } else if (op == ORBI_IO_SEND) {
+              PushVsockEv(&vs->tx_q, &vs->tx_len, &vs->tx_cap, ev);
+            } else {
+              PushVsockEv(&vs->meta_q, &vs->meta_len, &vs->meta_cap, ev);
+            }
+          }
+        }
+      }
+      pos += alen;
+    } else if (tag == TAG_CLOCK) {
+      if (pos + 24 > fsz) break;
+      uint32_t pk;
+      uint16_t tid16, kind16;
+      int64_t sec, nsec;
+      memcpy(&pk, raw + pos, 4);
+      memcpy(&tid16, raw + pos + 4, 2);
+      memcpy(&kind16, raw + pos + 6, 2);
+      memcpy(&sec, raw + pos + 8, 8);
+      memcpy(&nsec, raw + pos + 16, 8);
+      pos += 24;
+      if (pk == want_pk) {
+        struct OrbiTidReplayStreams *ts = &g_tid_rep[tid16 & (MAX_LOCAL_TIDS - 1)];
+        int64_t tot_ns = sec * 1000000000LL + nsec;
+        if (kind16 == ORBI_CLK_MONOTONIC) {
+          if (tot_ns > g_proc_max_mono_ns) g_proc_max_mono_ns = tot_ns;
+          if (ts->mono_len == ts->mono_cap) {
+            ts->mono_cap = ts->mono_cap ? ts->mono_cap * 2U : 32U;
+            ts->mono = (struct OrbiClockSample *)realloc(ts->mono, (size_t)ts->mono_cap * sizeof(*ts->mono));
+          }
+          ts->mono[ts->mono_len++] = (struct OrbiClockSample){sec, nsec};
+        } else {
+          if (tot_ns > g_proc_max_rt_ns) g_proc_max_rt_ns = tot_ns;
+          if (ts->rt_len == ts->rt_cap) {
+            ts->rt_cap = ts->rt_cap ? ts->rt_cap * 2U : 32U;
+            ts->rt = (struct OrbiClockSample *)realloc(ts->rt, (size_t)ts->rt_cap * sizeof(*ts->rt));
+          }
+          ts->rt[ts->rt_len++] = (struct OrbiClockSample){sec, nsec};
+        }
+      }
+    } else if (tag == TAG_COUNTER) {
+      if (pos + 14 > fsz) break;
+      uint32_t pk;
+      uint16_t tid16;
+      uint64_t ticks;
+      memcpy(&pk, raw + pos, 4);
+      memcpy(&tid16, raw + pos + 4, 2);
+      memcpy(&ticks, raw + pos + 6, 8);
+      pos += 14;
+      if (pk == want_pk) {
+        struct OrbiTidReplayStreams *ts = &g_tid_rep[tid16 & (MAX_LOCAL_TIDS - 1)];
+        if (ts->cnt_len == ts->cnt_cap) {
+          ts->cnt_cap = ts->cnt_cap ? ts->cnt_cap * 2U : 32U;
+          ts->cnt = (uint64_t *)realloc(ts->cnt, (size_t)ts->cnt_cap * sizeof(uint64_t));
+        }
+        ts->cnt[ts->cnt_len++] = ticks;
+      }
+    } else if (tag == TAG_RANDOM) {
+      if (pos + 10 > fsz) break;
+      uint32_t pk, rlen;
+      uint16_t tid16;
+      memcpy(&pk, raw + pos, 4);
+      memcpy(&tid16, raw + pos + 4, 2);
+      memcpy(&rlen, raw + pos + 6, 4);
+      pos += 10;
+      if (pos + rlen > fsz) break;
+      if (pk == want_pk && rlen > 0) {
+        struct OrbiTidReplayStreams *ts = &g_tid_rep[tid16 & (MAX_LOCAL_TIDS - 1)];
+        while (ts->rand_len + rlen > ts->rand_cap) {
+          ts->rand_cap = ts->rand_cap ? ts->rand_cap * 2U : 256U;
+          ts->rand_bytes = (uint8_t *)realloc(ts->rand_bytes, ts->rand_cap);
+        }
+        memcpy(ts->rand_bytes + ts->rand_len, raw + pos, rlen);
+        ts->rand_len += rlen;
+      }
+      pos += rlen;
+    } else if (tag == TAG_PROC_EXIT) {
+      if (pos + 8 > fsz) break;
+      uint32_t pk;
+      int32_t ec;
+      memcpy(&pk, raw + pos, 4);
+      memcpy(&ec, raw + pos + 4, 4);
+      pos += 8;
+      if (pk == want_pk) {
+        if (ec >= 0) {
+          g_proc_clean_exit = true;
+        } else if (ec > -1000) {
+          g_proc_crash_sig = -ec;
+        }
+      }
+    } else if (tag == TAG_SELF_LOOP) {
+      if (pos + 8 > fsz) break;
+      uint32_t pk;
+      int32_t vsid;
+      memcpy(&pk, raw + pos, 4);
+      memcpy(&vsid, raw + pos + 4, 4);
+      pos += 8;
+      if (pk == want_pk && vsid >= 0) {
+        atomic_store_explicit(&g_proc_has_vsocks, 1, memory_order_relaxed);
+        struct OrbiVsockStream *vs = EnsureVsockSlotLocked(vsid);
+        if (vs) vs->is_self_loop = true;
+      }
+    } else if (tag == TAG_FUTEX_TMO) {
+      if (pos + 7 > fsz) break;
+      uint32_t pk;
+      uint16_t tid16;
+      uint8_t tmo;
+      memcpy(&pk, raw + pos, 4);
+      memcpy(&tid16, raw + pos + 4, 2);
+      tmo = raw[pos + 6];
+      pos += 7;
+      if (pk == want_pk) {
+        struct OrbiTidReplayStreams *ts = &g_tid_rep[tid16 & (MAX_LOCAL_TIDS - 1)];
+        if (ts->ftmo_len == ts->ftmo_cap) {
+          ts->ftmo_cap = ts->ftmo_cap ? ts->ftmo_cap * 2U : 64U;
+          ts->ftmo = (uint8_t *)realloc(ts->ftmo, ts->ftmo_cap);
+        }
+        ts->ftmo[ts->ftmo_len++] = tmo;
+      }
+    } else if (tag == TAG_FUTEX_BKT) {
+      if (pos + 6 > fsz) break;
+      uint32_t pk;
+      uint16_t b16;
+      memcpy(&pk, raw + pos, 4);
+      memcpy(&b16, raw + pos + 4, 2);
+      pos += 6;
+      if (pk == want_pk) {
+        atomic_store_explicit(&g_sbuckets[b16 & (SCHED_BUCKETS - 1U)].is_futex_lock, 1U, memory_order_relaxed);
+      }
+    } else {
+      break;
+    }
+  }
+
+  for (uint32_t b = 0; b < SCHED_BUCKETS; ++b) {
+    struct OrbiSchedBucket *sb = &g_sbuckets[b];
+    if (sb->tl_len == 0U) continue;
+    bool has_tid0 = false;
+    uint64_t worker_ops = 0, tid0_ops = 0;
+    for (uint32_t i = 0; i < sb->tl_len; ++i) {
+      if (sb->tl[i].tid == 0U) {
+        has_tid0 = true;
+        tid0_ops += sb->tl[i].count;
+      } else {
+        worker_ops += sb->tl[i].count;
+      }
+    }
+    if (worker_ops >= 256U) {
+      /* Shared-memory atomic race bucket: always enforce 100% strict zero-skip RLE! */
+      atomic_store_explicit(&sb->is_futex_lock, 0U, memory_order_relaxed);
+      if (has_tid0 && tid0_ops <= 64U) {
+        /* Strip incidental tid=0 CPython page-offset hash collisions from worker race bucket */
+        sb->ignore_tid0 = 1U;
+        uint32_t dst = 0;
+        for (uint32_t i = 0; i < sb->tl_len; ++i) {
+          if (sb->tl[i].tid == 0U) continue;
+          if (dst > 0U && sb->tl[dst - 1U].tid == sb->tl[i].tid) {
+            sb->tl[dst - 1U].count += sb->tl[i].count;
+          } else {
+            sb->tl[dst++] = sb->tl[i];
+          }
+        }
+        sb->tl_len = dst;
+      }
+    } else if (has_tid0 || worker_ops < 64U) {
+      atomic_store_explicit(&sb->is_futex_lock, 1U, memory_order_relaxed);
+    }
+  }
+
+  struct timespec ts_init;
+  clock_gettime(CLOCK_MONOTONIC, &ts_init);
+  g_proc_load_mono_ns = (int64_t)ts_init.tv_sec * 1000000000LL + ts_init.tv_nsec;
+  atomic_store_explicit(&g_vsock_last_progress_ns, g_proc_load_mono_ns, memory_order_relaxed);
+  bool has_vs = (atomic_load_explicit(&g_proc_has_vsocks, memory_order_relaxed) != 0);
+  bool activate_chaos = g_orbi_rr_recorded_chaos && has_vs && g_proc_crash_sig > 0;
+  atomic_store_explicit(&g_proc_loaded, 1, memory_order_release);
+  pthread_mutex_unlock(&g_proc_load_mu);
+  OrbiOnSocketChaosReplayActive(activate_chaos);
 }
 
 void OrbiRrRegisterThread(void) {
   if (!g_rr_shm) return;
-  if (tls_tid_seq < 256U) {
-    atomic_store_explicit(&g_rr_shm->tid_started[tls_tid_seq], 1U, memory_order_release);
+  if (tls_tid_seq < MAX_LOCAL_TIDS) {
+    atomic_store_explicit(&g_local_tid_started[tls_tid_seq], 1U, memory_order_release);
   }
   if (tls_slot_idx >= 0) {
+    atomic_store_explicit(&g_rr_shm->slots[tls_slot_idx].proc_key, g_proc_key, memory_order_relaxed);
     atomic_store_explicit(&g_rr_shm->slots[tls_slot_idx].tid_seq, tls_tid_seq, memory_order_relaxed);
     return;
   }
@@ -226,6 +664,7 @@ void OrbiRrRegisterThread(void) {
             &g_rr_shm->slots[i].in_use, &expected, 1,
             memory_order_acq_rel, memory_order_relaxed)) {
       atomic_store_explicit(&g_rr_shm->slots[i].host_pid, pid, memory_order_relaxed);
+      atomic_store_explicit(&g_rr_shm->slots[i].proc_key, g_proc_key, memory_order_relaxed);
       atomic_store_explicit(&g_rr_shm->slots[i].tid_seq, tls_tid_seq, memory_order_relaxed);
       atomic_store_explicit(&g_rr_shm->slots[i].wake_virt_ns, 0, memory_order_relaxed);
       atomic_store_explicit(&g_rr_shm->slots[i].is_blocked, 0, memory_order_release);
@@ -238,8 +677,11 @@ void OrbiRrRegisterThread(void) {
 void OrbiRrUnregisterThread(void) {
   OrbiWeakFlushIfPending();
   if (!g_rr_shm) return;
-  if (tls_tid_seq < 256U) {
-    atomic_store_explicit(&g_rr_shm->tid_exited[tls_tid_seq], 1U, memory_order_release);
+  if (tls_tid_seq < MAX_LOCAL_TIDS) {
+    uint8_t prev = atomic_exchange_explicit(&g_local_tid_exited[tls_tid_seq], 1U, memory_order_acq_rel);
+    if (!prev) {
+      atomic_fetch_sub_explicit(&g_live_threads, 1, memory_order_acq_rel);
+    }
   }
   if (tls_slot_idx < 0 || tls_slot_idx >= MAX_THREAD_SLOTS) return;
   int i = tls_slot_idx;
@@ -247,122 +689,129 @@ void OrbiRrUnregisterThread(void) {
   tls_block_depth = 0;
   atomic_store_explicit(&g_rr_shm->slots[i].wake_virt_ns, 0, memory_order_relaxed);
   atomic_store_explicit(&g_rr_shm->slots[i].is_blocked, 1, memory_order_relaxed);
+  atomic_store_explicit(&g_rr_shm->slots[i].proc_key, 0U, memory_order_relaxed);
   atomic_store_explicit(&g_rr_shm->slots[i].tid_seq, UINT32_MAX, memory_order_relaxed);
   atomic_store_explicit(&g_rr_shm->slots[i].host_pid, 0, memory_order_relaxed);
   atomic_store_explicit(&g_rr_shm->slots[i].in_use, 0, memory_order_release);
 }
 
+uint32_t OrbiRrNextChildProcKey(void) {
+  uint32_t fseq = atomic_fetch_add_explicit(&g_fork_seq, 1U, memory_order_relaxed) + 1U;
+  return g_proc_key * 2654435761U + fseq;
+}
+
+void OrbiRrSetProcKey(uint32_t proc_key) {
+  g_proc_key = proc_key ? proc_key : 1U;
+  ResetLocalReplayContainers();
+}
+
+static void OrbiRrAtforkPrepare(void) {
+  if (!g_rr_shm) return;
+  if (g_rr_shm->mode == ORBI_MODE_RECORD) {
+    FlushAllSchedBuckets();
+  }
+  g_pending_child_key = OrbiRrNextChildProcKey();
+}
+
 static void OrbiRrAtforkChild(void) {
-  /* Child process after fork() gets its own slot & tid_seq! */
   tls_slot_idx = -1;
   tls_block_depth = 0;
   tls_sched_depth = 0;
   g_orbi_sb_count = 0;
   if (g_rr_shm) {
-    tls_tid_seq = atomic_fetch_add_explicit(&g_rr_shm->next_tid_seq, 1U, memory_order_relaxed);
+    g_proc_key = g_pending_child_key;
+    atomic_store_explicit(&g_fork_seq, 0U, memory_order_relaxed);
+    atomic_store_explicit(&g_exec_seq, 0U, memory_order_relaxed);
+    atomic_store_explicit(&g_local_next_tid, 1U, memory_order_relaxed);
+    atomic_store_explicit(&g_live_threads, 1, memory_order_relaxed);
+    tls_tid_seq = 0U;
+    ResetLocalReplayContainers();
     OrbiRrRegisterThread();
   }
+}
+
+static uint32_t HashCmdArgStr(uint32_t h, const char *s) {
+  if (!s) return h;
+  while (*s) {
+    h ^= (uint8_t)(*s++);
+    h *= 16777619U;
+  }
+  h ^= 0xffU;
+  h *= 16777619U;
+  return h;
+}
+
+void OrbiRrOnExecArgs(const char *prog, char *const argv[]) {
+  if (!g_rr_shm) return;
+  if (g_rr_shm->mode == ORBI_MODE_RECORD) {
+    FlushAllSchedBuckets();
+  }
+  const char *base = prog ? strrchr(prog, '/') : NULL;
+  base = base ? (base + 1) : (prog ? prog : "exec");
+  uint32_t chash = HashCmdArgStr(2166136261U, base);
+  if (argv && argv[0]) {
+    for (int i = 1; i <= 3 && argv[i]; ++i) {
+      chash = HashCmdArgStr(chash, argv[i]);
+    }
+  }
+  if (!chash) chash = 1U;
+
+  uint32_t inst = 1U;
+  SpinLock(&g_rr_shm->exec_spin);
+  int slot = -1;
+  for (int i = 0; i < 128; ++i) {
+    if (g_rr_shm->exec_buckets[i].cmd_hash == chash) {
+      slot = i;
+      break;
+    }
+    if (slot < 0 && g_rr_shm->exec_buckets[i].cmd_hash == 0U) {
+      slot = i;
+    }
+  }
+  if (slot >= 0) {
+    g_rr_shm->exec_buckets[slot].cmd_hash = chash;
+    inst = ++g_rr_shm->exec_buckets[slot].count;
+  } else {
+    inst = atomic_fetch_add_explicit(&g_exec_seq, 1U, memory_order_relaxed) + 1U;
+  }
+  SpinUnlock(&g_rr_shm->exec_spin);
+
+  g_proc_key = chash * 2246822519U + inst;
+  if (g_proc_key <= 1U) g_proc_key += 2U;
+  atomic_store_explicit(&g_fork_seq, 0U, memory_order_relaxed);
+  atomic_store_explicit(&g_local_next_tid, 0U, memory_order_relaxed);
+  atomic_store_explicit(&g_live_threads, 0, memory_order_relaxed);
+  tls_tid_seq = UINT32_MAX;
+  pthread_mutex_lock(&g_self_loop_mu);
+  g_self_binds_cnt = 0;
+  g_self_cli_ports_cnt = 0;
+  pthread_mutex_unlock(&g_self_loop_mu);
+  if (OrbiRrIsReplay()) {
+    OrbiOnSocketChaosReplayActive(false);
+  }
+  ResetLocalReplayContainers();
+}
+
+void OrbiRrRecordExit(int exit_code) {
+  if (OrbiRrIsReplay() && g_rr_shm &&
+      atomic_load_explicit(&g_rr_shm->any_diverged, memory_order_acquire)) {
+    _Exit(75);
+  }
+  if (!g_rr_shm || g_rr_shm->mode != ORBI_MODE_RECORD || g_trace_fd < 0) return;
+  FlushAllSchedBuckets();
+  uint8_t rec[9];
+  int32_t ec = (int32_t)exit_code;
+  rec[0] = TAG_PROC_EXIT;
+  memcpy(rec + 1, &g_proc_key, 4);
+  memcpy(rec + 5, &ec, 4);
+  AppendTraceBytes(rec, sizeof(rec));
 }
 
 void OrbiRrFlush(void) {
   OrbiRrUnregisterThread();
   if (!g_rr_shm || g_rr_shm->mode != ORBI_MODE_RECORD || g_trace_fd < 0) return;
-  SpinLock(&g_rr_shm->io_spin);
-  FlushSchedRunLocked();
-  SyncHeaderOffsetLocked();
-  SpinUnlock(&g_rr_shm->io_spin);
-}
-
-static void ParseReplayTraceMmap(int rfd, size_t fsz, struct OrbiSharedPage *shm) {
-  struct timespec rt, mt;
-  clock_gettime(CLOCK_REALTIME, &rt);
-  clock_gettime(CLOCK_UPTIME_RAW, &mt);
-  shm->start_realtime_ns = rt.tv_sec * 1000000000LL + rt.tv_nsec;
-  shm->start_monotonic_ns = mt.tv_sec * 1000000000LL + mt.tv_nsec;
-  shm->replay_final_offset_ns = 0;
-
-  if (fsz < sizeof(struct OrbiTraceHeader)) return;
-  const uint8_t *raw = (const uint8_t *)mmap(NULL, fsz, PROT_READ, MAP_PRIVATE, rfd, 0);
-  if (raw == MAP_FAILED) return;
-
-  const struct OrbiTraceHeader *hdr = (const struct OrbiTraceHeader *)raw;
-  if (memcmp(hdr->magic, ORBI_TRACE_MAGIC, 8) != 0) {
-    munmap((void *)raw, fsz);
-    return;
-  }
-  shm->start_realtime_ns = hdr->start_realtime_ns;
-  shm->start_monotonic_ns = hdr->start_monotonic_ns;
-  shm->replay_final_offset_ns = hdr->final_virtual_ns_offset;
-  shm->start_counter_ticks = hdr->start_counter_ticks;
-
-  /* Pass 1: count exact channel capacities so zero events are ever truncated! */
-  uint32_t n_sched = 0, n_clk = 0, n_cnt = 0, n_rand = 0;
-  size_t pos = sizeof(struct OrbiTraceHeader);
-  while (pos < fsz) {
-    uint8_t tag = raw[pos++];
-    if (tag == TAG_SCHED_RLE && pos + 8 <= fsz) {
-      n_sched++;
-      pos += 8;
-    } else if (tag == TAG_CLOCK && pos + sizeof(struct OrbiClockEvent) <= fsz) {
-      n_clk++;
-      pos += sizeof(struct OrbiClockEvent);
-    } else if (tag == TAG_RANDOM && pos + 4 <= fsz) {
-      uint32_t rlen = 0;
-      memcpy(&rlen, raw + pos, 4);
-      pos += 4;
-      if (pos + rlen > fsz) break;
-      n_rand += rlen;
-      pos += rlen;
-    } else if (tag == TAG_COUNTER && pos + 8 <= fsz) {
-      n_cnt++;
-      pos += 8;
-    } else {
-      break;
-    }
-  }
-
-  uint64_t cur_off = (sizeof(struct OrbiSharedPage) + 15ULL) & ~15ULL;
-  shm->rep_sched_off = cur_off;
-  cur_off = (cur_off + (uint64_t)n_sched * sizeof(struct OrbiSchedRun) + 15ULL) & ~15ULL;
-  shm->rep_clock_off = cur_off;
-  cur_off = (cur_off + (uint64_t)n_clk * sizeof(struct OrbiClockEvent) + 15ULL) & ~15ULL;
-  shm->rep_cnt_off = cur_off;
-  cur_off = (cur_off + (uint64_t)n_cnt * sizeof(uint64_t) + 15ULL) & ~15ULL;
-  shm->rep_rand_off = cur_off;
-  cur_off = (cur_off + (uint64_t)n_rand + 15ULL) & ~15ULL;
-
-  if (cur_off <= shm->total_shm_bytes) {
-    struct OrbiSchedRun *ps = (struct OrbiSchedRun *)((uint8_t *)shm + shm->rep_sched_off);
-    struct OrbiClockEvent *pc = (struct OrbiClockEvent *)((uint8_t *)shm + shm->rep_clock_off);
-    uint64_t *pt = (uint64_t *)((uint8_t *)shm + shm->rep_cnt_off);
-    uint8_t *pr = (uint8_t *)shm + shm->rep_rand_off;
-
-    pos = sizeof(struct OrbiTraceHeader);
-    while (pos < fsz) {
-      uint8_t tag = raw[pos++];
-      if (tag == TAG_SCHED_RLE && pos + 8 <= fsz) {
-        memcpy(&ps[shm->rep_sched_len++], raw + pos, 8);
-        pos += 8;
-      } else if (tag == TAG_CLOCK && pos + sizeof(struct OrbiClockEvent) <= fsz) {
-        memcpy(&pc[shm->rep_clock_len++], raw + pos, sizeof(struct OrbiClockEvent));
-        pos += sizeof(struct OrbiClockEvent);
-      } else if (tag == TAG_RANDOM && pos + 4 <= fsz) {
-        uint32_t rlen = 0;
-        memcpy(&rlen, raw + pos, 4);
-        pos += 4;
-        if (pos + rlen > fsz) break;
-        memcpy(pr + shm->rep_rand_len, raw + pos, rlen);
-        shm->rep_rand_len += rlen;
-        pos += rlen;
-      } else if (tag == TAG_COUNTER && pos + 8 <= fsz) {
-        memcpy(&pt[shm->rep_cnt_len++], raw + pos, 8);
-        pos += 8;
-      } else {
-        break;
-      }
-    }
-  }
-  munmap((void *)raw, fsz);
+  FlushAllSchedBuckets();
+  SyncHeaderOffset();
 }
 
 static void ResolveCanonicalHostPath(const char *in, char out[PATH_MAX]) {
@@ -384,6 +833,13 @@ void OrbiRrInit(void) {
   if (g_rr_init_done) {
     pthread_mutex_unlock(&g_rr_init_mu);
     return;
+  }
+
+  const char *pk_env = getenv("ORBI_RR_PROC_KEY");
+  if (pk_env && pk_env[0]) {
+    g_proc_key = (uint32_t)strtoul(pk_env, NULL, 10);
+    if (!g_proc_key) g_proc_key = 1U;
+    unsetenv("ORBI_RR_PROC_KEY");
   }
 
   const char *tw_env = getenv("ORBI_TIME_WARP");
@@ -416,44 +872,23 @@ void OrbiRrInit(void) {
   }
   setenv("ORBI_WARP_SHM", resolved_shm, 1);
 
-  /* Size shared memory dynamically to hold arbitrarily large replay traces! */
-  size_t trace_fsz = 0;
-  int rep_fd = -1;
-  if (rep_env && rep_env[0]) {
-    char rpath[PATH_MAX];
-    ResolveCanonicalHostPath(rep_env, rpath);
-    rep_fd = open(rpath, O_RDONLY);
-    if (rep_fd >= 0) {
-      struct stat tst;
-      if (fstat(rep_fd, &tst) == 0 && tst.st_size > 0) {
-        trace_fsz = (size_t)tst.st_size;
-      }
-    }
-  }
-
-  size_t want_bytes = ((sizeof(struct OrbiSharedPage) + trace_fsz * 2 + 65536ULL) + 16383ULL) & ~16383ULL;
+  size_t shm_bytes = (sizeof(struct OrbiSharedPage) + 16383ULL) & ~16383ULL;
   int sfd = open(resolved_shm, O_RDWR | O_CREAT, 0600);
   if (sfd >= 0) {
     struct stat st;
-    if (fstat(sfd, &st) == 0) {
-      if ((size_t)st.st_size < sizeof(struct OrbiSharedPage)) {
-        (void)ftruncate(sfd, (off_t)want_bytes);
-        created_shm = true;
-      } else {
-        want_bytes = (size_t)st.st_size;
-      }
+    if (fstat(sfd, &st) == 0 && (size_t)st.st_size < shm_bytes) {
+      (void)ftruncate(sfd, (off_t)shm_bytes);
+      created_shm = true;
     }
-    void *mp = mmap(NULL, want_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
+    void *mp = mmap(NULL, shm_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
     close(sfd);
     if (mp != MAP_FAILED) {
       g_rr_shm = (struct OrbiSharedPage *)mp;
-      g_rr_shm_len = want_bytes;
     }
   }
 
   if (g_rr_shm) {
     if (!g_rr_shm->initialized || created_shm) {
-      g_rr_shm->total_shm_bytes = want_bytes;
       g_rr_shm->warp_factor = (tw_env && atof(tw_env) > 1.0) ? atof(tw_env) : 1.0;
       g_rr_shm->weak_memory = (wm_env && strcmp(wm_env, "1") == 0) ? 1U : 0U;
       if (rec_env && rec_env[0]) {
@@ -473,16 +908,41 @@ void OrbiRrInit(void) {
       asm volatile("mrs %0, cntvct_el0" : "=r"(cv));
       g_rr_shm->start_counter_ticks = cv;
 #endif
+      atomic_store_explicit(&g_rr_shm->write_off, sizeof(struct OrbiTraceHeader), memory_order_relaxed);
       if (g_rr_shm->mode == ORBI_MODE_RECORD) {
-        g_trace_fd = open(g_rr_shm->trace_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
-        SyncHeaderOffsetLocked();
-      } else if (g_rr_shm->mode == ORBI_MODE_REPLAY && rep_fd >= 0) {
-        ParseReplayTraceMmap(rep_fd, trace_fsz, g_rr_shm);
+        int rfd = open(g_rr_shm->trace_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+        g_trace_fd = OrbiMoveToHighFd(rfd, 950);
+        SyncHeaderOffset();
       }
       g_rr_shm->initialized = 1U;
-    } else {
-      if (g_rr_shm->mode == ORBI_MODE_RECORD && g_rr_shm->trace_path[0]) {
-        g_trace_fd = open(g_rr_shm->trace_path, O_RDWR | O_APPEND);
+    } else if (g_rr_shm->mode == ORBI_MODE_RECORD && g_rr_shm->trace_path[0]) {
+      int rfd = open(g_rr_shm->trace_path, O_RDWR);
+      g_trace_fd = OrbiMoveToHighFd(rfd, 950);
+    }
+
+    if (g_rr_shm->mode == ORBI_MODE_REPLAY && g_rr_shm->trace_path[0]) {
+      int rfd = open(g_rr_shm->trace_path, O_RDONLY);
+      if (rfd >= 0) {
+        struct stat tst;
+        if (fstat(rfd, &tst) == 0 && (size_t)tst.st_size >= sizeof(struct OrbiTraceHeader)) {
+          const uint8_t *mp = (const uint8_t *)mmap(NULL, (size_t)tst.st_size, PROT_READ, MAP_PRIVATE, rfd, 0);
+          if (mp != MAP_FAILED) {
+            const struct OrbiTraceHeader *hdr = (const struct OrbiTraceHeader *)mp;
+            if (memcmp(hdr->magic, ORBI_TRACE_MAGIC, 8) == 0) {
+              g_replay_mmap = mp;
+              g_replay_mmap_len = (size_t)tst.st_size;
+              g_rr_shm->recorded_chaos = hdr->recorded_chaos;
+              g_orbi_rr_recorded_chaos = (hdr->recorded_chaos != 0);
+              g_rr_shm->start_realtime_ns = hdr->start_realtime_ns;
+              g_rr_shm->start_monotonic_ns = hdr->start_monotonic_ns;
+              g_rr_shm->replay_final_offset_ns = hdr->final_virtual_ns_offset;
+              g_rr_shm->start_counter_ticks = hdr->start_counter_ticks;
+            } else {
+              munmap((void *)mp, (size_t)tst.st_size);
+            }
+          }
+        }
+        close(rfd);
       }
     }
 
@@ -490,15 +950,35 @@ void OrbiRrInit(void) {
     g_orbi_weak_memory = (g_rr_shm->weak_memory != 0);
     g_orbi_rr_enabled = (g_rr_shm->mode != ORBI_MODE_NONE);
     g_orbi_sched_rr_enabled = (g_rr_shm->mode == ORBI_MODE_RECORD) ||
-                              (g_rr_shm->mode == ORBI_MODE_REPLAY && g_rr_shm->rep_sched_len > 0);
+                              (g_rr_shm->mode == ORBI_MODE_REPLAY && g_replay_mmap != NULL);
     OrbiRrRegisterThread();
-    pthread_atfork(NULL, NULL, OrbiRrAtforkChild);
+    pthread_atfork(OrbiRrAtforkPrepare, NULL, OrbiRrAtforkChild);
     atexit(OrbiRrFlush);
   }
-  if (rep_fd >= 0) close(rep_fd);
 
   g_rr_init_done = true;
   pthread_mutex_unlock(&g_rr_init_mu);
+}
+
+bool OrbiRrIsRecord(void) {
+  return g_rr_shm && g_rr_shm->mode == ORBI_MODE_RECORD;
+}
+
+bool OrbiRrIsReplay(void) {
+  return g_rr_shm && g_rr_shm->mode == ORBI_MODE_REPLAY && g_replay_mmap != NULL;
+}
+
+bool OrbiRrHasVsocks(void) {
+  return atomic_load_explicit(&g_proc_has_vsocks, memory_order_relaxed) != 0;
+}
+
+void OrbiRrWaitTidStarted(uint32_t seq) {
+  if (!g_orbi_rr_enabled || seq >= MAX_LOCAL_TIDS) return;
+  if (atomic_load_explicit(&g_proc_has_vsocks, memory_order_relaxed)) return;
+  for (int i = 0; i < 2000; ++i) {
+    if (atomic_load_explicit(&g_local_tid_started[seq], memory_order_acquire)) break;
+    usleep(10);
+  }
 }
 
 double OrbiRrGetWarpFactor(void) {
@@ -539,7 +1019,6 @@ void OrbiRrLeaveBlocking(void) {
   }
 }
 
-/* Advances virtual clock ONLY when every live guest thread in the container is blocked! */
 bool OrbiRrIdleTick(int64_t my_wake_virt_mono_ns) {
   if (!g_rr_shm || g_rr_shm->warp_factor <= 1.0) {
     return my_wake_virt_mono_ns > 0 && OrbiRrNowVirtMonoNs() >= my_wake_virt_mono_ns;
@@ -556,36 +1035,28 @@ bool OrbiRrIdleTick(int64_t my_wake_virt_mono_ns) {
   cur_virt = OrbiRrNowVirtMonoNs();
 
   for (int i = 0; i < MAX_THREAD_SLOTS; ++i) {
-    if (!atomic_load_explicit(&g_rr_shm->slots[i].in_use, memory_order_acquire)) {
-      continue;
-    }
+    if (!atomic_load_explicit(&g_rr_shm->slots[i].in_use, memory_order_acquire)) continue;
     int pid = atomic_load_explicit(&g_rr_shm->slots[i].host_pid, memory_order_relaxed);
     if (pid > 0 && kill(pid, 0) == -1 && errno == ESRCH) {
-      /* Reap slot belonging to a SIGKILL'd child process */
       atomic_store_explicit(&g_rr_shm->slots[i].in_use, 0, memory_order_release);
       continue;
     }
-    int blk = atomic_load_explicit(&g_rr_shm->slots[i].is_blocked, memory_order_acquire);
-    if (!blk) {
+    if (!atomic_load_explicit(&g_rr_shm->slots[i].is_blocked, memory_order_acquire)) {
       any_running = true;
       break;
     }
     int64_t w = atomic_load_explicit(&g_rr_shm->slots[i].wake_virt_ns, memory_order_relaxed);
-    if (w > cur_virt && w < min_wake) {
-      min_wake = w;
-    }
+    if (w > cur_virt && w < min_wake) min_wake = w;
   }
 
   if (!any_running && min_wake < INT64_MAX && min_wake > cur_virt) {
     int64_t need = min_wake - cur_virt;
-    int64_t max_step = (int64_t)(g_rr_shm->warp_factor * 2000000.0); /* 2ms slice * warp_factor */
+    int64_t max_step = (int64_t)(g_rr_shm->warp_factor * 2000000.0);
     if (max_step < 1000000LL) max_step = 1000000LL;
     int64_t step = need < max_step ? need : max_step;
     atomic_fetch_add_explicit(&g_rr_shm->virtual_ns_offset, step, memory_order_acq_rel);
     if (g_rr_shm->mode == ORBI_MODE_RECORD) {
-      SpinLock(&g_rr_shm->io_spin);
-      SyncHeaderOffsetLocked();
-      SpinUnlock(&g_rr_shm->io_spin);
+      SyncHeaderOffset();
     }
   }
 
@@ -605,6 +1076,16 @@ int OrbiRrSleepNs(int64_t req_ns, int64_t *rem_ns) {
   }
 
   if (g_rr_shm->mode == ORBI_MODE_REPLAY && g_rr_shm->warp_factor <= 1.0) {
+    /* Cap sleeps on replay to <=20ms while preserving EINTR for immediate signal delivery */
+    int64_t capped_ns = req_ns > 20000000LL ? 20000000LL : req_ns;
+    if (capped_ns > 0) {
+      struct timespec ts_cap = {0, (long)capped_ns};
+      struct timespec rm_cap = {0, 0};
+      if (nanosleep(&ts_cap, &rm_cap) != 0) {
+        if (rem_ns) *rem_ns = rm_cap.tv_sec * 1000000000LL + rm_cap.tv_nsec;
+        return -1;
+      }
+    }
     return 0;
   }
 
@@ -623,7 +1104,7 @@ int OrbiRrSleepNs(int64_t req_ns, int64_t *rem_ns) {
   for (;;) {
     int64_t rem = target_virt - OrbiRrNowVirtMonoNs();
     if (rem <= 0) break;
-    int64_t slice = rem < 1500000LL ? rem : 1500000LL; /* 1.5 ms host quantum */
+    int64_t slice = rem < 1500000LL ? rem : 1500000LL;
     struct timespec ts = {0, (long)slice};
     if (nanosleep(&ts, NULL) != 0 && errno == EINTR) {
       int64_t left = target_virt - OrbiRrNowVirtMonoNs();
@@ -637,29 +1118,68 @@ int OrbiRrSleepNs(int64_t req_ns, int64_t *rem_ns) {
   return 0;
 }
 
-int OrbiRrClockGettime(int kind, clockid_t host_clk, struct timespec *out) {
-  if (g_rr_shm && g_rr_shm->mode == ORBI_MODE_REPLAY) {
-    struct OrbiClockEvent *clks = RepClockPtr();
-    _Atomic uint32_t *cursor = (kind == ORBI_CLK_MONOTONIC)
-        ? &g_rr_shm->rep_clock_mono_idx
-        : &g_rr_shm->rep_clock_rt_idx;
-    SpinLock(&g_rr_shm->io_spin);
-    uint32_t idx = atomic_load_explicit(cursor, memory_order_relaxed);
-    while (idx < g_rr_shm->rep_clock_len && clks[idx].kind != (uint32_t)kind) {
-      idx++;
-    }
-    if (idx < g_rr_shm->rep_clock_len) {
-      out->tv_sec = (time_t)clks[idx].sec;
-      out->tv_nsec = (long)clks[idx].nsec;
-      atomic_store_explicit(cursor, idx + 1U, memory_order_relaxed);
-      SpinUnlock(&g_rr_shm->io_spin);
+static _Thread_local int64_t tls_last_mono_ns = 0;
+static _Thread_local int64_t tls_last_rt_ns = 0;
+
+int OrbiRrPeekClockGettime(int kind, clockid_t host_clk, struct timespec *out) {
+  if (OrbiRrIsReplay()) {
+    EnsureProcReplayLoaded();
+    int64_t cached = (kind == ORBI_CLK_MONOTONIC) ? tls_last_mono_ns : tls_last_rt_ns;
+    if (cached > 0) {
+      out->tv_sec = (time_t)(cached / 1000000000LL);
+      out->tv_nsec = (long)(cached % 1000000000LL);
       return 0;
     }
-    SpinUnlock(&g_rr_shm->io_spin);
-    int64_t base = (kind == ORBI_CLK_MONOTONIC)
-        ? g_rr_shm->start_monotonic_ns
-        : g_rr_shm->start_realtime_ns;
-    int64_t tot = base + g_rr_shm->replay_final_offset_ns +
+  }
+  if (clock_gettime(host_clk, out) != 0) return -1;
+  if (g_rr_shm) {
+    int64_t off = atomic_load_explicit(&g_rr_shm->virtual_ns_offset, memory_order_relaxed);
+    if (off != 0) {
+      int64_t tot = (int64_t)out->tv_sec * 1000000000LL + out->tv_nsec + off;
+      out->tv_sec = (time_t)(tot / 1000000000LL);
+      out->tv_nsec = (long)(tot % 1000000000LL);
+    }
+  }
+  return 0;
+}
+
+int OrbiRrClockGettime(int kind, clockid_t host_clk, struct timespec *out) {
+  if (OrbiRrIsReplay()) {
+    EnsureProcReplayLoaded();
+    uint32_t my_tid = OrbiRrGetTidSeq() & (MAX_LOCAL_TIDS - 1);
+    struct OrbiTidReplayStreams *ts = &g_tid_rep[my_tid];
+    if (kind == ORBI_CLK_MONOTONIC) {
+      if (ts->mono_idx < ts->mono_len) {
+        struct OrbiClockSample s = ts->mono[ts->mono_idx++];
+        out->tv_sec = (time_t)s.sec;
+        out->tv_nsec = (long)s.nsec;
+        tls_last_mono_ns = s.sec * 1000000000LL + s.nsec;
+        return 0;
+      }
+    } else {
+      if (ts->rt_idx < ts->rt_len) {
+        struct OrbiClockSample s = ts->rt[ts->rt_idx++];
+        out->tv_sec = (time_t)s.sec;
+        out->tv_nsec = (long)s.nsec;
+        tls_last_rt_ns = s.sec * 1000000000LL + s.nsec;
+        return 0;
+      }
+    }
+    int64_t base;
+    if (kind == ORBI_CLK_MONOTONIC) {
+      base = g_proc_max_mono_ns > 0 ? g_proc_max_mono_ns
+                                    : (g_rr_shm->start_monotonic_ns + g_rr_shm->replay_final_offset_ns);
+    } else {
+      base = g_proc_max_rt_ns > 0 ? g_proc_max_rt_ns
+                                  : (g_rr_shm->start_realtime_ns + g_rr_shm->replay_final_offset_ns);
+    }
+    struct timespec ts_now;
+    clock_gettime(CLOCK_MONOTONIC, &ts_now);
+    int64_t now_m = (int64_t)ts_now.tv_sec * 1000000000LL + ts_now.tv_nsec;
+    int64_t elapsed = (g_proc_load_mono_ns > 0 && now_m > g_proc_load_mono_ns)
+                          ? (now_m - g_proc_load_mono_ns)
+                          : 0;
+    int64_t tot = base + elapsed +
                   atomic_load_explicit(&g_rr_shm->virtual_ns_offset, memory_order_relaxed);
     out->tv_sec = (time_t)(tot / 1000000000LL);
     out->tv_nsec = (long)(tot % 1000000000LL);
@@ -675,18 +1195,18 @@ int OrbiRrClockGettime(int kind, clockid_t host_clk, struct timespec *out) {
       out->tv_nsec = (long)(tot % 1000000000LL);
     }
     if (g_rr_shm->mode == ORBI_MODE_RECORD && g_trace_fd >= 0) {
-      uint8_t buf[1 + sizeof(struct OrbiClockEvent)];
-      struct OrbiClockEvent ev;
-      ev.kind = (uint32_t)kind;
-      ev._pad = 0;
-      ev.sec = (int64_t)out->tv_sec;
-      ev.nsec = (int64_t)out->tv_nsec;
+      uint8_t buf[25];
+      uint16_t tid16 = (uint16_t)(OrbiRrGetTidSeq() & (MAX_LOCAL_TIDS - 1));
+      uint16_t kind16 = (uint16_t)kind;
+      int64_t sec = (int64_t)out->tv_sec;
+      int64_t nsec = (int64_t)out->tv_nsec;
       buf[0] = TAG_CLOCK;
-      memcpy(buf + 1, &ev, sizeof(ev));
-      SpinLock(&g_rr_shm->io_spin);
-      lseek(g_trace_fd, 0, SEEK_END);
-      (void)WriteAllFd(g_trace_fd, buf, sizeof(buf));
-      SpinUnlock(&g_rr_shm->io_spin);
+      memcpy(buf + 1, &g_proc_key, 4);
+      memcpy(buf + 5, &tid16, 2);
+      memcpy(buf + 7, &kind16, 2);
+      memcpy(buf + 9, &sec, 8);
+      memcpy(buf + 17, &nsec, 8);
+      AppendTraceBytes(buf, sizeof(buf));
     }
   }
   return 0;
@@ -694,10 +1214,12 @@ int OrbiRrClockGettime(int kind, clockid_t host_clk, struct timespec *out) {
 
 uint64_t OrbiRrReadCounter(uint64_t raw_host_ticks, uint64_t freq_hz) {
   if (!g_rr_shm) return raw_host_ticks;
-  if (g_rr_shm->mode == ORBI_MODE_REPLAY) {
-    uint32_t idx = atomic_fetch_add_explicit(&g_rr_shm->rep_cnt_idx, 1U, memory_order_relaxed);
-    if (idx < g_rr_shm->rep_cnt_len) {
-      return RepCntPtr()[idx];
+  if (OrbiRrIsReplay()) {
+    EnsureProcReplayLoaded();
+    uint32_t my_tid = OrbiRrGetTidSeq() & (MAX_LOCAL_TIDS - 1);
+    struct OrbiTidReplayStreams *ts = &g_tid_rep[my_tid];
+    if (ts->cnt_idx < ts->cnt_len) {
+      return ts->cnt[ts->cnt_idx++];
     }
     int64_t off_ns = g_rr_shm->replay_final_offset_ns +
                      atomic_load_explicit(&g_rr_shm->virtual_ns_offset, memory_order_relaxed);
@@ -711,35 +1233,35 @@ uint64_t OrbiRrReadCounter(uint64_t raw_host_ticks, uint64_t freq_hz) {
     val += (uint64_t)(((double)off_ns * (double)freq_hz) / 1e9);
   }
   if (g_rr_shm->mode == ORBI_MODE_RECORD && g_trace_fd >= 0) {
-    uint8_t buf[9];
+    uint8_t buf[15];
+    uint16_t tid16 = (uint16_t)(OrbiRrGetTidSeq() & (MAX_LOCAL_TIDS - 1));
     buf[0] = TAG_COUNTER;
-    memcpy(buf + 1, &val, 8);
-    SpinLock(&g_rr_shm->io_spin);
-    lseek(g_trace_fd, 0, SEEK_END);
-    (void)WriteAllFd(g_trace_fd, buf, 9);
-    SpinUnlock(&g_rr_shm->io_spin);
+    memcpy(buf + 1, &g_proc_key, 4);
+    memcpy(buf + 5, &tid16, 2);
+    memcpy(buf + 7, &val, 8);
+    AppendTraceBytes(buf, sizeof(buf));
   }
   return val;
 }
 
 bool OrbiRrRandom(void *buf, size_t len) {
   if (!g_rr_shm || g_rr_shm->mode == ORBI_MODE_NONE || len == 0) return false;
-  if (g_rr_shm->mode == ORBI_MODE_REPLAY) {
+  if (OrbiRrIsReplay()) {
+    EnsureProcReplayLoaded();
+    uint32_t my_tid = OrbiRrGetTidSeq() & (MAX_LOCAL_TIDS - 1);
+    struct OrbiTidReplayStreams *ts = &g_tid_rep[my_tid];
     uint8_t *out = (uint8_t *)buf;
-    uint8_t *pr = RepRandPtr();
-    SpinLock(&g_rr_shm->io_spin);
     for (size_t i = 0; i < len; ++i) {
-      uint32_t idx = atomic_fetch_add_explicit(&g_rr_shm->rep_rand_idx, 1U, memory_order_relaxed);
-      if (idx < g_rr_shm->rep_rand_len) {
-        out[i] = pr[idx];
+      if (ts->rand_idx < ts->rand_len) {
+        out[i] = ts->rand_bytes[ts->rand_idx++];
       } else {
-        uint64_t x = (uint64_t)g_rr_shm->start_realtime_ns ^ ((uint64_t)idx * 0x9e3779b97f4a7c15ULL);
+        uint64_t idx = ts->rand_idx++;
+        uint64_t x = (uint64_t)g_rr_shm->start_realtime_ns ^ (idx * 0x9e3779b97f4a7c15ULL);
         x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ULL;
         x ^= x >> 27; x *= 0x94d049bb133111ebULL;
         out[i] = (uint8_t)(x ^ (x >> 31));
       }
     }
-    SpinUnlock(&g_rr_shm->io_spin);
     return true;
   }
 
@@ -752,25 +1274,46 @@ bool OrbiRrRandom(void *buf, size_t len) {
     rem -= ch;
   }
   if (g_trace_fd >= 0) {
-    uint8_t hdr[5];
+    uint8_t hdr[11];
+    uint16_t tid16 = (uint16_t)(OrbiRrGetTidSeq() & (MAX_LOCAL_TIDS - 1));
     uint32_t l32 = (uint32_t)len;
     hdr[0] = TAG_RANDOM;
-    memcpy(hdr + 1, &l32, 4);
-    SpinLock(&g_rr_shm->io_spin);
-    lseek(g_trace_fd, 0, SEEK_END);
-    (void)WriteAllFd(g_trace_fd, hdr, 5);
-    (void)WriteAllFd(g_trace_fd, p, len);
-    SpinUnlock(&g_rr_shm->io_spin);
+    memcpy(hdr + 1, &g_proc_key, 4);
+    memcpy(hdr + 5, &tid16, 2);
+    memcpy(hdr + 7, &l32, 4);
+    AppendTracePair(hdr, sizeof(hdr), p, len);
   }
   return true;
 }
 
+void OrbiRrRecordFutexTimeout(bool timed_out) {
+  if (!OrbiRrIsRecord() || g_trace_fd < 0) return;
+  if (atomic_load_explicit(&g_proc_has_vsocks, memory_order_relaxed)) return;
+  uint8_t buf[8];
+  uint16_t tid16 = (uint16_t)(OrbiRrGetTidSeq() & (MAX_LOCAL_TIDS - 1));
+  buf[0] = TAG_FUTEX_TMO;
+  memcpy(buf + 1, &g_proc_key, 4);
+  memcpy(buf + 5, &tid16, 2);
+  buf[7] = timed_out ? 1U : 0U;
+  AppendTraceBytes(buf, sizeof(buf));
+}
+
+int OrbiRrReplayFutexTimeout(void) {
+  if (!OrbiRrIsReplay()) return -1;
+  EnsureProcReplayLoaded();
+  if (atomic_load_explicit(&g_proc_has_vsocks, memory_order_relaxed)) return -1;
+  uint32_t my_tid = OrbiRrGetTidSeq() & (MAX_LOCAL_TIDS - 1);
+  struct OrbiTidReplayStreams *ts = &g_tid_rep[my_tid];
+  if (ts->ftmo_idx < ts->ftmo_len) {
+    return ts->ftmo[ts->ftmo_idx++] ? 1 : 0;
+  }
+  return -1;
+}
+
 uint32_t OrbiRrAllocTidSeq(void) {
   OrbiRrInit();
-  if (g_rr_shm) {
-    return atomic_fetch_add_explicit(&g_rr_shm->next_tid_seq, 1U, memory_order_relaxed);
-  }
-  return 0;
+  atomic_fetch_add_explicit(&g_live_threads, 1, memory_order_acq_rel);
+  return atomic_fetch_add_explicit(&g_local_next_tid, 1U, memory_order_relaxed);
 }
 
 void OrbiRrBindTidSeq(uint32_t seq) {
@@ -786,71 +1329,538 @@ uint32_t OrbiRrGetTidSeq(void) {
   return tls_tid_seq;
 }
 
-static bool IsWantTidNotStartedYet(uint32_t want_tid) {
+static bool IsLocalTidNotStartedYet(uint32_t want_tid) {
   if (!g_rr_shm) return false;
-  if (want_tid >= atomic_load_explicit(&g_rr_shm->next_tid_seq, memory_order_acquire)) {
-    return true;
-  }
-  if (want_tid < 256U &&
-      !atomic_load_explicit(&g_rr_shm->tid_started[want_tid], memory_order_acquire)) {
+  if (want_tid >= atomic_load_explicit(&g_local_next_tid, memory_order_acquire)) return true;
+  if (want_tid < MAX_LOCAL_TIDS &&
+      !atomic_load_explicit(&g_local_tid_started[want_tid], memory_order_acquire)) {
     return true;
   }
   return false;
 }
 
-static bool IsWantTidBlockedOrExited(uint32_t want_tid) {
+static bool IsLocalTidBlockedOrExited(uint32_t want_tid) {
   if (!g_rr_shm) return false;
-  if (IsWantTidNotStartedYet(want_tid)) {
-    return false;
-  }
-  if (want_tid < 256U &&
-      atomic_load_explicit(&g_rr_shm->tid_exited[want_tid], memory_order_acquire)) {
+  if (IsLocalTidNotStartedYet(want_tid)) return false;
+  if (want_tid < MAX_LOCAL_TIDS &&
+      atomic_load_explicit(&g_local_tid_exited[want_tid], memory_order_acquire)) {
     return true;
   }
   for (int i = 0; i < MAX_THREAD_SLOTS; ++i) {
     if (!atomic_load_explicit(&g_rr_shm->slots[i].in_use, memory_order_acquire)) continue;
-    if (atomic_load_explicit(&g_rr_shm->slots[i].tid_seq, memory_order_relaxed) == want_tid) {
+    if (atomic_load_explicit(&g_rr_shm->slots[i].proc_key, memory_order_relaxed) == g_proc_key &&
+        atomic_load_explicit(&g_rr_shm->slots[i].tid_seq, memory_order_relaxed) == want_tid) {
       return atomic_load_explicit(&g_rr_shm->slots[i].is_blocked, memory_order_acquire) != 0;
     }
   }
   return false;
 }
 
-void OrbiRrSchedBegin(void) {
+static _Noreturn void AbortReplayDivergence(uint32_t idx, uint32_t want_tid,
+                                            uint32_t my_tid, const char *detail) {
+  uint32_t expected = 0;
+  if (atomic_compare_exchange_strong_explicit(
+          &g_proc_diverged, &expected, 1U, memory_order_acq_rel, memory_order_relaxed)) {
+    atomic_store_explicit(&g_rr_shm->any_diverged, 1U, memory_order_release);
+    fprintf(stderr,
+            "[orbi-replay] diverged at event #%u (expected tid=%u, arrived tid=%u%s); aborting replay\n",
+            idx, want_tid, my_tid, detail ? detail : "");
+    fflush(stderr);
+  }
+  _Exit(75);
+}
+
+static _Thread_local bool tls_sched_locked = false;
+
+__attribute__((weak)) void OrbiOnSocketChaosReplayActive(bool enable) { (void)enable; }
+
+bool OrbiRrShouldReplayChaos(void) {
+  return g_orbi_rr_enabled && g_rr_shm && g_rr_shm->mode == ORBI_MODE_REPLAY &&
+         g_orbi_rr_recorded_chaos && g_proc_crash_sig > 0 &&
+         atomic_load_explicit(&g_proc_has_vsocks, memory_order_relaxed) != 0;
+}
+
+int32_t OrbiVsockAllocId(void) {
+  atomic_store_explicit(&g_proc_has_vsocks, 1, memory_order_release);
+  return atomic_fetch_add_explicit(&g_next_vsock_id, 1, memory_order_relaxed);
+}
+
+void OrbiVsockRecord(int32_t vsock_id, uint16_t io_op, int32_t sub_vsock_id,
+                     int64_t ret_val, int32_t err_val,
+                     const void *aux, uint32_t aux_len) {
+  if (!OrbiRrIsRecord() || g_trace_fd < 0) return;
+  atomic_store_explicit(&g_proc_has_vsocks, 1, memory_order_relaxed);
+  uint8_t hdr[33];
+  uint16_t tid16 = (uint16_t)OrbiRrGetTidSeq();
+  uint32_t alen = aux ? aux_len : 0U;
+  hdr[0] = TAG_IO;
+  memcpy(hdr + 1, &g_proc_key, 4);
+  memcpy(hdr + 5, &sub_vsock_id, 4);
+  memcpy(hdr + 9, &io_op, 2);
+  memcpy(hdr + 11, &tid16, 2);
+  memcpy(hdr + 13, &vsock_id, 4);
+  memcpy(hdr + 17, &ret_val, 8);
+  memcpy(hdr + 25, &err_val, 4);
+  memcpy(hdr + 29, &alen, 4);
+  AppendTracePair(hdr, sizeof(hdr), aux, alen);
+}
+
+static bool IsEagainErr(int32_t err) {
+  return err == EAGAIN || err == EWOULDBLOCK || err == 11 || err == 35;
+}
+
+int64_t OrbiVsockReplay(int32_t vsock_id, uint16_t io_op, int32_t *out_sub_vsock_id,
+                        int32_t *out_err, const uint8_t **out_aux, uint32_t *out_aux_len) {
+  if (out_sub_vsock_id) *out_sub_vsock_id = -1;
+  if (out_err) *out_err = 0;
+  if (out_aux) *out_aux = NULL;
+  if (out_aux_len) *out_aux_len = 0;
+  if (!OrbiRrIsReplay()) return -1;
+
+  EnsureProcReplayLoaded();
+  pthread_mutex_lock(&g_vsock_mu);
+
+  if (io_op == ORBI_IO_SOCKET || io_op == ORBI_IO_SOCKETPAIR) {
+    bool is_ext_killed_client = (!g_proc_clean_exit && g_proc_crash_sig == 0 && g_vsock_creates_len > 0);
+    while (g_vsock_creates_idx < g_vsock_creates_len) {
+      struct OrbiVsockEv *ev = &g_vsock_creates[g_vsock_creates_idx++];
+      if (ev->io_op == io_op) {
+        if (out_sub_vsock_id) *out_sub_vsock_id = ev->sub_id;
+        if (out_err) *out_err = ev->err_val;
+        if (out_aux) *out_aux = ev->aux_ptr;
+        if (out_aux_len) *out_aux_len = ev->aux_len;
+        int64_t r = ev->ret_val;
+        pthread_mutex_unlock(&g_vsock_mu);
+        if (is_ext_killed_client) {
+          if (g_rr_shm && atomic_load_explicit(&g_rr_shm->any_diverged, memory_order_acquire)) _Exit(75);
+          usleep(250000); /* Throttle virtual load-generator threads to <0.1% CPU from t=0 */
+        }
+        return r;
+      }
+    }
+    bool wait_for_ext_kill = (!g_proc_clean_exit && g_proc_crash_sig == 0 && g_vsock_creates_len > 0);
+    pthread_mutex_unlock(&g_vsock_mu);
+    if (wait_for_ext_kill) {
+      /* Yield 200ms slice (~0.1% CPU across 32 threads) while keeping SIGTERM <200ms */
+      if (g_rr_shm && atomic_load_explicit(&g_rr_shm->any_diverged, memory_order_acquire)) _Exit(75);
+      usleep(200000);
+      if (out_err) *out_err = EAGAIN;
+      return -1;
+    }
+    if (io_op == ORBI_IO_SOCKET) {
+      int32_t syn = OrbiVsockAllocId();
+      if (out_sub_vsock_id) *out_sub_vsock_id = syn;
+      return 3;
+    }
+    if (out_err) *out_err = EAGAIN;
+    return -1;
+  }
+
+  if (vsock_id < 0 || (uint32_t)vsock_id >= g_vsocks_cap) {
+    pthread_mutex_unlock(&g_vsock_mu);
+    if (io_op == ORBI_IO_SEND) return 0;
+    if (out_err) *out_err = EAGAIN;
+    return -1;
+  }
+
+  struct OrbiVsockStream *vs = &g_vsocks[vsock_id];
+  struct timespec ts_prog;
+  clock_gettime(CLOCK_MONOTONIC, &ts_prog);
+  atomic_store_explicit(&g_vsock_last_progress_ns,
+                        (int64_t)ts_prog.tv_sec * 1000000000LL + ts_prog.tv_nsec,
+                        memory_order_relaxed);
+  if (io_op == ORBI_IO_ACCEPT) {
+    if (g_orbi_rr_recorded_chaos && g_proc_crash_sig > 0) {
+      while (vs->accept_idx < vs->accept_len &&
+             vs->accept_q[vs->accept_idx].ret_val < 0 &&
+             IsEagainErr(vs->accept_q[vs->accept_idx].err_val) &&
+             (vs->accept_idx & 7U) != 0U) {
+        vs->accept_idx++;
+      }
+    }
+    if (vs->accept_idx < vs->accept_len) {
+      struct OrbiVsockEv *ev = &vs->accept_q[vs->accept_idx++];
+      if (out_sub_vsock_id) *out_sub_vsock_id = ev->sub_id;
+      if (out_err) *out_err = ev->err_val;
+      if (out_aux) *out_aux = ev->aux_ptr;
+      if (out_aux_len) *out_aux_len = ev->aux_len;
+      int64_t r = ev->ret_val;
+      pthread_mutex_unlock(&g_vsock_mu);
+      return r;
+    }
+    pthread_mutex_unlock(&g_vsock_mu);
+    if (out_err) *out_err = EAGAIN;
+    return -1;
+  }
+
+  if (io_op == ORBI_IO_RECV || io_op == ORBI_IO_RECVMSG) {
+    if (vs->rx_idx < vs->rx_len) {
+      struct OrbiVsockEv *ev = &vs->rx_q[vs->rx_idx++];
+      if (ev->ret_val == 0) vs->saw_eof = true;
+      if (out_sub_vsock_id) *out_sub_vsock_id = ev->sub_id;
+      if (out_err) *out_err = ev->err_val;
+      if (out_aux) *out_aux = ev->aux_ptr;
+      if (out_aux_len) *out_aux_len = ev->aux_len;
+      int64_t r = ev->ret_val;
+      pthread_mutex_unlock(&g_vsock_mu);
+      return r;
+    }
+    bool eof = vs->saw_eof;
+    pthread_mutex_unlock(&g_vsock_mu);
+    if (eof) return 0;
+    if (out_err) *out_err = EAGAIN;
+    return -1;
+  }
+
+  if (io_op == ORBI_IO_SEND) {
+    if (vs->tx_idx < vs->tx_len) {
+      struct OrbiVsockEv *ev = &vs->tx_q[vs->tx_idx++];
+      if (out_err) *out_err = ev->err_val;
+      int64_t r = ev->ret_val;
+      pthread_mutex_unlock(&g_vsock_mu);
+      return r;
+    }
+    pthread_mutex_unlock(&g_vsock_mu);
+    return out_sub_vsock_id && *out_sub_vsock_id > 0 ? *out_sub_vsock_id : 0;
+  }
+
+  /* Metadata / control ops: scan forward in meta_q for matching unconsumed io_op */
+  for (uint32_t k = vs->meta_idx; k < vs->meta_len; ++k) {
+    if (!vs->meta_q[k].consumed && vs->meta_q[k].io_op == io_op) {
+      struct OrbiVsockEv ev = vs->meta_q[k];
+      vs->meta_q[k].consumed = 1;
+      while (vs->meta_idx < vs->meta_len && vs->meta_q[vs->meta_idx].consumed) {
+        vs->meta_idx++;
+      }
+      if (out_err) *out_err = ev.err_val;
+      if (out_aux) *out_aux = ev.aux_ptr;
+      if (out_aux_len) *out_aux_len = ev.aux_len;
+      pthread_mutex_unlock(&g_vsock_mu);
+      return ev.ret_val;
+    }
+  }
+  pthread_mutex_unlock(&g_vsock_mu);
+  return 0;
+}
+
+static bool RewindCrashListenerPassLocked(void) {
+  if (g_proc_clean_exit || g_proc_crash_sig <= 0 || !g_orbi_rr_recorded_chaos) return false;
+  if (g_vsock_replay_passes >= 25U) return false;
+  g_vsock_replay_passes++;
+  bool rewound = false;
+  for (uint32_t i = 0; i < g_vsocks_cap; ++i) {
+    struct OrbiVsockStream *s = &g_vsocks[i];
+    if (s->is_listener && s->accept_len > 0) {
+      s->accept_idx = 0;
+      s->affinity_wait_since_ns = 0;
+      rewound = true;
+    } else if (!s->is_listener) {
+      s->rx_idx = 0;
+      s->tx_idx = 0;
+      s->meta_idx = 0;
+      s->saw_eof = false;
+      s->affinity_wait_since_ns = 0;
+      for (uint32_t m = 0; m < s->meta_len; ++m) s->meta_q[m].consumed = 0;
+    }
+  }
+  if (rewound) {
+    struct timespec ts_p;
+    clock_gettime(CLOCK_MONOTONIC, &ts_p);
+    atomic_store_explicit(&g_vsock_last_progress_ns,
+                          (int64_t)ts_p.tv_sec * 1000000000LL + ts_p.tv_nsec,
+                          memory_order_relaxed);
+  }
+  return rewound;
+}
+
+static bool CheckSoftTidAffinityLocked(struct OrbiVsockStream *vs, uint32_t q_idx, uint16_t want_tid) {
+  if (g_orbi_rr_recorded_chaos) return true;
+  uint32_t my_tid = OrbiRrGetTidSeq();
+  if ((my_tid & 0xffffU) == want_tid) {
+    vs->affinity_wait_since_ns = 0;
+    return true;
+  }
+  struct timespec ts_now;
+  clock_gettime(CLOCK_MONOTONIC, &ts_now);
+  int64_t now_ns = (int64_t)ts_now.tv_sec * 1000000000LL + ts_now.tv_nsec;
+  if (vs->affinity_wait_since_ns == 0 || vs->affinity_wait_idx != q_idx) {
+    vs->affinity_wait_since_ns = now_ns;
+    vs->affinity_wait_idx = q_idx;
+    return false;
+  }
+  /* Allow 300 us for the recorded worker thread to claim its socket event before fallback */
+  return (now_ns - vs->affinity_wait_since_ns) >= 300000LL;
+}
+
+uint32_t OrbiVsockPollEvents(int32_t vsock_id, uint32_t want_epoll_events) {
+  if (!OrbiRrIsReplay() || vsock_id < 0) return 0;
+  EnsureProcReplayLoaded();
+  pthread_mutex_lock(&g_vsock_mu);
+  if ((uint32_t)vsock_id >= g_vsocks_cap) {
+    pthread_mutex_unlock(&g_vsock_mu);
+    return 0;
+  }
+  struct OrbiVsockStream *vs = &g_vsocks[vsock_id];
+  uint32_t rev = 0;
+  if (vs->is_listener) {
+    while (vs->accept_idx < vs->accept_len &&
+           vs->accept_q[vs->accept_idx].ret_val < 0 &&
+           IsEagainErr(vs->accept_q[vs->accept_idx].err_val)) {
+      vs->accept_idx++;
+    }
+    if (vs->accept_idx >= vs->accept_len && vs->accept_len > 0) {
+      (void)RewindCrashListenerPassLocked();
+      while (vs->accept_idx < vs->accept_len &&
+             vs->accept_q[vs->accept_idx].ret_val < 0 &&
+             IsEagainErr(vs->accept_q[vs->accept_idx].err_val)) {
+        vs->accept_idx++;
+      }
+    }
+    if (vs->accept_idx < vs->accept_len &&
+        CheckSoftTidAffinityLocked(vs, vs->accept_idx, vs->accept_q[vs->accept_idx].tid_seq)) {
+      rev |= (want_epoll_events & 0x001U); /* EPOLLIN */
+    }
+  } else {
+    while (vs->rx_idx < vs->rx_len &&
+           vs->rx_q[vs->rx_idx].ret_val < 0 &&
+           IsEagainErr(vs->rx_q[vs->rx_idx].err_val)) {
+      vs->rx_idx++;
+    }
+    if (vs->rx_idx < vs->rx_len) {
+      if (CheckSoftTidAffinityLocked(vs, vs->rx_idx, vs->rx_q[vs->rx_idx].tid_seq)) {
+        int64_t nxt = vs->rx_q[vs->rx_idx].ret_val;
+        rev |= (want_epoll_events & 0x001U); /* Deliver EPOLLIN so guest calls recv/recvmsg as recorded */
+        if (nxt == 0) {
+          rev |= (want_epoll_events & 0x2000U);
+        }
+      }
+    } else if (vs->saw_eof) {
+      rev |= (want_epoll_events & 0x001U) | 0x010U | (want_epoll_events & 0x2000U);
+    }
+    if (want_epoll_events & 0x004U) {
+      rev |= 0x004U; /* EPOLLOUT */
+    }
+  }
+  pthread_mutex_unlock(&g_vsock_mu);
+  return rev;
+}
+
+bool OrbiVsockAnyRemainingWork(void) {
+  if (!OrbiRrIsReplay()) return false;
+  EnsureProcReplayLoaded();
+  bool any_listener_conn = false;
+  pthread_mutex_lock(&g_vsock_mu);
+  if (g_vsock_creates_idx < g_vsock_creates_len) any_listener_conn = true;
+  for (uint32_t i = 0; !any_listener_conn && i < g_vsocks_cap; ++i) {
+    struct OrbiVsockStream *vs = &g_vsocks[i];
+    if (!vs->is_listener) continue;
+    for (uint32_t k = vs->accept_idx; k < vs->accept_len; ++k) {
+      if (vs->accept_q[k].ret_val >= 0) {
+        any_listener_conn = true;
+        break;
+      }
+    }
+  }
+  pthread_mutex_unlock(&g_vsock_mu);
+  if (any_listener_conn) {
+    /* Also guard against a stalled listener that stopped polling for >1.5s */
+    struct timespec ts_now;
+    clock_gettime(CLOCK_MONOTONIC, &ts_now);
+    int64_t now_ns = (int64_t)ts_now.tv_sec * 1000000000LL + ts_now.tv_nsec;
+    int64_t last_ns = atomic_load_explicit(&g_vsock_last_progress_ns, memory_order_relaxed);
+    if (last_ns == 0 || (now_ns - last_ns) < 1500000000LL) {
+      atomic_store_explicit(&g_vsock_exhausted_since_ns, 0, memory_order_relaxed);
+      return true;
+    }
+  }
+  return false;
+}
+
+void OrbiVsockCheckIdleExhausted(void) {
+  if (!OrbiRrIsReplay()) return;
+  if (g_rr_shm && atomic_load_explicit(&g_rr_shm->any_diverged, memory_order_acquire)) {
+    _Exit(75);
+  }
+  if (g_proc_clean_exit || g_proc_crash_sig <= 0) return;
+  struct timespec ts_now;
+  clock_gettime(CLOCK_MONOTONIC, &ts_now);
+  int64_t now_ns = (int64_t)ts_now.tv_sec * 1000000000LL + ts_now.tv_nsec;
+  if (g_proc_load_mono_ns > 0 && (now_ns - g_proc_load_mono_ns) >= 30000000000LL) {
+    char msg[128];
+    snprintf(msg, sizeof(msg), ", socket trace timed out before recorded signal %d reproduced",
+             g_proc_crash_sig);
+    AbortReplayDivergence(g_vsocks_cap, 0, OrbiRrGetTidSeq(), msg);
+  }
+  if (OrbiVsockAnyRemainingWork()) return;
+  int64_t exp = 0;
+  if (atomic_compare_exchange_strong_explicit(
+          &g_vsock_exhausted_since_ns, &exp, now_ns, memory_order_acq_rel, memory_order_acquire)) {
+    return;
+  }
+  if (exp > 0 && (now_ns - exp) >= 500000000LL) {
+    char msg[128];
+    snprintf(msg, sizeof(msg), ", socket trace exhausted before recorded signal %d reproduced",
+             g_proc_crash_sig);
+    AbortReplayDivergence(g_vsocks_cap, 0, OrbiRrGetTidSeq(), msg);
+  }
+}
+
+void OrbiVsockNoteSelfBind(int32_t vsock_id, uint16_t port_host_order) {
+  if (!OrbiRrIsRecord() || vsock_id < 0 || port_host_order == 0) return;
+  pthread_mutex_lock(&g_self_loop_mu);
+  if (g_self_binds_cnt < 32) {
+    g_self_binds[g_self_binds_cnt].vsock_id = vsock_id;
+    g_self_binds[g_self_binds_cnt].port = port_host_order;
+    g_self_binds[g_self_binds_cnt].emitted = false;
+    g_self_binds_cnt++;
+  }
+  pthread_mutex_unlock(&g_self_loop_mu);
+}
+
+static void EmitSelfLoopTag(int32_t vsid) {
+  if (g_trace_fd < 0 || vsid < 0) return;
+  uint8_t rec[9];
+  rec[0] = TAG_SELF_LOOP;
+  memcpy(rec + 1, &g_proc_key, 4);
+  memcpy(rec + 5, &vsid, 4);
+  AppendTraceBytes(rec, sizeof(rec));
+}
+
+bool OrbiVsockCheckSelfConnectRecord(int32_t cli_vsock_id, uint16_t dst_port_host_order) {
+  if (!OrbiRrIsRecord() || dst_port_host_order == 0) return false;
+  int32_t lvsid = -1;
+  bool emit_listener = false;
+  pthread_mutex_lock(&g_self_loop_mu);
+  for (int i = 0; i < g_self_binds_cnt; ++i) {
+    if (g_self_binds[i].port == dst_port_host_order) {
+      lvsid = g_self_binds[i].vsock_id;
+      if (!g_self_binds[i].emitted) {
+        g_self_binds[i].emitted = true;
+        emit_listener = true;
+      }
+      break;
+    }
+  }
+  pthread_mutex_unlock(&g_self_loop_mu);
+  if (lvsid < 0) return false;
+  if (emit_listener) EmitSelfLoopTag(lvsid);
+  EmitSelfLoopTag(cli_vsock_id);
+  return true;
+}
+
+void OrbiVsockNoteSelfClientPort(uint16_t src_port_host_order) {
+  if (!OrbiRrIsRecord() || src_port_host_order == 0) return;
+  pthread_mutex_lock(&g_self_loop_mu);
+  if (g_self_cli_ports_cnt < 128) {
+    g_self_cli_ports[g_self_cli_ports_cnt++] = src_port_host_order;
+  } else {
+    memmove(&g_self_cli_ports[0], &g_self_cli_ports[1], 127 * sizeof(uint16_t));
+    g_self_cli_ports[127] = src_port_host_order;
+  }
+  pthread_mutex_unlock(&g_self_loop_mu);
+}
+
+bool OrbiVsockConsumeSelfClientPort(uint16_t peer_port_host_order) {
+  if (!OrbiRrIsRecord() || peer_port_host_order == 0) return false;
+  bool hit = false;
+  pthread_mutex_lock(&g_self_loop_mu);
+  for (int i = 0; i < g_self_cli_ports_cnt; ++i) {
+    if (g_self_cli_ports[i] == peer_port_host_order) {
+      g_self_cli_ports[i] = g_self_cli_ports[--g_self_cli_ports_cnt];
+      hit = true;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&g_self_loop_mu);
+  return hit;
+}
+
+bool OrbiVsockIsSelfLoopReplay(int32_t vsock_id) {
+  if (!OrbiRrIsReplay() || vsock_id < 0) return false;
+  EnsureProcReplayLoaded();
+  bool res = false;
+  pthread_mutex_lock(&g_vsock_mu);
+  if ((uint32_t)vsock_id < g_vsocks_cap) {
+    struct OrbiVsockStream *vs = &g_vsocks[vsock_id];
+    res = (vs->is_self_loop && !vs->has_ext_io);
+  }
+  pthread_mutex_unlock(&g_vsock_mu);
+  return res;
+}
+
+static _Thread_local uint16_t tls_sched_bucket = 0U;
+
+void OrbiRrMarkFutexAddr(uintptr_t addr) {
+  if (!g_orbi_rr_enabled || !g_rr_shm) return;
+  uint16_t b = (uint16_t)((addr >> 2) & (SCHED_BUCKETS - 1U));
+  uint8_t prev = atomic_exchange_explicit(&g_sbuckets[b].is_futex_lock, 1U, memory_order_relaxed);
+  if (!prev && g_rr_shm->mode == ORBI_MODE_RECORD && g_trace_fd >= 0 &&
+      !atomic_load_explicit(&g_proc_has_vsocks, memory_order_relaxed)) {
+    uint8_t rec[7];
+    rec[0] = TAG_FUTEX_BKT;
+    memcpy(rec + 1, &g_proc_key, 4);
+    memcpy(rec + 5, &b, 2);
+    AppendTraceBytes(rec, sizeof(rec));
+  }
+}
+
+void OrbiRrSchedBeginAddr(const void *addr) {
   if (!g_orbi_sched_rr_enabled || !g_rr_shm) return;
   if (tls_sched_depth++ > 0) return;
-  uint32_t my_tid = OrbiRrGetTidSeq();
-
-  if (g_rr_shm->mode == ORBI_MODE_RECORD) {
-    SpinLock(&g_rr_shm->sched_spin);
+  if (atomic_load_explicit(&g_proc_has_vsocks, memory_order_relaxed) ||
+      (atomic_load_explicit(&g_local_next_tid, memory_order_acquire) <= 1U) ||
+      (atomic_load_explicit(&g_live_threads, memory_order_acquire) <= 1 &&
+       OrbiRrGetTidSeq() == 0U)) {
+    tls_sched_locked = false;
     return;
   }
 
-  /* ORBI_MODE_REPLAY: wait until RLE schedule head matches my_tid; abort fast on divergence! */
-  struct OrbiSchedRun *ps = RepSchedPtr();
+  uint16_t b = (uint16_t)(((uintptr_t)addr >> 2) & (SCHED_BUCKETS - 1U));
+  struct OrbiSchedBucket *sb = &g_sbuckets[b];
+
+  if (g_rr_shm->mode == ORBI_MODE_RECORD) {
+    SpinLock(&sb->spin);
+    tls_sched_bucket = b;
+    tls_sched_locked = true;
+    return;
+  }
+
+  EnsureProcReplayLoaded();
+  if (atomic_load_explicit(&g_proc_has_vsocks, memory_order_relaxed) ||
+      atomic_load_explicit(&sb->is_futex_lock, memory_order_relaxed)) {
+    tls_sched_locked = false;
+    return;
+  }
+
+  uint32_t my_tid = OrbiRrGetTidSeq();
+  if (sb->ignore_tid0 && my_tid == 0U) {
+    tls_sched_locked = false;
+    return;
+  }
   int wait_iters = 0;
   uint32_t stalled_idx = UINT32_MAX;
   int64_t stall_start_ns = 0;
 
   for (;;) {
-    if (atomic_load_explicit(&g_rr_shm->diverged, memory_order_relaxed)) {
-      _Exit(75);
-    }
-    SpinLock(&g_rr_shm->sched_spin);
-    uint32_t idx = atomic_load_explicit(&g_rr_shm->rep_sched_idx, memory_order_relaxed);
-    if (idx >= g_rr_shm->rep_sched_len) {
+    if (atomic_load_explicit(&g_proc_diverged, memory_order_relaxed)) _Exit(75);
+    SpinLock(&sb->spin);
+    uint32_t idx = atomic_load_explicit(&sb->idx, memory_order_relaxed);
+    if (idx >= sb->tl_len) {
+      tls_sched_bucket = b;
+      tls_sched_locked = true;
       return;
     }
-    uint32_t want_tid = ps[idx].tid;
-    if (want_tid == my_tid) {
-      uint32_t ms = atomic_fetch_add_explicit(&g_rr_shm->rep_match_streak, 1U, memory_order_relaxed) + 1U;
-      if (ms >= 64U) {
-        atomic_store_explicit(&g_rr_shm->rep_skip_streak, 0U, memory_order_relaxed);
-      }
+    struct OrbiTlItem *it = &sb->tl[idx];
+    if (it->tid == my_tid) {
+      uint32_t ms = atomic_fetch_add_explicit(&g_proc_match_streak, 1U, memory_order_relaxed) + 1U;
+      if (ms >= 64U) atomic_store_explicit(&g_proc_skip_streak, 0U, memory_order_relaxed);
+      tls_sched_bucket = b;
+      tls_sched_locked = true;
       return;
     }
-    uint32_t want_cnt = ps[idx].count;
-    SpinUnlock(&g_rr_shm->sched_spin);
+    uint32_t want_tid = it->tid;
+    uint32_t want_cnt = it->count;
+    SpinUnlock(&sb->spin);
 
     if (idx != stalled_idx) {
       stalled_idx = idx;
@@ -858,66 +1868,29 @@ void OrbiRrSchedBegin(void) {
       wait_iters = 0;
     }
 
-    if (++wait_iters < 512) {
+    if (++wait_iters < 256) {
       sched_yield();
     } else {
       if ((wait_iters & 31) == 0) {
         int64_t waited_ns = HostMonoNs() - stall_start_ns;
-        if (waited_ns > 180000000LL &&
-            want_tid >= atomic_load_explicit(&g_rr_shm->next_tid_seq, memory_order_acquire)) {
-          SpinLock(&g_rr_shm->sched_spin);
-          if (atomic_load_explicit(&g_rr_shm->rep_sched_idx, memory_order_relaxed) == idx &&
-              want_tid >= atomic_load_explicit(&g_rr_shm->next_tid_seq, memory_order_acquire)) {
-            uint32_t sk = atomic_fetch_add_explicit(&g_rr_shm->rep_skip_streak, 1U, memory_order_relaxed) + 1U;
-            if (sk <= 16U) {
-              return;
-            }
+        if (!IsLocalTidNotStartedYet(want_tid) && waited_ns > 30000000LL &&
+            want_tid < MAX_LOCAL_TIDS &&
+            atomic_load_explicit(&g_local_tid_exited[want_tid], memory_order_acquire)) {
+          SpinLock(&sb->spin);
+          if (atomic_load_explicit(&sb->idx, memory_order_relaxed) == idx && want_cnt <= 8U) {
+            atomic_store_explicit(&sb->idx, idx + 1U, memory_order_relaxed);
+            SpinUnlock(&sb->spin);
+            continue;
           }
-          SpinUnlock(&g_rr_shm->sched_spin);
+          SpinUnlock(&sb->spin);
         }
-        /* NEVER skip a runnable thread! Only if want_tid is genuinely blocked in a syscall
-         * (e.g. pthread_join FUTEX_WAIT that skipped a 1-op adaptive-spin waiter inc) or exited
-         * for > 12ms do we allow bounded skips (<= 16), aborting immediately on real divergence. */
-        if (want_cnt <= 2U && waited_ns > 80000000LL && IsWantTidBlockedOrExited(want_tid)) {
-          SpinLock(&g_rr_shm->sched_spin);
-          if (atomic_load_explicit(&g_rr_shm->rep_sched_idx, memory_order_relaxed) == idx &&
-              IsWantTidBlockedOrExited(want_tid)) {
-            uint32_t sk = atomic_fetch_add_explicit(&g_rr_shm->rep_skip_streak, 1U, memory_order_relaxed) + 1U;
-            atomic_store_explicit(&g_rr_shm->rep_match_streak, 0U, memory_order_relaxed);
-            if (sk > 16U) {
-              SpinUnlock(&g_rr_shm->sched_spin);
-              uint32_t expected = 0;
-              if (atomic_compare_exchange_strong_explicit(
-                      &g_rr_shm->diverged, &expected, 1U,
-                      memory_order_acq_rel, memory_order_relaxed)) {
-                fprintf(stderr,
-                        "[orbi-replay] diverged at event #%u (expected tid=%u, arrived tid=%u); aborting replay\n",
-                        idx, want_tid, my_tid);
-                fflush(stderr);
-              }
-              _Exit(75);
-            }
-            atomic_store_explicit(&g_rr_shm->rep_sched_idx, idx + 1U, memory_order_relaxed);
-          }
-          SpinUnlock(&g_rr_shm->sched_spin);
-          continue;
-        }
-        /* If schedule cursor has made zero progress for 350ms, replay diverged — abort fast! */
-        if (waited_ns > 350000000LL &&
-            atomic_load_explicit(&g_rr_shm->rep_sched_idx, memory_order_relaxed) == idx) {
-          uint32_t expected = 0;
-          if (atomic_compare_exchange_strong_explicit(
-                  &g_rr_shm->diverged, &expected, 1U,
-                  memory_order_acq_rel, memory_order_relaxed)) {
-            fprintf(stderr,
-                    "[orbi-replay] diverged at event #%u (expected tid=%u, arrived tid=%u); aborting replay\n",
-                    idx, want_tid, my_tid);
-            fflush(stderr);
-          }
-          _Exit(75);
+        int64_t max_wait_ns = 6000000000LL;
+        if (waited_ns > max_wait_ns &&
+            atomic_load_explicit(&sb->idx, memory_order_relaxed) == idx) {
+          AbortReplayDivergence(idx, want_tid, my_tid, NULL);
         }
       }
-      usleep(20);
+      usleep(100);
     }
   }
 }
@@ -925,30 +1898,31 @@ void OrbiRrSchedBegin(void) {
 void OrbiRrSchedEndEx(bool committed) {
   if (!g_orbi_sched_rr_enabled || !g_rr_shm) return;
   if (--tls_sched_depth > 0) return;
-  if (committed) {
+  if (!tls_sched_locked) return;
+  tls_sched_locked = false;
+  uint16_t b = tls_sched_bucket;
+  struct OrbiSchedBucket *sb = &g_sbuckets[b];
+  if (committed && !atomic_load_explicit(&g_proc_has_vsocks, memory_order_relaxed)) {
     uint32_t my_tid = OrbiRrGetTidSeq();
     if (g_rr_shm->mode == ORBI_MODE_RECORD) {
-      SpinLock(&g_rr_shm->io_spin);
-      if (g_rr_shm->rec_has_cur && g_rr_shm->rec_cur_tid == my_tid) {
-        g_rr_shm->rec_cur_count++;
+      if (sb->rec_has_cur && sb->rec_cur_tid == my_tid) {
+        sb->rec_cur_count++;
       } else {
-        FlushSchedRunLocked();
-        g_rr_shm->rec_has_cur = 1;
-        g_rr_shm->rec_cur_tid = my_tid;
-        g_rr_shm->rec_cur_count = 1;
+        FlushBucketSchedHeld(b);
+        sb->rec_has_cur = 1;
+        sb->rec_cur_tid = my_tid;
+        sb->rec_cur_count = 1;
       }
-      SpinUnlock(&g_rr_shm->io_spin);
     } else if (g_rr_shm->mode == ORBI_MODE_REPLAY) {
-      struct OrbiSchedRun *ps = RepSchedPtr();
-      uint32_t idx = atomic_load_explicit(&g_rr_shm->rep_sched_idx, memory_order_relaxed);
-      if (idx < g_rr_shm->rep_sched_len && ps[idx].tid == my_tid) {
-        if (--ps[idx].count == 0) {
-          atomic_store_explicit(&g_rr_shm->rep_sched_idx, idx + 1U, memory_order_relaxed);
+      uint32_t idx = atomic_load_explicit(&sb->idx, memory_order_relaxed);
+      if (idx < sb->tl_len && sb->tl[idx].tid == my_tid) {
+        if (--sb->tl[idx].count == 0) {
+          atomic_store_explicit(&sb->idx, idx + 1U, memory_order_relaxed);
         }
       }
     }
   }
-  SpinUnlock(&g_rr_shm->sched_spin);
+  SpinUnlock(&sb->spin);
 }
 
 /* ============================================================================
@@ -1009,7 +1983,7 @@ void OrbiWeakFenceFlush(void) {
 static void BufferStoreSb(uint8_t *p, uint64_t x, uint8_t sz) {
   /* Single-threaded execution or unaligned writes flush FIFO first, then write through */
   if (!g_rr_shm ||
-      atomic_load_explicit(&g_rr_shm->next_tid_seq, memory_order_relaxed) < 2U ||
+      atomic_load_explicit(&g_local_next_tid, memory_order_relaxed) < 2U ||
       ((uintptr_t)p & ((uintptr_t)sz - 1U)) != 0) {
     if (g_orbi_sb_count > 0) OrbiWeakFenceFlush();
     memcpy(p, &x, sz);
@@ -1046,9 +2020,12 @@ static void ForwardAndLoadBytes(uint8_t *p, uint8_t sz, uint8_t out[8]) {
     }
   }
   if (any_external) {
-    /* Yield once before reading external shared location while store buffer is non-empty
+    /* Periodically yield before reading external shared location while store buffer is non-empty
        to widen legal TSO Store->Load reordering window without breaking FIFO or locks! */
-    sched_yield();
+    static _Thread_local uint32_t sb_yield_cnt = 0;
+    if (((++sb_yield_cnt) & 15U) == 0U) {
+      sched_yield();
+    }
     for (uint8_t k = 0; k < sz; ++k) {
       uint8_t *bp = p + k;
       bool hit = false;

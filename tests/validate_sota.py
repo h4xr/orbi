@@ -242,6 +242,90 @@ int main(int argc, char **argv) {
     print(f"  -> [arm64+amd64] Memory model toggle verified: ACTLR_EL1 OrbiHwTSO=1<->0 | amd64 StoreLoad hits unfenced={wh_unfenced}/250 vs mfence={wh_fenced}/250")
     assert wh_unfenced > 0 and wh_fenced == 0
 
+    # Offline Socket/Network/TLS 1.3 + epoll Record & Replay (peers destroyed before replay!)
+    import http.server, secrets, socket as _sock, ssl as _ssl, threading as _thr
+    cert_p, key_p = os.path.join(td, "rr_cert.pem"), os.path.join(td, "rr_key.pem")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-keyout", key_p, "-out", cert_p,
+                    "-days", "1", "-nodes", "-subj", "/CN=localhost"], capture_output=True, check=True)
+    class _HttpsHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            payload = f"TLS13-{time.time_ns()}-{secrets.token_hex(12)}-{self.path}".encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+        def log_message(self, *a): pass
+    hsrv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HttpsHandler)
+    sctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_SERVER)
+    sctx.load_cert_chain(cert_p, key_p)
+    hsrv.socket = sctx.wrap_socket(hsrv.socket, server_side=True)
+    hport = hsrv.server_address[1]
+    _thr.Thread(target=hsrv.serve_forever, daemon=True).start()
+    https_cli = (
+        "import hashlib, ssl, urllib.request; ctx = ssl._create_unverified_context(); "
+        f"print(','.join(hashlib.sha256(urllib.request.urlopen('https://127.0.0.1:{hport}/r'+str(i), context=ctx, timeout=5).read()).hexdigest()[:12] for i in range(6)))"
+    )
+    https_trc = os.path.join(td, "https_amd64.trc")
+    h_rec = subprocess.check_output([ORBI, "run", "--rm", "--record", https_trc, "py312-grpc-amd64", "python3", "-c", https_cli], text=True).strip()
+    hsrv.shutdown(); hsrv.server_close()  # Destroy TLS server before replay!
+    h_rep1 = subprocess.check_output([ORBI, "run", "--rm", "--replay", https_trc, "py312-grpc-amd64", "python3", "-c", https_cli], text=True).strip()
+    h_rep2 = subprocess.check_output([ORBI, "run", "--rm", "--replay", https_trc, "py312-grpc-amd64", "python3", "-c", https_cli], text=True).strip()
+    print(f"  -> [amd64] Offline TLS 1.3 HTTPS client replay (server destroyed): match={h_rec == h_rep1 == h_rep2} ({h_rec[:38]}...)")
+    assert h_rec == h_rep1 == h_rep2 and len(h_rec.split(",")) == 6
+
+    arm_net_c = os.path.join(td, "arm_net_rr.c")
+    open(arm_net_c, "w").write(r'''
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/epoll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+  int port = atoi(argv[1]);
+  unsigned long acc = 1469598103934665603ULL;
+  for (int i = 0; i < 6; ++i) {
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in sa = {0};
+    sa.sin_family = AF_INET; sa.sin_port = htons(port);
+    inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+    if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) != 0) return 2;
+    send(s, "PING\n", 5, 0);
+    int ep = epoll_create1(0);
+    struct epoll_event ev = {.events = EPOLLIN, .data.fd = s};
+    epoll_ctl(ep, EPOLL_CTL_ADD, s, &ev);
+    if (epoll_wait(ep, &ev, 1, 3000) <= 0) return 3;
+    char buf[128] = {0};
+    int n = recv(s, buf, sizeof(buf) - 1, 0);
+    for (int k = 0; k < n; ++k) acc = (acc ^ (unsigned char)buf[k]) * 1099511628211ULL;
+    close(ep); close(s);
+  }
+  printf("0x%016lx\n", acc);
+  return 0;
+}
+''')
+    arm_net_bin = os.path.join(td, "arm_net_rr")
+    subprocess.run(["zig", "cc", "-target", "aarch64-linux-musl", "-O2", "-static", arm_net_c, "-o", arm_net_bin], check=True)
+    ls = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
+    ls.setsockopt(_sock.SOL_SOCKET, _sock.SO_REUSEADDR, 1)
+    ls.bind(("127.0.0.1", 0)); ls.listen(16)
+    aport = ls.getsockname()[1]
+    def _arm_peer():
+        for _ in range(6):
+            try:
+                c, _ = ls.accept(); _ = c.recv(32)
+                c.sendall(f"PONG-{time.time_ns()}-{secrets.token_hex(8)}\n".encode()); c.close()
+            except OSError: break
+    apt = _thr.Thread(target=_arm_peer, daemon=True); apt.start()
+    arm_trc = os.path.join(td, "tcp_arm64.trc")
+    a_rec = subprocess.check_output([ORBI, "run", "--rm", "-v", f"{td}:/t:ro", "--record", arm_trc, "redis-arm64", "/t/arm_net_rr", str(aport)], text=True).strip()
+    ls.close(); apt.join(timeout=1.0)  # Destroy peer server before replay!
+    a_rep1 = subprocess.check_output([ORBI, "run", "--rm", "-v", f"{td}:/t:ro", "--replay", arm_trc, "redis-arm64", "/t/arm_net_rr", str(aport)], text=True).strip()
+    a_rep2 = subprocess.check_output([ORBI, "run", "--rm", "-v", f"{td}:/t:ro", "--replay", arm_trc, "redis-arm64", "/t/arm_net_rr", str(aport)], text=True).strip()
+    print(f"  -> [arm64] Offline TCP+epoll client replay (peer destroyed): match={a_rec == a_rep1 == a_rep2} ({a_rec})")
+    assert a_rec == a_rep1 == a_rep2
+
 
 def test_3_trisilicon_cuda_mpsgraph(td: str):
     section("3. TRI-SILICON UNIFIED AI FABRIC: Drop-In Linux `libcuda.so.1` -> MPSGraph/Metal")

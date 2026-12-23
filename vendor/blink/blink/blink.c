@@ -154,6 +154,9 @@ static void PrintDiagnostics(struct Machine *m) {
 
 void TerminateSignal(struct Machine *m, int sig, int code) {
   unassert(!IsSignalIgnoredByDefault(sig));
+  int s7 = sig & 127;
+  bool is_crash = (s7 == 4 || s7 == 5 || s7 == 6 || s7 == 7 || s7 == 8 || s7 == 11 || s7 == 31);
+  OrbiRrRecordExit(is_crash ? -s7 : (-1000 - s7));
   OrbiRrFlush();
   ReapProcessFutexes(m->system->pid);
   if (IsSignalSerious(sig)) {
@@ -225,9 +228,12 @@ static int Exec(char *execfn, char *prog, char **argv, char **envp) {
   int i;
   sigset_t oldmask;
   struct Machine *m, *old;
-  if ((old = g_machine))
+  if ((old = g_machine)) {
     KillOtherThreads(old->system);
+    OrbiRrOnExecArgs(prog, argv);
+  }
   unassert((g_machine = m = NewMachine(NewSystem(XED_MACHINE_MODE_LONG), 0)));
+  OrbiRrBindTidSeq(m->orbi_tid_seq);
 #ifdef HAVE_JIT
   if (FLAG_nojit)
     DisableJit(&m->system->jit);
@@ -536,5 +542,38 @@ int main(int argc, char *argv[]) {
   OrbiLoadAotIfConfigured();
   OrbiEnterSandboxIfConfigured(FLAG_prefix);
   argv[optind_] = g_pathbuf;
-  return Exec(g_pathbuf, g_pathbuf, argv + optind_ + FLAG_zero, environ);
+  char **guest_envp = environ;
+  if (environ) {
+    size_t env_n = 0;
+    while (environ[env_n]) ++env_n;
+    guest_envp = (char **)calloc(env_n + 1, sizeof(char *));
+    if (guest_envp) {
+      size_t gi = 0;
+      for (size_t ei = 0; ei < env_n; ++ei) {
+        const char *kv = environ[ei];
+        if (strncmp(kv, "ORBI_SANDBOX=", 13) == 0 ||
+            strncmp(kv, "ORBI_PORT=", 10) == 0 ||
+            strncmp(kv, "ORBI_MEM_MB=", 12) == 0 ||
+            strncmp(kv, "ORBI_ALLOW_NET=", 15) == 0 ||
+            strncmp(kv, "ORBI_VOLUMES=", 13) == 0 ||
+            strncmp(kv, "ORBI_WORKDIR=", 13) == 0 ||
+            strncmp(kv, "ORBI_CHAOS=", 11) == 0 ||
+            strncmp(kv, "ORBI_GPU=", 9) == 0 ||
+            strncmp(kv, "ORBI_BROKER=", 12) == 0 ||
+            strncmp(kv, "ORBI_AOT_DYLIB=", 15) == 0 ||
+            strncmp(kv, "ORBI_TIME_WARP=", 15) == 0 ||
+            strncmp(kv, "ORBI_RECORD=", 12) == 0 ||
+            strncmp(kv, "ORBI_REPLAY=", 12) == 0 ||
+            strncmp(kv, "ORBI_WEAK_MEMORY=", 17) == 0 ||
+            strncmp(kv, "ORBI_WARP_SHM=", 14) == 0 ||
+            strncmp(kv, "ORBI_POD_SHM=", 13) == 0) {
+          continue;
+        }
+        guest_envp[gi++] = environ[ei];
+      }
+    } else {
+      guest_envp = environ;
+    }
+  }
+  return Exec(g_pathbuf, g_pathbuf, argv + optind_ + FLAG_zero, guest_envp);
 }

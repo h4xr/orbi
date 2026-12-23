@@ -916,6 +916,7 @@ struct HvfEpollSlot {
 
 struct HvfEpoll {
   bool in_use;
+  pid_t owner_pid;
   int kqfd;
   struct HvfEpollSlot fds[4096];
 };
@@ -925,8 +926,33 @@ static struct HvfEpoll g_hvf_epolls[32];
 static DIR *g_dir_cache[1024];
 
 static struct HvfEpoll *GetHvfEpollLocked(int kqfd) {
+  pid_t me = getpid();
   for (int i = 0; i < 32; ++i) {
-    if (g_hvf_epolls[i].in_use && g_hvf_epolls[i].kqfd == kqfd) return &g_hvf_epolls[i];
+    if (g_hvf_epolls[i].in_use && g_hvf_epolls[i].kqfd == kqfd) {
+      if (__builtin_expect(g_hvf_epolls[i].owner_pid != me, 0)) {
+        int nkq = kqueue();
+        if (nkq >= 0) {
+          if (nkq != kqfd) {
+            (void)dup2(nkq, kqfd);
+            close(nkq);
+          }
+          g_hvf_epolls[i].owner_pid = me;
+          struct timespec zts = {0, 0};
+          for (int fd = 0; fd < 4096; ++fd) {
+            if (!g_hvf_epolls[i].fds[fd].active) continue;
+            uint16_t extra = (g_hvf_epolls[i].fds[fd].events & 0x80000000u) ? EV_CLEAR : 0;
+            struct kevent chg[2];
+            int n = 0;
+            EV_SET(&chg[n++], (uintptr_t)fd, EVFILT_READ, EV_ADD | EV_ENABLE | extra, 0, 0, (void *)(intptr_t)fd);
+            if (g_hvf_epolls[i].fds[fd].events & 0x004) {
+              EV_SET(&chg[n++], (uintptr_t)fd, EVFILT_WRITE, EV_ADD | EV_ENABLE | extra, 0, 0, (void *)(intptr_t)fd);
+            }
+            for (int k = 0; k < n; ++k) (void)kevent(kqfd, &chg[k], 1, NULL, 0, &zts);
+          }
+        }
+      }
+      return &g_hvf_epolls[i];
+    }
   }
   return NULL;
 }
@@ -1313,8 +1339,47 @@ struct ForkSnapshotHdr {
   struct VolMount vols[16];
   int nvols;
   pid_t feeder_pid;
+  uint32_t rr_proc_key;
   uint64_t cloexec_bits[16];
+  int num_epolls;
+  struct {
+    int kqfd;
+    int num_ents;
+    struct {
+      int fd;
+      uint32_t events;
+      uint64_t data;
+    } ents[64];
+  } epolls[8];
 };
+
+static _Atomic int32_t g_hvf_vsock_p1[4096]; /* 0 = none, >0 = vsock_id + 1 */
+
+static inline int32_t GetHvfVsockId(int fd) {
+  if (fd < 0 || fd >= 4096) return -1;
+  return atomic_load(&g_hvf_vsock_p1[fd]) - 1;
+}
+
+static inline void SetHvfVsockId(int fd, int32_t vsid) {
+  if (fd >= 0 && fd < 4096) {
+    atomic_store(&g_hvf_vsock_p1[fd], vsid >= 0 ? (vsid + 1) : 0);
+  }
+}
+
+static int HvfAllocReplayFd(int want_fd, int32_t vsid, uint64_t fl) {
+  int nfd = open("/dev/null", O_RDWR);
+  if (nfd < 0) return -EIO;
+  if (want_fd >= 0 && want_fd < 4096 && nfd != want_fd) {
+    if (fcntl(want_fd, F_GETFD) < 0 && dup2(nfd, want_fd) >= 0) {
+      close(nfd);
+      nfd = want_fd;
+    }
+  }
+  if (fl & 0x800) fcntl(nfd, F_SETFL, O_NONBLOCK);
+  if (fl & 0x80000) fcntl(nfd, F_SETFD, FD_CLOEXEC);
+  SetHvfVsockId(nfd, vsid);
+  return nfd;
+}
 
 static int WriteFull(int fd, const void *buf, size_t len) {
   const uint8_t *p = (const uint8_t *)buf;
@@ -1366,6 +1431,7 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
     case 19: { /* eventfd2(initval, flags) */
       int pfds[2];
       if (pipe(pfds) < 0) return -XlatErrnoToLinux(errno);
+      pfds[1] = OrbiMoveToHighFd(pfds[1], 860);
       fcntl(pfds[0], F_SETFL, O_NONBLOCK);
       fcntl(pfds[1], F_SETFL, O_NONBLOCK);
       if (a0 > 0) { uint64_t v = a0; (void)write(pfds[1], &v, 8); }
@@ -1380,6 +1446,7 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
         if (!g_hvf_epolls[i].in_use) {
           memset(&g_hvf_epolls[i], 0, sizeof(g_hvf_epolls[i]));
           g_hvf_epolls[i].in_use = true;
+          g_hvf_epolls[i].owner_pid = getpid();
           g_hvf_epolls[i].kqfd = kq;
           break;
         }
@@ -1394,28 +1461,42 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       if (op == 1 || op == 3) {
         if (CopyFromGuest(&gev, a3, sizeof(gev)) < 0) return -EFAULT;
       }
+      bool is_vsock_replay = (__builtin_expect(g_orbi_rr_enabled, 0) && OrbiRrIsReplay() && GetHvfVsockId(fd) >= 0);
       pthread_mutex_lock(&g_ep_mu);
       struct HvfEpoll *ep = GetHvfEpollLocked(epfd);
-      if (!ep) { pthread_mutex_unlock(&g_ep_mu); return -EBADF; }
+      if (!ep) {
+        pthread_mutex_unlock(&g_ep_mu);
+        return -EBADF;
+      }
       struct kevent chg[2];
       int n = 0;
       struct timespec zts = {0, 0};
       uint16_t extra = (gev.events & 0x80000000u) ? EV_CLEAR : 0;
       if (op == 1 || op == 3) {
-        EV_SET(&chg[n++], (uintptr_t)fd, EVFILT_READ, EV_ADD | EV_ENABLE | extra, 0, 0, (void *)(intptr_t)fd);
-        if (gev.events & 0x004) {
-          EV_SET(&chg[n++], (uintptr_t)fd, EVFILT_WRITE, EV_ADD | EV_ENABLE | extra, 0, 0, (void *)(intptr_t)fd);
-        } else if (ep->fds[fd].active && (ep->fds[fd].events & 0x004)) {
-          EV_SET(&chg[n++], (uintptr_t)fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+        if (!is_vsock_replay) {
+          EV_SET(&chg[n++], (uintptr_t)fd, EVFILT_READ, EV_ADD | EV_ENABLE | extra, 0, 0, (void *)(intptr_t)fd);
+          if (gev.events & 0x004) {
+            EV_SET(&chg[n++], (uintptr_t)fd, EVFILT_WRITE, EV_ADD | EV_ENABLE | extra, 0, 0, (void *)(intptr_t)fd);
+          } else if (ep->fds[fd].active && (ep->fds[fd].events & 0x004)) {
+            EV_SET(&chg[n++], (uintptr_t)fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+          }
+          for (int k = 0; k < n; ++k) (void)kevent(epfd, &chg[k], 1, NULL, 0, &zts);
         }
-        for (int k = 0; k < n; ++k) (void)kevent(epfd, &chg[k], 1, NULL, 0, &zts);
         ep->fds[fd].active = true;
         ep->fds[fd].events = gev.events;
         ep->fds[fd].data = gev.data;
+        if (is_vsock_replay) {
+          struct kevent ukev[2];
+          EV_SET(&ukev[0], 0xfffffffeUL, EVFILT_USER, EV_ADD | EV_ONESHOT, 0, 0, (void *)(intptr_t)-1);
+          EV_SET(&ukev[1], 0xfffffffeUL, EVFILT_USER, 0, NOTE_TRIGGER, 0, (void *)(intptr_t)-1);
+          (void)kevent(epfd, ukev, 2, NULL, 0, &zts);
+        }
       } else if (op == 2) {
-        EV_SET(&chg[0], (uintptr_t)fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
-        EV_SET(&chg[1], (uintptr_t)fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
-        (void)kevent(epfd, chg, 2, NULL, 0, &zts);
+        if (!is_vsock_replay) {
+          EV_SET(&chg[0], (uintptr_t)fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+          EV_SET(&chg[1], (uintptr_t)fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+          (void)kevent(epfd, chg, 2, NULL, 0, &zts);
+        }
         ep->fds[fd].active = false;
       }
       pthread_mutex_unlock(&g_ep_mu);
@@ -1424,61 +1505,103 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
     case 22: { /* epoll_pwait(epfd, events, maxevents, timeout_ms, sigmask, sigsetsize) */
       int epfd = (int)a0, maxev = (int)a2, tms = (int)a3;
       if (maxev <= 0) return -EINVAL;
+      pthread_mutex_lock(&g_ep_mu);
+      bool valid_ep = (GetHvfEpollLocked(epfd) != NULL);
+      pthread_mutex_unlock(&g_ep_mu);
+      if (!valid_ep) return -EBADF;
       int cap = maxev > 128 ? 128 : maxev;
-      struct kevent kevs[256];
-      int n = 0;
-      if (__builtin_expect(g_orbi_warp_enabled, 0) && tms != 0) {
-        int64_t target_v = (tms > 0) ? (OrbiRrNowVirtMonoNs() + (int64_t)tms * 1000000LL) : 0;
-        OrbiRrEnterBlocking(target_v);
-        for (;;) {
-          struct timespec ts = {0, 1500000L}, *tsp = (tms < 0) ? NULL : &ts;
-          if (target_v > 0) {
-            int64_t rv = target_v - OrbiRrNowVirtMonoNs();
-            if (rv <= 0) { n = 0; break; }
-            if (rv < 1500000LL) ts.tv_nsec = (long)rv;
-          }
-          n = kevent(epfd, NULL, 0, kevs, cap * 2, tsp);
-          if (n != 0 || tms < 0) break;
-          if (OrbiRrIdleTick(target_v)) break;
-        }
-        OrbiRrLeaveBlocking();
-      } else {
-        struct timespec ts, *tsp = NULL;
-        if (tms >= 0) {
-          ts.tv_sec = tms / 1000;
-          ts.tv_nsec = (tms % 1000) * 1000000L;
-          tsp = &ts;
-        }
-        n = kevent(epfd, NULL, 0, kevs, cap * 2, tsp);
-      }
-      if (n < 0) return (errno == EINTR) ? -4 : -XlatErrnoToLinux(errno);
       struct EpollEventArm64 out[128];
       int out_fds[128];
       int cnt = 0;
-      pthread_mutex_lock(&g_ep_mu);
-      struct HvfEpoll *ep = GetHvfEpollLocked(epfd);
-      if (ep) {
-        for (int i = 0; i < n; ++i) {
-          int fd = (int)(intptr_t)kevs[i].udata;
-          if (fd < 0 || fd >= 4096 || !ep->fds[fd].active) continue;
-          uint32_t lev = 0;
-          if (kevs[i].filter == EVFILT_READ && (ep->fds[fd].events & 1)) lev |= 1;
-          if (kevs[i].filter == EVFILT_WRITE && (ep->fds[fd].events & 4)) lev |= 4;
-          if (kevs[i].flags & EV_EOF) lev |= 0x10 | ((ep->fds[fd].events & 0x2000) ? 0x2000 : 0);
-          if (!lev) continue;
-          int m_idx = -1;
-          for (int j = 0; j < cnt; ++j) if (out_fds[j] == fd) { m_idx = j; break; }
-          if (m_idx >= 0) out[m_idx].events |= lev;
-          else if (cnt < cap) {
-            out_fds[cnt] = fd;
-            out[cnt].events = lev;
-            out[cnt]._pad = 0;
-            out[cnt].data = ep->fds[fd].data;
-            ++cnt;
+      int waited_ms = 0;
+
+      for (;;) {
+        bool has_vsock = false;
+        if (__builtin_expect(g_orbi_rr_enabled, 0) && OrbiRrIsReplay()) {
+          pthread_mutex_lock(&g_ep_mu);
+          struct HvfEpoll *epv = GetHvfEpollLocked(epfd);
+          if (epv) {
+            for (int fd = 0; fd < 4096 && cnt < cap; ++fd) {
+              if (!epv->fds[fd].active) continue;
+              int32_t vsid = GetHvfVsockId(fd);
+              if (vsid < 0) continue;
+              has_vsock = true;
+              uint32_t lev = OrbiVsockPollEvents(vsid, epv->fds[fd].events);
+              if (!lev) continue;
+              out_fds[cnt] = fd;
+              out[cnt].events = lev;
+              out[cnt]._pad = 0;
+              out[cnt].data = epv->fds[fd].data;
+              ++cnt;
+            }
+          }
+          pthread_mutex_unlock(&g_ep_mu);
+          if (cnt > 0) {
+            CopyToGuest(a1, out, (size_t)cnt * sizeof(out[0]));
+            return cnt;
           }
         }
+
+        struct kevent kevs[256];
+        int n = 0;
+        if (has_vsock) {
+          if (!OrbiVsockAnyRemainingWork()) OrbiVsockCheckIdleExhausted();
+          struct timespec ts = {0, tms == 0 ? 0 : 1000000L};
+          n = kevent(epfd, NULL, 0, kevs, cap * 2, &ts);
+          waited_ms += 1;
+        } else if (__builtin_expect(g_orbi_warp_enabled, 0) && tms != 0) {
+          int64_t target_v = (tms > 0) ? (OrbiRrNowVirtMonoNs() + (int64_t)tms * 1000000LL) : 0;
+          OrbiRrEnterBlocking(target_v);
+          for (;;) {
+            struct timespec ts = {0, 1500000L}, *tsp = (tms < 0) ? NULL : &ts;
+            if (target_v > 0) {
+              int64_t rv = target_v - OrbiRrNowVirtMonoNs();
+              if (rv <= 0) { n = 0; break; }
+              if (rv < 1500000LL) ts.tv_nsec = (long)rv;
+            }
+            n = kevent(epfd, NULL, 0, kevs, cap * 2, tsp);
+            if (n != 0 || tms < 0) break;
+            if (OrbiRrIdleTick(target_v)) break;
+          }
+          OrbiRrLeaveBlocking();
+        } else {
+          struct timespec ts, *tsp = NULL;
+          if (tms >= 0) {
+            ts.tv_sec = tms / 1000;
+            ts.tv_nsec = (tms % 1000) * 1000000L;
+            tsp = &ts;
+          }
+          n = kevent(epfd, NULL, 0, kevs, cap * 2, tsp);
+        }
+        if (n < 0) {
+          return -((errno == EINTR) ? 4 : XlatErrnoToLinux(errno));
+        }
+        pthread_mutex_lock(&g_ep_mu);
+        struct HvfEpoll *ep = GetHvfEpollLocked(epfd);
+        if (ep) {
+          for (int i = 0; i < n; ++i) {
+            int fd = (int)(intptr_t)kevs[i].udata;
+            if (fd < 0 || fd >= 4096 || !ep->fds[fd].active) continue;
+            uint32_t lev = 0;
+            if (kevs[i].filter == EVFILT_READ && (ep->fds[fd].events & 1)) lev |= 1;
+            if (kevs[i].filter == EVFILT_WRITE && (ep->fds[fd].events & 4)) lev |= 4;
+            if (kevs[i].flags & EV_EOF) lev |= 0x10 | ((ep->fds[fd].events & 0x2000) ? 0x2000 : 0);
+            if (!lev) continue;
+            int m_idx = -1;
+            for (int j = 0; j < cnt; ++j) if (out_fds[j] == fd) { m_idx = j; break; }
+            if (m_idx >= 0) out[m_idx].events |= lev;
+            else if (cnt < cap) {
+              out_fds[cnt] = fd;
+              out[cnt].events = lev;
+              out[cnt]._pad = 0;
+              out[cnt].data = ep->fds[fd].data;
+              ++cnt;
+            }
+          }
+        }
+        pthread_mutex_unlock(&g_ep_mu);
+        if (cnt > 0 || !has_vsock || tms == 0 || (tms > 0 && waited_ms >= tms)) break;
       }
-      pthread_mutex_unlock(&g_ep_mu);
       if (cnt > 0) CopyToGuest(a1, out, (size_t)cnt * sizeof(out[0]));
       return cnt;
     }
@@ -1895,8 +2018,10 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
         }
       }
       pthread_mutex_unlock(&g_ino_mu);
+      SetHvfVsockId((int)a0, -1);
       HvfEpollOnClose((int)a0);
-      return close((int)a0) < 0 ? -XlatErrnoToLinux(errno) : 0;
+      int crc = close((int)a0);
+      return crc < 0 ? -XlatErrnoToLinux(errno) : 0;
     }
     case 59: { /* pipe2 */
       int pfds[2];
@@ -1963,29 +2088,48 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
         CopyToGuest(a1, evbuf, 16);
         return 16;
       }
-      if ((a1 & 0xfffULL) + a2 <= 4096) {
-        uint8_t *hp = GuestVaToHost(a1);
-        if (!hp) return -EFAULT;
-        ssize_t n = read((int)a0, hp, (size_t)a2);
-        return n < 0 ? -XlatErrnoToLinux(errno) : n;
+      int32_t rvsid = __builtin_expect(g_orbi_rr_enabled, 0) ? GetHvfVsockId((int)a0) : -1;
+      if (rvsid >= 0 && OrbiRrIsReplay()) {
+        int32_t rerr = 0;
+        const uint8_t *aux = NULL;
+        uint32_t alen = 0;
+        int64_t rret = OrbiVsockReplay(rvsid, ORBI_IO_RECV, NULL, &rerr, &aux, &alen);
+        if (rret < 0) return -rerr;
+        if (rret > 0 && aux && alen > 0) {
+          size_t doff = (alen >= sizeof(struct sockaddr_storage) && (size_t)rret + sizeof(struct sockaddr_storage) == alen)
+                            ? sizeof(struct sockaddr_storage)
+                            : 0U;
+          size_t avail = alen > doff ? (alen - doff) : 0U;
+          size_t cn = (size_t)rret < a2 ? (size_t)rret : (size_t)a2;
+          if (cn > avail) cn = avail;
+          if (cn > 0) CopyToGuest(a1, aux + doff, cn);
+        }
+        return rret;
       }
       void *tmp = malloc((size_t)a2);
       ssize_t n = read((int)a0, tmp, (size_t)a2);
+      if (rvsid >= 0 && OrbiRrIsRecord()) {
+        OrbiVsockRecord(rvsid, ORBI_IO_RECV, 0, n, n < 0 ? XlatErrnoToLinux(errno) : 0,
+                        n > 0 ? tmp : NULL, n > 0 ? (uint32_t)n : 0U);
+      }
       if (n > 0) CopyToGuest(a1, tmp, (size_t)n);
       free(tmp);
       return n < 0 ? -XlatErrnoToLinux(errno) : n;
     }
     case 64: { /* write — direct zero-copy from Unified Memory when within single 4KB page! */
       if (a2 == 0) return 0;
-      if ((a1 & 0xfffULL) + a2 <= 4096) {
-        uint8_t *hp = GuestVaToHost(a1);
-        if (!hp) return -EFAULT;
-        ssize_t n = write((int)a0, hp, (size_t)a2);
-        return n < 0 ? -XlatErrnoToLinux(errno) : n;
+      int32_t wvsid = __builtin_expect(g_orbi_rr_enabled, 0) ? GetHvfVsockId((int)a0) : -1;
+      if (wvsid >= 0 && OrbiRrIsReplay()) {
+        int32_t rerr = 0, req_l = (int32_t)(a2 < 0x7fffffffULL ? a2 : 0x7fffffffULL);
+        int64_t rret = OrbiVsockReplay(wvsid, ORBI_IO_SEND, &req_l, &rerr, NULL, NULL);
+        return rret < 0 ? -rerr : rret;
       }
       void *tmp = malloc((size_t)a2);
       if (CopyFromGuest(tmp, a1, (size_t)a2) < 0) { free(tmp); return -EFAULT; }
       ssize_t n = write((int)a0, tmp, (size_t)a2);
+      if (wvsid >= 0 && OrbiRrIsRecord()) {
+        OrbiVsockRecord(wvsid, ORBI_IO_SEND, 0, n, n < 0 ? XlatErrnoToLinux(errno) : 0, NULL, 0);
+      }
       free(tmp);
       return n < 0 ? -XlatErrnoToLinux(errno) : n;
     }
@@ -2041,6 +2185,30 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
         tv.tv_usec = (suseconds_t)(ts[1] / 1000LL);
         tvp = &tv;
       }
+      if (__builtin_expect(g_orbi_rr_enabled, 0) && OrbiRrIsReplay()) {
+        fd_set r_out, w_out;
+        FD_ZERO(&r_out); FD_ZERO(&w_out);
+        int vrc = 0;
+        bool any_vs = false;
+        for (int fd_i = 0; fd_i < nfds; ++fd_i) {
+          bool wr = a1 && FD_ISSET(fd_i, &rfds);
+          bool ww = a2 && FD_ISSET(fd_i, &wfds);
+          if (!wr && !ww) continue;
+          int32_t vsid = GetHvfVsockId(fd_i);
+          if (vsid < 0) continue;
+          any_vs = true;
+          uint32_t rev_ep = OrbiVsockPollEvents(vsid, (wr ? 0x001U : 0U) | (ww ? 0x004U : 0U));
+          if (wr && (rev_ep & (0x001U | 0x008U | 0x010U))) { FD_SET(fd_i, &r_out); ++vrc; }
+          if (ww && (rev_ep & (0x004U | 0x008U))) { FD_SET(fd_i, &w_out); ++vrc; }
+        }
+        if (any_vs) {
+          FD_ZERO(&efds);
+          if (a1 && bytes) CopyToGuest(a1, &r_out, bytes);
+          if (a2 && bytes) CopyToGuest(a2, &w_out, bytes);
+          if (a3 && bytes) CopyToGuest(a3, &efds, bytes);
+          return vrc;
+        }
+      }
       int r = 0;
       if (__builtin_expect(g_orbi_warp_enabled, 0) && (!a4 || orig_ns > 0)) {
         int64_t target_v = a4 ? (OrbiRrNowVirtMonoNs() + orig_ns) : 0;
@@ -2079,6 +2247,30 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
         }
         wait_ms = (int)(orig_ns / 1000000LL);
         if (wait_ms == 0 && orig_ns > 0) wait_ms = 1;
+      }
+      if (__builtin_expect(g_orbi_rr_enabled, 0) && OrbiRrIsReplay()) {
+        int vrc = 0;
+        bool any_vs = false;
+        for (nfds_t i = 0; i < nfds; ++i) {
+          int32_t vsid = GetHvfVsockId(pfds[i].fd);
+          if (vsid < 0) continue;
+          any_vs = true;
+          uint32_t want_ep = ((pfds[i].events & (POLLIN | 0x0040)) ? 0x001U : 0U) |
+                             ((pfds[i].events & (POLLOUT | 0x0100)) ? 0x004U : 0U);
+          uint32_t rev_ep = OrbiVsockPollEvents(vsid, want_ep);
+          short out_ev = 0;
+          if (rev_ep & 0x001U) out_ev |= POLLIN;
+          if (rev_ep & 0x004U) out_ev |= POLLOUT;
+          if (rev_ep & 0x008U) out_ev |= POLLERR;
+          if (rev_ep & 0x010U) out_ev |= POLLHUP;
+          pfds[i].revents = out_ev;
+          if (out_ev) ++vrc;
+        }
+        if (any_vs) {
+          CopyToGuest(a0, pfds, nfds * sizeof(struct pollfd));
+          free(pfds);
+          return vrc;
+        }
       }
       int r = 0;
       if (__builtin_expect(g_orbi_warp_enabled, 0) && wait_ms != 0) {
@@ -2163,6 +2355,7 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
         }
       }
       if (targ->tid == getpid()) {
+        OrbiRrRecordExit((int)a0);
         ShutdownHvfProcess(vcpu, true);
         _Exit((int)a0);
       }
@@ -2171,6 +2364,7 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       pthread_exit(NULL);
     }
     case 94: /* exit_group */
+      OrbiRrRecordExit((int)a0);
       ShutdownHvfProcess(vcpu, true);
       _Exit((int)a0);
     case 96: /* set_tid_address */
@@ -2180,7 +2374,7 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       uint32_t *hp = (uint32_t *)GuestVaToHost(a0);
       if (!hp) return -EFAULT;
       if (__builtin_expect(g_orbi_sched_rr_enabled, 0)) {
-        OrbiRrSchedBegin();
+        OrbiRrSchedBeginAddr(hp);
         OrbiRrSchedEnd();
       }
       int op = (int)(a1 & ~128);
@@ -2448,67 +2642,181 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
     }
     case 197: return 0; /* shmdt */
     case 198: { /* socket */
+      if (__builtin_expect(g_orbi_rr_enabled, 0) && OrbiRrIsReplay()) {
+        int32_t vsid = -1, rerr = 0;
+        int64_t rret = OrbiVsockReplay(-1, ORBI_IO_SOCKET, &vsid, &rerr, NULL, NULL);
+        return rret < 0 ? -rerr : HvfAllocReplayFd((int)rret, vsid, a1);
+      }
       if (a0 == 16 /* AF_NETLINK */) {
         int pf[2];
         if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pf) < 0) return -EAFNOSUPPORT;
         close(pf[1]);
+        int32_t vsid = OrbiRrIsRecord() ? OrbiVsockAllocId() : -1;
+        SetHvfVsockId(pf[0], vsid);
+        if (OrbiRrIsRecord()) OrbiVsockRecord(vsid, ORBI_IO_SOCKET, vsid, pf[0], 0, NULL, 0);
         return pf[0];
       }
       int dom = (a0 == 1) ? AF_UNIX : (a0 == 2 ? AF_INET : (a0 == 10 ? AF_INET6 : -1));
       if (dom < 0) return -EAFNOSUPPORT;
       int type = (int)(a1 & 0xf);
       int s = socket(dom, type, (int)a2);
-      if (s < 0) return -XlatErrnoToLinux(errno);
+      if (s < 0) {
+        int le = XlatErrnoToLinux(errno);
+        if (OrbiRrIsRecord()) OrbiVsockRecord(-1, ORBI_IO_SOCKET, -1, -1, le, NULL, 0);
+        return -le;
+      }
       if (a1 & 0x800) fcntl(s, F_SETFL, O_NONBLOCK);
       if (a1 & 0x80000) fcntl(s, F_SETFD, FD_CLOEXEC);
+      int32_t vsid = OrbiRrIsRecord() ? OrbiVsockAllocId() : -1;
+      SetHvfVsockId(s, vsid);
+      if (OrbiRrIsRecord()) OrbiVsockRecord(vsid, ORBI_IO_SOCKET, vsid, s, 0, NULL, 0);
       return s;
     }
     case 199: { /* socketpair */
+      if (__builtin_expect(g_orbi_rr_enabled, 0) && OrbiRrIsReplay()) {
+        int32_t vs1 = -1, rerr = 0;
+        const uint8_t *aux = NULL;
+        uint32_t alen = 0;
+        int64_t rret = OrbiVsockReplay(-1, ORBI_IO_SOCKETPAIR, &vs1, &rerr, &aux, &alen);
+        if (rret < 0 || alen < 12 || !aux) return -rerr;
+        int sv[2];
+        int32_t vs0 = 0;
+        memcpy(sv, aux, 8);
+        memcpy(&vs0, aux + 8, 4);
+        sv[0] = HvfAllocReplayFd(sv[0], vs0, a1);
+        sv[1] = HvfAllocReplayFd(sv[1], vs1, a1);
+        CopyToGuest(a3, sv, 8);
+        return 0;
+      }
       int sv[2];
-      if (socketpair(AF_UNIX, (int)(a1 & 0xf), 0, sv) < 0) return -XlatErrnoToLinux(errno);
+      if (socketpair(AF_UNIX, (int)(a1 & 0xf), 0, sv) < 0) {
+        int le = XlatErrnoToLinux(errno);
+        if (OrbiRrIsRecord()) OrbiVsockRecord(-1, ORBI_IO_SOCKETPAIR, -1, -1, le, NULL, 0);
+        return -le;
+      }
       if (a1 & 0x800) { fcntl(sv[0], F_SETFL, O_NONBLOCK); fcntl(sv[1], F_SETFL, O_NONBLOCK); }
       if (a1 & 0x80000) { fcntl(sv[0], F_SETFD, FD_CLOEXEC); fcntl(sv[1], F_SETFD, FD_CLOEXEC); }
+      int32_t vs0 = OrbiRrIsRecord() ? OrbiVsockAllocId() : -1;
+      int32_t vs1 = OrbiRrIsRecord() ? OrbiVsockAllocId() : -1;
+      SetHvfVsockId(sv[0], vs0);
+      SetHvfVsockId(sv[1], vs1);
+      if (OrbiRrIsRecord()) {
+        uint8_t sp_aux[12];
+        memcpy(sp_aux, sv, 8);
+        memcpy(sp_aux + 8, &vs0, 4);
+        OrbiVsockRecord(vs0, ORBI_IO_SOCKETPAIR, vs1, 0, 0, sp_aux, 12);
+      }
       CopyToGuest(a3, sv, 8);
       return 0;
     }
     case 200: { /* bind */
+      int32_t vsid = __builtin_expect(g_orbi_rr_enabled, 0) ? GetHvfVsockId((int)a0) : -1;
+      if (vsid >= 0 && OrbiRrIsReplay()) {
+        int32_t rerr = 0;
+        int64_t rret = OrbiVsockReplay(vsid, ORBI_IO_BIND, NULL, &rerr, NULL, NULL);
+        return rret < 0 ? -rerr : 0;
+      }
       struct sockaddr_storage hss; socklen_t hlen = 0;
       int rc = GuestToHostSockaddr(a1, (socklen_t)a2, &hss, &hlen);
       if (rc < 0) return rc;
-      return bind((int)a0, (struct sockaddr *)&hss, hlen) < 0 ? -XlatErrnoToLinux(errno) : 0;
+      int brc = bind((int)a0, (struct sockaddr *)&hss, hlen) < 0 ? -XlatErrnoToLinux(errno) : 0;
+      if (vsid >= 0 && OrbiRrIsRecord()) OrbiVsockRecord(vsid, ORBI_IO_BIND, 0, brc < 0 ? -1 : 0, brc < 0 ? -brc : 0, NULL, 0);
+      return brc;
     }
-    case 201: return listen((int)a0, (int)a1) < 0 ? -XlatErrnoToLinux(errno) : 0;
+    case 201: {
+      int32_t vsid = __builtin_expect(g_orbi_rr_enabled, 0) ? GetHvfVsockId((int)a0) : -1;
+      if (vsid >= 0 && OrbiRrIsReplay()) {
+        int32_t rerr = 0;
+        int64_t rret = OrbiVsockReplay(vsid, ORBI_IO_LISTEN, NULL, &rerr, NULL, NULL);
+        return rret < 0 ? -rerr : 0;
+      }
+      int lrc = listen((int)a0, (int)a1) < 0 ? -XlatErrnoToLinux(errno) : 0;
+      if (vsid >= 0 && OrbiRrIsRecord()) OrbiVsockRecord(vsid, ORBI_IO_LISTEN, 0, lrc < 0 ? -1 : 0, lrc < 0 ? -lrc : 0, NULL, 0);
+      return lrc;
+    }
     case 202:
     case 242: { /* accept / accept4 */
+      uint64_t fl = (nr == 242) ? a3 : 0;
+      int32_t lvsid = __builtin_expect(g_orbi_rr_enabled, 0) ? GetHvfVsockId((int)a0) : -1;
+      if (lvsid >= 0 && OrbiRrIsReplay()) {
+        int32_t cvsid = -1, rerr = 0;
+        const uint8_t *aux = NULL;
+        uint32_t alen = 0;
+        int64_t rret = OrbiVsockReplay(lvsid, ORBI_IO_ACCEPT, &cvsid, &rerr, &aux, &alen);
+        if (rret < 0) return -rerr;
+        int cfd = HvfAllocReplayFd((int)rret, cvsid, fl);
+        if (alen >= sizeof(struct sockaddr_storage) && aux && a1) {
+          struct sockaddr_storage hss = {0};
+          memcpy(&hss, aux, sizeof(hss));
+          HostToGuestSockaddr(&hss, a1, a2);
+        }
+        return cfd;
+      }
       struct sockaddr_storage hss = {0};
       socklen_t hlen = sizeof(hss);
       int s = accept((int)a0, (struct sockaddr *)&hss, &hlen);
-      if (s < 0) return -XlatErrnoToLinux(errno);
-      uint64_t fl = (nr == 242) ? a3 : 0;
+      if (s < 0) {
+        int le = XlatErrnoToLinux(errno);
+        if (lvsid >= 0 && OrbiRrIsRecord()) OrbiVsockRecord(lvsid, ORBI_IO_ACCEPT, -1, -1, le, NULL, 0);
+        return -le;
+      }
       if (fl & 0x800) fcntl(s, F_SETFL, O_NONBLOCK);
       if (fl & 0x80000) fcntl(s, F_SETFD, FD_CLOEXEC);
+      int32_t cvsid = (lvsid >= 0 && OrbiRrIsRecord()) ? OrbiVsockAllocId() : -1;
+      SetHvfVsockId(s, cvsid);
+      if (lvsid >= 0 && OrbiRrIsRecord()) OrbiVsockRecord(lvsid, ORBI_IO_ACCEPT, cvsid, s, 0, &hss, sizeof(hss));
       HostToGuestSockaddr(&hss, a1, a2);
       return s;
     }
     case 203: { /* connect */
+      int32_t vsid = __builtin_expect(g_orbi_rr_enabled, 0) ? GetHvfVsockId((int)a0) : -1;
+      if (vsid >= 0 && OrbiRrIsReplay()) {
+        int32_t rerr = 0;
+        int64_t rret = OrbiVsockReplay(vsid, ORBI_IO_CONNECT, NULL, &rerr, NULL, NULL);
+        return rret < 0 ? -rerr : 0;
+      }
       struct sockaddr_storage hss; socklen_t hlen = 0;
       int rc = GuestToHostSockaddr(a1, (socklen_t)a2, &hss, &hlen);
       if (rc < 0) return rc;
-      return connect((int)a0, (struct sockaddr *)&hss, hlen) < 0 ? -XlatErrnoToLinux(errno) : 0;
+      int crc = connect((int)a0, (struct sockaddr *)&hss, hlen) < 0 ? -XlatErrnoToLinux(errno) : 0;
+      if (vsid >= 0 && OrbiRrIsRecord()) OrbiVsockRecord(vsid, ORBI_IO_CONNECT, 0, crc < 0 ? -1 : 0, crc < 0 ? -crc : 0, NULL, 0);
+      return crc;
     }
-    case 204: { /* getsockname */
+    case 204:
+    case 205: { /* getsockname / getpeername */
+      int32_t vsid = __builtin_expect(g_orbi_rr_enabled, 0) ? GetHvfVsockId((int)a0) : -1;
+      if (vsid >= 0 && OrbiRrIsReplay()) {
+        int32_t rerr = 0;
+        const uint8_t *aux = NULL;
+        uint32_t alen = 0;
+        int64_t rret = OrbiVsockReplay(vsid, ORBI_IO_SOCKNAME, NULL, &rerr, &aux, &alen);
+        if (rret < 0) return -rerr;
+        if (alen >= sizeof(struct sockaddr_storage) && aux) {
+          struct sockaddr_storage hss = {0};
+          memcpy(&hss, aux, sizeof(hss));
+          HostToGuestSockaddr(&hss, a1, a2);
+        }
+        return 0;
+      }
       struct sockaddr_storage hss = {0}; socklen_t hlen = sizeof(hss);
-      if (getsockname((int)a0, (struct sockaddr *)&hss, &hlen) < 0) return -XlatErrnoToLinux(errno);
-      HostToGuestSockaddr(&hss, a1, a2);
-      return 0;
-    }
-    case 205: { /* getpeername */
-      struct sockaddr_storage hss = {0}; socklen_t hlen = sizeof(hss);
-      if (getpeername((int)a0, (struct sockaddr *)&hss, &hlen) < 0) return -XlatErrnoToLinux(errno);
+      int grc = (nr == 204 ? getsockname((int)a0, (struct sockaddr *)&hss, &hlen)
+                           : getpeername((int)a0, (struct sockaddr *)&hss, &hlen));
+      if (grc < 0) {
+        int le = XlatErrnoToLinux(errno);
+        if (vsid >= 0 && OrbiRrIsRecord()) OrbiVsockRecord(vsid, ORBI_IO_SOCKNAME, 0, -1, le, NULL, 0);
+        return -le;
+      }
+      if (vsid >= 0 && OrbiRrIsRecord()) OrbiVsockRecord(vsid, ORBI_IO_SOCKNAME, 0, 0, 0, &hss, sizeof(hss));
       HostToGuestSockaddr(&hss, a1, a2);
       return 0;
     }
     case 206: { /* sendto */
+      int32_t vsid = __builtin_expect(g_orbi_rr_enabled, 0) ? GetHvfVsockId((int)a0) : -1;
+      if (vsid >= 0 && OrbiRrIsReplay()) {
+        int32_t rerr = 0, req_l = (int32_t)(a2 < 0x7fffffffULL ? a2 : 0x7fffffffULL);
+        int64_t rret = OrbiVsockReplay(vsid, ORBI_IO_SEND, &req_l, &rerr, NULL, NULL);
+        return rret < 0 ? -rerr : rret;
+      }
       void *tmp = malloc(a2 ? (size_t)a2 : 1);
       if (a2 && CopyFromGuest(tmp, a1, (size_t)a2) < 0) { free(tmp); return -EFAULT; }
       ssize_t n;
@@ -2520,48 +2828,114 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       } else {
         n = send((int)a0, tmp, (size_t)a2, (a3 & 0x40) ? MSG_DONTWAIT : 0);
       }
+      if (vsid >= 0 && OrbiRrIsRecord()) OrbiVsockRecord(vsid, ORBI_IO_SEND, 0, n, n < 0 ? XlatErrnoToLinux(errno) : 0, NULL, 0);
       free(tmp);
       return n < 0 ? -XlatErrnoToLinux(errno) : n;
     }
     case 207: { /* recvfrom */
-      void *tmp = malloc(a2 ? (size_t)a2 : 1);
+      int32_t vsid = __builtin_expect(g_orbi_rr_enabled, 0) ? GetHvfVsockId((int)a0) : -1;
+      if (vsid >= 0 && OrbiRrIsReplay()) {
+        int32_t rerr = 0;
+        const uint8_t *aux = NULL;
+        uint32_t alen = 0;
+        int64_t rret = OrbiVsockReplay(vsid, ORBI_IO_RECV, NULL, &rerr, &aux, &alen);
+        if (rret < 0) return -rerr;
+        if (rret >= 0 && aux) {
+          if (alen >= sizeof(struct sockaddr_storage) && (size_t)rret + sizeof(struct sockaddr_storage) == alen) {
+            if (a4) {
+              struct sockaddr_storage hss = {0};
+              memcpy(&hss, aux, sizeof(hss));
+              HostToGuestSockaddr(&hss, a4, a5);
+            }
+            size_t doff = sizeof(struct sockaddr_storage);
+            if (rret > 0 && alen > doff) {
+              size_t cn = (size_t)rret < (alen - doff) ? (size_t)rret : (alen - doff);
+              CopyToGuest(a1, aux + doff, cn);
+            }
+          } else if (rret > 0 && alen > 0) {
+            size_t cn = (size_t)rret < alen ? (size_t)rret : alen;
+            CopyToGuest(a1, aux, cn);
+          }
+        }
+        return rret;
+      }
       struct sockaddr_storage hss = {0}; socklen_t hlen = sizeof(hss);
-      ssize_t n = recvfrom((int)a0, tmp, (size_t)a2, (a3 & 0x40) ? MSG_DONTWAIT : 0,
+      size_t tot_b = sizeof(hss) + (size_t)a2;
+      uint8_t *abuf = calloc(1, tot_b ? tot_b : 1);
+      ssize_t n = recvfrom((int)a0, abuf + sizeof(hss), (size_t)a2, (a3 & 0x40) ? MSG_DONTWAIT : 0,
                            a4 ? (struct sockaddr *)&hss : NULL, a4 ? &hlen : NULL);
-      if (n > 0) CopyToGuest(a1, tmp, (size_t)n);
+      if (n >= 0) memcpy(abuf, &hss, sizeof(hss));
+      if (vsid >= 0 && OrbiRrIsRecord()) {
+        OrbiVsockRecord(vsid, ORBI_IO_RECV, 0, n, n < 0 ? XlatErrnoToLinux(errno) : 0,
+                        n >= 0 ? abuf : NULL, n >= 0 ? (uint32_t)(sizeof(hss) + (size_t)n) : 0U);
+      }
+      if (n > 0) CopyToGuest(a1, abuf + sizeof(hss), (size_t)n);
       if (n >= 0 && a4) HostToGuestSockaddr(&hss, a4, a5);
-      free(tmp);
+      free(abuf);
       return n < 0 ? -XlatErrnoToLinux(errno) : n;
     }
     case 208: { /* setsockopt */
+      int32_t vsid = __builtin_expect(g_orbi_rr_enabled, 0) ? GetHvfVsockId((int)a0) : -1;
+      if (vsid >= 0 && OrbiRrIsReplay()) {
+        int32_t rerr = 0;
+        int64_t rret = OrbiVsockReplay(vsid, ORBI_IO_SETSOCKOPT, NULL, &rerr, NULL, NULL);
+        return rret < 0 ? -rerr : 0;
+      }
       int val = 0;
       if (a4 >= 4) CopyFromGuest(&val, a3, 4);
       if (a1 == 1 /* SOL_SOCKET */) {
         int hopt = (a2 == 2) ? SO_REUSEADDR : (a2 == 15 ? SO_REUSEPORT : (a2 == 9 ? SO_KEEPALIVE : -1));
         if (hopt > 0) setsockopt((int)a0, SOL_SOCKET, hopt, &val, 4);
-        return 0;
       } else if (a1 == 6 /* IPPROTO_TCP */) {
         if (a2 == 1) setsockopt((int)a0, IPPROTO_TCP, TCP_NODELAY, &val, 4);
-        return 0;
       }
+      if (vsid >= 0 && OrbiRrIsRecord()) OrbiVsockRecord(vsid, ORBI_IO_SETSOCKOPT, 0, 0, 0, NULL, 0);
       return 0;
     }
     case 209: { /* getsockopt */
+      int32_t vsid = __builtin_expect(g_orbi_rr_enabled, 0) ? GetHvfVsockId((int)a0) : -1;
+      if (vsid >= 0 && OrbiRrIsReplay()) {
+        int32_t rerr = 0;
+        const uint8_t *aux = NULL;
+        uint32_t alen = 0;
+        int64_t rret = OrbiVsockReplay(vsid, ORBI_IO_GETSOCKOPT, NULL, &rerr, &aux, &alen);
+        if (rret < 0) return -rerr;
+        if (a3 && alen >= 4 && aux) CopyToGuest(a3, aux, 4);
+        if (a4) { uint32_t four = 4; CopyToGuest(a4, &four, 4); }
+        return 0;
+      }
       int val = 0; socklen_t vlen = 4;
       if (a1 == 1 && a2 == 4 /* SO_ERROR */) {
         getsockopt((int)a0, SOL_SOCKET, SO_ERROR, &val, &vlen);
         val = XlatErrnoToLinux(val);
       }
+      if (vsid >= 0 && OrbiRrIsRecord()) OrbiVsockRecord(vsid, ORBI_IO_GETSOCKOPT, 0, 0, 0, &val, 4);
       if (a3) CopyToGuest(a3, &val, 4);
       if (a4) { uint32_t four = 4; CopyToGuest(a4, &four, 4); }
       return 0;
     }
-    case 210: return shutdown((int)a0, (int)a1) < 0 ? -XlatErrnoToLinux(errno) : 0;
+    case 210: {
+      int32_t vsid = __builtin_expect(g_orbi_rr_enabled, 0) ? GetHvfVsockId((int)a0) : -1;
+      if (vsid >= 0 && OrbiRrIsReplay()) {
+        int32_t rerr = 0;
+        int64_t rret = OrbiVsockReplay(vsid, ORBI_IO_SHUTDOWN, NULL, &rerr, NULL, NULL);
+        return rret < 0 ? -rerr : 0;
+      }
+      int src = shutdown((int)a0, (int)a1) < 0 ? -XlatErrnoToLinux(errno) : 0;
+      if (vsid >= 0 && OrbiRrIsRecord()) OrbiVsockRecord(vsid, ORBI_IO_SHUTDOWN, 0, src < 0 ? -1 : 0, src < 0 ? -src : 0, NULL, 0);
+      return src;
+    }
     case 211: { /* sendmsg(fd, msg, flags) */
-      /* Linux AArch64 struct msghdr: msg_name(0), msg_namelen(8), msg_iov(16), msg_iovlen(24), msg_control(32), msg_controllen(40) */
       uint64_t mh[7] = {0};
       if (CopyFromGuest(mh, a1, 56) < 0) return -EFAULT;
+      int32_t vsid = __builtin_expect(g_orbi_rr_enabled, 0) ? GetHvfVsockId((int)a0) : -1;
+      if (vsid >= 0 && OrbiRrIsReplay()) {
+        int32_t rerr = 0, req_l = 0;
+        int64_t rret = OrbiVsockReplay(vsid, ORBI_IO_SEND, &req_l, &rerr, NULL, NULL);
+        return rret < 0 ? -rerr : rret;
+      }
       ssize_t tot = 0;
+      int last_err = 0;
       for (size_t i = 0; i < mh[3] && i < 64; ++i) {
         uint64_t gi[2] = {0};
         CopyFromGuest(gi, mh[2] + i * 16, 16);
@@ -2569,29 +2943,61 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
         void *tmp = malloc((size_t)gi[1]);
         CopyFromGuest(tmp, gi[0], (size_t)gi[1]);
         ssize_t n = send((int)a0, tmp, (size_t)gi[1], (a2 & 0x40) ? MSG_DONTWAIT : 0);
+        if (n < 0) last_err = XlatErrnoToLinux(errno);
         free(tmp);
-        if (n < 0) return tot > 0 ? tot : -XlatErrnoToLinux(errno);
+        if (n < 0) { if (tot == 0) tot = -1; break; }
         tot += n;
       }
-      return tot;
+      if (vsid >= 0 && OrbiRrIsRecord()) OrbiVsockRecord(vsid, ORBI_IO_SEND, 0, tot, tot < 0 ? last_err : 0, NULL, 0);
+      return tot < 0 ? -last_err : tot;
     }
     case 212: { /* recvmsg(fd, msg, flags) */
       uint64_t mh[7] = {0};
       if (CopyFromGuest(mh, a1, 56) < 0) return -EFAULT;
+      int32_t vsid = __builtin_expect(g_orbi_rr_enabled, 0) ? GetHvfVsockId((int)a0) : -1;
+      if (vsid >= 0 && OrbiRrIsReplay()) {
+        int32_t rerr = 0;
+        const uint8_t *aux = NULL;
+        uint32_t alen = 0;
+        int64_t rret = OrbiVsockReplay(vsid, ORBI_IO_RECVMSG, NULL, &rerr, &aux, &alen);
+        if (rret < 0) return -rerr;
+        size_t rem = (size_t)rret < alen ? (size_t)rret : alen;
+        size_t off = 0;
+        for (size_t i = 0; i < mh[3] && i < 64 && off < rem; ++i) {
+          uint64_t gi[2] = {0};
+          CopyFromGuest(gi, mh[2] + i * 16, 16);
+          size_t ch = (rem - off) < gi[1] ? (rem - off) : (size_t)gi[1];
+          if (ch > 0) CopyToGuest(gi[0], aux + off, ch);
+          off += ch;
+        }
+        return rret;
+      }
+      size_t max_tot = 0;
+      for (size_t i = 0; i < mh[3] && i < 64; ++i) {
+        uint64_t gi[2] = {0};
+        CopyFromGuest(gi, mh[2] + i * 16, 16);
+        max_tot += (size_t)gi[1];
+      }
+      uint8_t *flat = malloc(max_tot ? max_tot : 1);
       ssize_t tot = 0;
+      int last_err = 0;
       for (size_t i = 0; i < mh[3] && i < 64; ++i) {
         uint64_t gi[2] = {0};
         CopyFromGuest(gi, mh[2] + i * 16, 16);
         if (!gi[1]) continue;
-        void *tmp = malloc((size_t)gi[1]);
-        ssize_t n = recv((int)a0, tmp, (size_t)gi[1], (a2 & 0x40) ? MSG_DONTWAIT : 0);
-        if (n > 0) CopyToGuest(gi[0], tmp, (size_t)n);
-        free(tmp);
-        if (n < 0) return tot > 0 ? tot : -XlatErrnoToLinux(errno);
+        ssize_t n = recv((int)a0, flat + tot, (size_t)gi[1], (a2 & 0x40) ? MSG_DONTWAIT : 0);
+        if (n < 0) last_err = XlatErrnoToLinux(errno);
+        if (n > 0) CopyToGuest(gi[0], flat + tot, (size_t)n);
+        if (n < 0) { if (tot == 0) tot = -1; break; }
         tot += n;
         if ((size_t)n < gi[1]) break;
       }
-      return tot;
+      if (vsid >= 0 && OrbiRrIsRecord()) {
+        OrbiVsockRecord(vsid, ORBI_IO_RECVMSG, 0, tot, tot < 0 ? last_err : 0,
+                        tot > 0 ? flat : NULL, tot > 0 ? (uint32_t)tot : 0U);
+      }
+      free(flat);
+      return tot < 0 ? -last_err : tot;
     }
     case 214: { /* brk */
       pthread_mutex_lock(&g_mmu_mu);
@@ -2689,7 +3095,22 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       memcpy(hdr->vols, g_vols, sizeof(g_vols));
       hdr->nvols = g_nvols;
       hdr->feeder_pid = 0;
+      hdr->rr_proc_key = OrbiRrNextChildProcKey();
       memcpy(hdr->cloexec_bits, clo_bits, sizeof(clo_bits));
+      pthread_mutex_lock(&g_ep_mu);
+      for (int i = 0; i < 32 && hdr->num_epolls < 8; ++i) {
+        if (!g_hvf_epolls[i].in_use) continue;
+        int ei = hdr->num_epolls++;
+        hdr->epolls[ei].kqfd = g_hvf_epolls[i].kqfd;
+        for (int fd = 0; fd < 4096 && hdr->epolls[ei].num_ents < 64; ++fd) {
+          if (!g_hvf_epolls[i].fds[fd].active) continue;
+          int k = hdr->epolls[ei].num_ents++;
+          hdr->epolls[ei].ents[k].fd = fd;
+          hdr->epolls[ei].ents[k].events = g_hvf_epolls[i].fds[fd].events;
+          hdr->epolls[ei].ents[k].data = g_hvf_epolls[i].fds[fd].data;
+        }
+      }
+      pthread_mutex_unlock(&g_ep_mu);
 
       int werr = WriteFull(sfd, hdr, sizeof(*hdr));
       if (werr == 0) werr = WriteFull(sfd, g_ram, g_pt_cursor);
@@ -2742,6 +3163,8 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
         saved_argv[na++] = strdup(abuf);
       }
 
+      saved_argv[na] = NULL;
+
       char *saved_envp[256];
       int ne = 0;
       for (int i = 0; i < 255 && a2; ++i) {
@@ -2753,6 +3176,7 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       }
 
       /* Close FD_CLOEXEC descriptors on guest execve */
+      OrbiRrOnExecArgs(hprog, saved_argv);
       for (int fd = 3; fd < 1024; ++fd) {
         int fl = fcntl(fd, F_GETFD);
         if (fl >= 0 && (fl & FD_CLOEXEC)) {
@@ -3454,6 +3878,7 @@ int main(int argc, char **argv) {
     int sfd = atoi(argv[2]);
     struct ForkSnapshotHdr *hdr = calloc(1, sizeof(*hdr));
     if (!hdr || ReadFull(sfd, hdr, sizeof(*hdr)) != 0) _Exit(127);
+    if (hdr->rr_proc_key) OrbiRrSetProcKey(hdr->rr_proc_key);
     g_ram_size = hdr->ram_size;
     g_stage2_mapped = hdr->stage2_mapped;
     g_l0_ipa = hdr->l0_ipa;
@@ -3484,6 +3909,21 @@ int main(int argc, char **argv) {
     for (int fd = 3; fd < 1024; ++fd) {
       if (hdr->cloexec_bits[fd >> 6] & (1ULL << (fd & 63))) {
         fcntl(fd, F_SETFD, FD_CLOEXEC);
+      }
+    }
+    for (int i = 0; i < hdr->num_epolls && i < 8; ++i) {
+      int kqfd = hdr->epolls[i].kqfd;
+      if (kqfd < 0 || (hdr->cloexec_bits[kqfd >> 6] & (1ULL << (kqfd & 63)))) {
+        /* Note: epoll_create1(0) has CLOEXEC=0; even if CLOEXEC=1, fork() inherits it until execve! */
+      }
+      g_hvf_epolls[i].in_use = true;
+      g_hvf_epolls[i].owner_pid = 0; /* force kqueue rebuild onto kqfd on first child epoll op */
+      g_hvf_epolls[i].kqfd = kqfd;
+      for (int k = 0; k < hdr->epolls[i].num_ents; ++k) {
+        int fd = hdr->epolls[i].ents[k].fd;
+        g_hvf_epolls[i].fds[fd].active = true;
+        g_hvf_epolls[i].fds[fd].events = hdr->epolls[i].ents[k].events;
+        g_hvf_epolls[i].fds[fd].data = hdr->epolls[i].ents[k].data;
       }
     }
 

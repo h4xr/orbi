@@ -19,15 +19,63 @@ enum OrbiClockKind {
   ORBI_CLK_RDTSC = 4,
 };
 
+enum OrbiIoOp {
+  ORBI_IO_SOCKET       = 1,
+  ORBI_IO_SOCKETPAIR   = 2,
+  ORBI_IO_ACCEPT       = 3,
+  ORBI_IO_CONNECT      = 4,
+  ORBI_IO_BIND         = 5,
+  ORBI_IO_LISTEN       = 6,
+  ORBI_IO_SHUTDOWN     = 7,
+  ORBI_IO_SETSOCKOPT   = 8,
+  ORBI_IO_GETSOCKOPT   = 9,
+  ORBI_IO_SOCKNAME     = 10,
+  ORBI_IO_SEND         = 11,
+  ORBI_IO_RECV         = 12,
+  ORBI_IO_RECVMSG      = 13,
+  ORBI_IO_IOCTL        = 20,
+};
+
 extern bool g_orbi_rr_enabled;
 extern bool g_orbi_sched_rr_enabled;
 extern bool g_orbi_warp_enabled;
 extern bool g_orbi_weak_memory;
+extern bool g_orbi_rr_recorded_chaos;
 extern _Thread_local int g_orbi_sb_count;
 extern atomic_uint_fast64_t g_orbi_chaos_hits;
 
 void OrbiRrInit(void);
 void OrbiRrFlush(void);
+void OrbiRrRecordExit(int exit_code);
+void OrbiRrOnExecArgs(const char *prog, char *const argv[]);
+void OrbiRrNoteChaosEnabled(void);
+uint32_t OrbiRrNextChildProcKey(void);
+void OrbiRrSetProcKey(uint32_t proc_key);
+int OrbiMoveToHighFd(int fd, int min_fd);
+
+bool OrbiRrIsRecord(void);
+bool OrbiRrIsReplay(void);
+bool OrbiRrHasVsocks(void);
+bool OrbiRrShouldReplayChaos(void);
+void OrbiOnSocketChaosReplayActive(bool enable);
+void OrbiRrWaitTidStarted(uint32_t seq);
+
+/* Stateful Per-Socket Stream & Readiness Virtualization (TCP/UDP/Unix/TLS/epoll/poll/select) */
+int32_t OrbiVsockAllocId(void);
+void OrbiVsockRecord(int32_t vsock_id, uint16_t io_op, int32_t sub_vsock_id,
+                     int64_t ret_val, int32_t err_val,
+                     const void *aux, uint32_t aux_len);
+int64_t OrbiVsockReplay(int32_t vsock_id, uint16_t io_op, int32_t *out_sub_vsock_id,
+                        int32_t *out_err, const uint8_t **out_aux, uint32_t *out_aux_len);
+uint32_t OrbiVsockPollEvents(int32_t vsock_id, uint32_t want_epoll_events);
+bool OrbiVsockAnyRemainingWork(void);
+void OrbiVsockCheckIdleExhausted(void);
+void OrbiVsockNoteSelfBind(int32_t vsock_id, uint16_t port_host_order);
+bool OrbiVsockCheckSelfConnectRecord(int32_t cli_vsock_id, uint16_t dst_port_host_order);
+void OrbiVsockNoteSelfClientPort(uint16_t src_port_host_order);
+bool OrbiVsockConsumeSelfClientPort(uint16_t peer_port_host_order);
+bool OrbiVsockIsSelfLoopReplay(int32_t vsock_id);
+
 void OrbiRrRegisterThread(void);
 void OrbiRrUnregisterThread(void);
 
@@ -41,18 +89,23 @@ void OrbiRrLeaveBlocking(void);
 bool OrbiRrIdleTick(int64_t my_wake_virt_mono_ns);
 int OrbiRrSleepNs(int64_t req_ns, int64_t *rem_ns);
 
-/* Deterministic clock, RDTSC/CNTVCT, and CSPRNG record/replay */
+/* Deterministic clock, RDTSC/CNTVCT, CSPRNG, and futex-timeout record/replay */
 int OrbiRrClockGettime(int kind, clockid_t host_clk, struct timespec *out);
+int OrbiRrPeekClockGettime(int kind, clockid_t host_clk, struct timespec *out);
 uint64_t OrbiRrReadCounter(uint64_t raw_host_ticks, uint64_t freq_hz);
 bool OrbiRrRandom(void *buf, size_t len);
+void OrbiRrRecordFutexTimeout(bool timed_out);
+int OrbiRrReplayFutexTimeout(void); /* -1 = run live, 0 = wait for wake (no ETIMEDOUT), 1 = return ETIMEDOUT */
 
 /* Deterministic RLE Thread-Turn Schedule Recording & Replay */
 uint32_t OrbiRrAllocTidSeq(void);
 void OrbiRrBindTidSeq(uint32_t seq);
 uint32_t OrbiRrGetTidSeq(void);
-void OrbiRrSchedBegin(void);
+void OrbiRrSchedBeginAddr(const void *addr);
+static inline void OrbiRrSchedBegin(void) { OrbiRrSchedBeginAddr(NULL); }
 void OrbiRrSchedEndEx(bool committed);
 static inline void OrbiRrSchedEnd(void) { OrbiRrSchedEndEx(true); }
+void OrbiRrMarkFutexAddr(uintptr_t addr);
 
 /* Strict-FIFO Byte-Exact x86-TSO / Weak-Memory Store Buffer */
 uint8_t OrbiWeakLoad8(uint8_t *p);

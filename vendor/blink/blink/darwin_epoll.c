@@ -40,6 +40,8 @@ struct DarwinEpollEntry {
   bool disabled_oneshot;
   bool has_read_kev;
   bool has_write_kev;
+  bool is_vsock;
+  int32_t vsock_id;
   int host_fd;
   uint64_t fd_gen;
   u32 events;
@@ -48,9 +50,11 @@ struct DarwinEpollEntry {
 
 struct DarwinEpoll {
   bool in_use;
+  pid_t owner_pid;
   int kqfd;
   int epfd;
   int internal_wfd;
+  int rr_cursor;
   struct DarwinEpollEntry *entries; /* MAX_EPOLL_FDS direct-indexed table */
 };
 
@@ -70,9 +74,47 @@ static atomic_int g_active_epolls = 0;
 static pthread_mutex_t g_eventfd_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct DarwinEventfd g_eventfds[MAX_DARWIN_EVENTFDS];
 
+static void RebuildEpollKqueueAfterForkLocked(struct DarwinEpoll *ep) {
+  int kqfd = kqueue();
+  if (kqfd == -1) return;
+  kqfd = OrbiMoveToHighFd(kqfd, 900);
+  fcntl(kqfd, F_SETFD, FD_CLOEXEC);
+  ep->kqfd = kqfd;
+  ep->owner_pid = getpid();
+
+  struct timespec zts = {0, 0};
+  uint64_t wake_gen = 0;
+  int wake_hfd = VfsGetHostFdAndGen(ep->epfd, &wake_gen);
+  if (wake_hfd >= 0) {
+    struct kevent wkev;
+    EV_SET(&wkev, (uintptr_t)wake_hfd, EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, (void *)(intptr_t)-1);
+    (void)kevent(kqfd, &wkev, 1, NULL, 0, &zts);
+  }
+  if (!ep->entries) return;
+  for (int fd = 0; fd < MAX_EPOLL_FDS; ++fd) {
+    struct DarwinEpollEntry *ent = &ep->entries[fd];
+    if (!ent->active || ent->is_vsock || ent->disabled_oneshot || ent->host_fd < 0) continue;
+    u16 extra = (ent->events & EPOLLET_LINUX) ? EV_CLEAR : 0;
+    if (ent->has_read_kev) {
+      struct kevent rkev;
+      EV_SET(&rkev, (uintptr_t)ent->host_fd, EVFILT_READ, EV_ADD | EV_ENABLE | extra, 0, 0, (void *)(intptr_t)fd);
+      (void)kevent(kqfd, &rkev, 1, NULL, 0, &zts);
+    }
+    if (ent->has_write_kev) {
+      struct kevent wkev2;
+      EV_SET(&wkev2, (uintptr_t)ent->host_fd, EVFILT_WRITE, EV_ADD | EV_ENABLE | extra, 0, 0, (void *)(intptr_t)fd);
+      (void)kevent(kqfd, &wkev2, 1, NULL, 0, &zts);
+    }
+  }
+}
+
 static struct DarwinEpoll *FindEpollLocked(int epfd) {
+  pid_t me = getpid();
   for (int i = 0; i < MAX_DARWIN_EPOLLS; ++i) {
     if (g_epolls[i].in_use && g_epolls[i].epfd == epfd) {
+      if (__builtin_expect(g_epolls[i].owner_pid != me, 0)) {
+        RebuildEpollKqueueAfterForkLocked(&g_epolls[i]);
+      }
       return &g_epolls[i];
     }
   }
@@ -174,12 +216,18 @@ i32 SysDarwinEpollCreate1(struct Machine *m, i32 flags) {
 
   int kqfd = kqueue();
   if (kqfd == -1) return -1;
+  kqfd = OrbiMoveToHighFd(kqfd, 900);
   fcntl(kqfd, F_SETFD, FD_CLOEXEC);
 
   int fds[2];
   if (VfsPipe(fds) == -1) {
     close(kqfd);
     return -1;
+  }
+  int hi_w = VfsFcntl(fds[1], F_DUPFD_CLOEXEC, 850);
+  if (hi_w >= 850) {
+    VfsClose(fds[1]);
+    fds[1] = hi_w;
   }
   VfsFcntl(fds[0], F_SETFL, O_NDELAY);
   VfsFcntl(fds[1], F_SETFL, O_NDELAY);
@@ -220,6 +268,7 @@ i32 SysDarwinEpollCreate1(struct Machine *m, i32 flags) {
       slot = &g_epolls[i];
       memset(slot, 0, sizeof(*slot));
       slot->in_use = true;
+      slot->owner_pid = getpid();
       slot->kqfd = kqfd;
       slot->epfd = fds[0];
       slot->internal_wfd = fds[1];
@@ -320,9 +369,56 @@ i32 SysDarwinEpollCtl(struct Machine *m, i32 epfd, i32 op, i32 fd, i64 eventaddr
   }
 
   LOCK(&m->system->fds.lock);
-  bool target_exists = (GetFd(&m->system->fds, fd) != NULL);
+  struct Fd *tfd = GetFd(&m->system->fds, fd);
+  bool target_exists = (tfd != NULL);
+  i32 vsock_id = (tfd && tfd->orbi_kind == 4) ? tfd->orbi_vsock_id : -1;
   UNLOCK(&m->system->fds.lock);
   if (!target_exists) return ebadf();
+
+  if (__builtin_expect(g_orbi_rr_enabled, 0) && OrbiRrIsReplay() && vsock_id >= 0) {
+    int rc_vs = 0;
+    int wake_wfd = -1;
+    pthread_mutex_lock(&g_epoll_mu);
+    struct DarwinEpoll *ep = FindEpollLocked(epfd);
+    if (!ep || !ep->entries) {
+      pthread_mutex_unlock(&g_epoll_mu);
+      return ebadf();
+    }
+    struct DarwinEpollEntry *ent = &ep->entries[fd];
+    if (op == EPOLL_CTL_ADD_LINUX) {
+      if (ent->active && ent->is_vsock && ent->vsock_id == vsock_id) {
+        rc_vs = eexist();
+      } else {
+        memset(ent, 0, sizeof(*ent));
+        ent->active = true;
+        ent->is_vsock = true;
+        ent->vsock_id = vsock_id;
+        ent->events = events;
+        ent->data = data;
+        wake_wfd = ep->internal_wfd;
+      }
+    } else if (op == EPOLL_CTL_MOD_LINUX) {
+      if (!ent->active) {
+        rc_vs = enoent();
+      } else {
+        ent->disabled_oneshot = false;
+        ent->is_vsock = true;
+        ent->vsock_id = vsock_id;
+        ent->events = events;
+        ent->data = data;
+        wake_wfd = ep->internal_wfd;
+      }
+    } else if (op == EPOLL_CTL_DEL_LINUX) {
+      if (!ent->active) rc_vs = enoent();
+      else memset(ent, 0, sizeof(*ent));
+    }
+    pthread_mutex_unlock(&g_epoll_mu);
+    if (wake_wfd >= 0) {
+      uint8_t wb = 1;
+      (void)VfsWrite(wake_wfd, &wb, 1);
+    }
+    return rc_vs;
+  }
 
   uint64_t cur_gen = 0;
   int host_fd = VfsGetHostFdAndGen(fd, &cur_gen);
@@ -438,10 +534,49 @@ static i32 DarwinEpollPwaitCommon(struct Machine *m, i32 epfd, i64 eventsaddr,
       break;
     }
 
+    bool has_any_vsock = false;
+    if (__builtin_expect(g_orbi_rr_enabled, 0) && OrbiRrIsReplay()) {
+      pthread_mutex_lock(&g_epoll_mu);
+      struct DarwinEpoll *epv = FindEpollLocked(epfd);
+      if (epv && epv->entries) {
+        int start = epv->rr_cursor % MAX_EPOLL_FDS;
+        for (int step = 0; step < MAX_EPOLL_FDS && out_count < maxevents; ++step) {
+          int fd = (start + step) % MAX_EPOLL_FDS;
+          struct DarwinEpollEntry *ent = &epv->entries[fd];
+          if (!ent->active || ent->disabled_oneshot || !ent->is_vsock) continue;
+          if (OrbiGetFdVsockId(m, fd) != ent->vsock_id) {
+            memset(ent, 0, sizeof(*ent));
+            continue;
+          }
+          has_any_vsock = true;
+          u32 lev = OrbiVsockPollEvents(ent->vsock_id, ent->events);
+          if (!lev) continue;
+          out_fds[out_count] = fd;
+          Write32(gevents[out_count].events, lev);
+          Write64(gevents[out_count].data, ent->data);
+          ++out_count;
+          epv->rr_cursor = (fd + 1) % MAX_EPOLL_FDS;
+          if (ent->events & EPOLLONESHOT_LINUX) ent->disabled_oneshot = true;
+        }
+      }
+      pthread_mutex_unlock(&g_epoll_mu);
+      if (has_any_vsock) OrbiVsockCheckIdleExhausted();
+      if (out_count > 0) break;
+    }
+
     struct timespec now = GetTime();
     struct timespec wait_ts = {0, 0};
     struct timespec *wait_ptr = &wait_ts;
-    if (!has_finite) {
+    if (has_any_vsock) {
+      OrbiVsockCheckIdleExhausted();
+      if (OrbiVsockAnyRemainingWork()) {
+        wait_ts.tv_sec = 0;
+        wait_ts.tv_nsec = 1000000L; /* 1ms slice while virtual sockets have work */
+      } else {
+        wait_ts.tv_sec = 0;
+        wait_ts.tv_nsec = 5000000L; /* 5ms idle check on exhausted virtual sockets */
+      }
+    } else if (!has_finite) {
       /* Block natively until I/O readiness or signal EINTR (0.00% idle CPU) */
       wait_ptr = NULL;
     } else if (ep_target_virt > 0) {
@@ -473,6 +608,11 @@ static i32 DarwinEpollPwaitCommon(struct Machine *m, i32 epfd, i64 eventsaddr,
       if (ep && ep->entries) {
         for (int i = 0; i < nkev; ++i) {
           intptr_t ufd = (intptr_t)stack_kevs[i].udata;
+          if (ufd == -1) {
+            uint8_t drain[64];
+            while (VfsRead(epfd, drain, sizeof(drain)) > 0) {}
+            continue;
+          }
           if (ufd < 0 || ufd >= MAX_EPOLL_FDS) continue;
           int fd = (int)ufd;
 
@@ -734,6 +874,11 @@ i32 SysDarwinEventfd2(struct Machine *m, u32 initval, i32 flags) {
 
   int fds[2];
   if (VfsPipe(fds) == -1) return -1;
+  int hi_ew = VfsFcntl(fds[1], F_DUPFD_CLOEXEC, 850);
+  if (hi_ew >= 850) {
+    VfsClose(fds[1]);
+    fds[1] = hi_ew;
+  }
   VfsFcntl(fds[0], F_SETFL, O_NDELAY);
   VfsFcntl(fds[1], F_SETFL, O_NDELAY);
   VfsFcntl(fds[1], F_SETFD, FD_CLOEXEC);

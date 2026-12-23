@@ -78,15 +78,26 @@ bool OrbiLookupLazyVma(uint64_t page, uint64_t *out_key) {
   return found;
 }
 
+void OrbiOnSocketChaosReplayActive(bool enable) {
+  g_orbi_chaos = enable;
+}
+
 void OrbiChaosPoint(void) {
   if (g_orbi_weak_memory) OrbiWeakFlushIfPending();
-  if (!g_orbi_chaos) return;
+  if (!g_orbi_chaos && !OrbiRrShouldReplayChaos()) return;
   atomic_fetch_add_explicit(&g_orbi_chaos_hits, 1U, memory_order_relaxed);
   /* Probabilistic Concurrency Testing (PCT) scheduler perturbation:
      fast xorshift PRNG injects rare 60-200 us thread delays at C++ atomic/futex points
      while sibling threads run unthrottled, opening narrow UAF/reload race windows. */
   static _Thread_local uint32_t rng = 0;
-  if (!rng) rng = (uint32_t)(uintptr_t)&rng ^ 0x9e3779b9U;
+  if (!rng) {
+    if (g_orbi_rr_enabled) {
+      rng = (OrbiRrGetTidSeq() + 1U) * 0x9e3779b9U;
+    } else {
+      rng = (uint32_t)(uintptr_t)&rng ^ 0x9e3779b9U;
+    }
+    if (!rng) rng = 0x9e3779b9U;
+  }
   rng ^= rng << 13;
   rng ^= rng >> 17;
   rng ^= rng << 5;
@@ -120,10 +131,18 @@ static void AppendResolvedFileRule(char *dst, size_t cap, size_t *pos, const cha
 }
 
 void OrbiInitLimitsFromEnv(void) {
+  struct rlimit nofile_rl;
+  if (getrlimit(RLIMIT_NOFILE, &nofile_rl) == 0 && nofile_rl.rlim_cur < 8192) {
+    nofile_rl.rlim_cur = nofile_rl.rlim_max < 8192 ? nofile_rl.rlim_max : 8192;
+    (void)setrlimit(RLIMIT_NOFILE, &nofile_rl);
+  }
   OrbiRrInit();
   const char *chaos_str = getenv("ORBI_CHAOS");
   if (chaos_str && strcmp(chaos_str, "1") == 0) {
-    g_orbi_chaos = true;
+    if (!OrbiRrIsReplay()) {
+      g_orbi_chaos = true;
+      OrbiRrNoteChaosEnabled();
+    }
     unsetenv("ORBI_CHAOS");
   }
   const char *gpu_str = getenv("ORBI_GPU");

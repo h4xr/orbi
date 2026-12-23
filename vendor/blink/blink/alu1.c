@@ -74,7 +74,7 @@ static void AluEvqp(P, const aluop_f ops[4]) {
 #if CAN_64BIT
     if (Lock(rde) && !((uintptr_t)p & 7)) {
       if (__builtin_expect(g_orbi_chaos || g_orbi_weak_memory, 0)) OrbiChaosPoint();
-      if (__builtin_expect(g_orbi_sched_rr_enabled, 0)) OrbiRrSchedBegin();
+      if (__builtin_expect(g_orbi_sched_rr_enabled, 0)) OrbiRrSchedBeginAddr(p);
       u64 x, z;
       x = atomic_load_explicit((_Atomic(u64) *)p, memory_order_acquire);
       do {
@@ -98,7 +98,7 @@ static void AluEvqp(P, const aluop_f ops[4]) {
     p = GetModrmRegisterWordPointerWrite4(A);
     if (Lock(rde) && !((uintptr_t)p & 3)) {
       if (__builtin_expect(g_orbi_chaos || g_orbi_weak_memory, 0)) OrbiChaosPoint();
-      if (__builtin_expect(g_orbi_sched_rr_enabled, 0)) OrbiRrSchedBegin();
+      if (__builtin_expect(g_orbi_sched_rr_enabled, 0)) OrbiRrSchedBeginAddr(p);
       x = atomic_load_explicit((_Atomic(u32) *)p, memory_order_acquire);
       do {
         z = Little32(f(m, Little32(x), 0));

@@ -48,7 +48,7 @@ static void LockCmpxchgMem32(struct Machine *m, u64 rde, u8 *p) {
   q = RegRexrReg(m, rde);
   if (!((uintptr_t)p & 3)) {
     if (__builtin_expect(g_orbi_chaos || g_orbi_weak_memory, 0)) OrbiChaosPoint();
-    if (__builtin_expect(g_orbi_sched_rr_enabled, 0)) OrbiRrSchedBegin();
+    if (__builtin_expect(g_orbi_sched_rr_enabled, 0)) OrbiRrSchedBeginAddr(p);
     x = atomic_load_explicit((_Atomic(u32) *)m->ax, memory_order_relaxed);
     didit = atomic_compare_exchange_strong_explicit(
         (_Atomic(u32) *)p, &x,
@@ -82,7 +82,7 @@ static void Cmpxchg(struct Machine *m, u64 rde, u8 *p) {
 #if CAN_64BIT
     if (Lock(rde) && !((uintptr_t)p & 7)) {
       if (__builtin_expect(g_orbi_chaos || g_orbi_weak_memory, 0)) OrbiChaosPoint();
-      if (__builtin_expect(g_orbi_sched_rr_enabled, 0)) OrbiRrSchedBegin();
+      if (__builtin_expect(g_orbi_sched_rr_enabled, 0)) OrbiRrSchedBeginAddr(p);
       x = atomic_load_explicit((_Atomic(u64) *)m->ax, memory_order_relaxed);
       didit = atomic_compare_exchange_strong_explicit(
           (_Atomic(u64) *)p, &x,
@@ -116,7 +116,7 @@ static void Cmpxchg(struct Machine *m, u64 rde, u8 *p) {
   } else if (!Osz(rde)) {
     if (Lock(rde) && !((uintptr_t)p & 3)) {
       if (__builtin_expect(g_orbi_chaos || g_orbi_weak_memory, 0)) OrbiChaosPoint();
-      if (__builtin_expect(g_orbi_sched_rr_enabled, 0)) OrbiRrSchedBegin();
+      if (__builtin_expect(g_orbi_sched_rr_enabled, 0)) OrbiRrSchedBeginAddr(p);
       u32 ax =
           atomic_load_explicit((_Atomic(u32) *)m->ax, memory_order_relaxed);
       didit = atomic_compare_exchange_strong_explicit(

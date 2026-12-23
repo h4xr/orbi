@@ -36,6 +36,7 @@
 #include "machine.h"
 #include "macros.h"
 #include "ndelay.h"
+#include "orbi_sandbox.h"
 #include "syscall.h"
 #include "thread.h"
 #include "types.h"
@@ -317,6 +318,13 @@ static int IoctlTiocsti(struct Machine *m, int fildes, i64 addr) {
 }
 #endif
 
+static int SysIoctlRaw(
+    struct Machine *m, int fildes, u64 request, i64 addr,
+    int (*tcgetattr_impl)(int, struct termios *),
+    int (*tcsetattr_impl)(int, int, const struct termios *),
+    int (*tcgetwinsize_impl)(int, struct winsize *),
+    int (*tcsetwinsize_impl)(int, const struct winsize *));
+
 int SysIoctl(struct Machine *m, int fildes, u64 request, i64 addr) {
   struct Fd *fd;
   int (*tcgetattr_impl)(int, struct termios *);
@@ -324,9 +332,11 @@ int SysIoctl(struct Machine *m, int fildes, u64 request, i64 addr) {
   int (*tcgetwinsize_impl)(int, struct winsize *);
   int (*tcsetwinsize_impl)(int, const struct winsize *);
   u8 orbi_kind = 0;
+  i32 vsock_id = -1;
   LOCK(&m->system->fds.lock);
   if ((fd = GetFd(&m->system->fds, fildes))) {
     orbi_kind = fd->orbi_kind;
+    vsock_id = fd->orbi_vsock_id;
     unassert(fd->cb);
     unassert(tcgetattr_impl = fd->cb->tcgetattr);
     unassert(tcsetattr_impl = fd->cb->tcsetattr);
@@ -347,6 +357,56 @@ int SysIoctl(struct Machine *m, int fildes, u64 request, i64 addr) {
   if (orbi_kind == 2) {
     return OrbiMetalIoctlAmd64(m, request, addr);
   }
+  if (orbi_kind == 4 && vsock_id >= 0 && __builtin_expect(g_orbi_rr_enabled, 0)) {
+    if (OrbiRrIsReplay()) {
+      if (request == FIONBIO_LINUX) {
+        const u8 *p = addr ? (const u8 *)SchlepR(m, addr, 4) : NULL;
+        int nb = p ? (int)Read32(p) : 1;
+        LOCK(&m->system->fds.lock);
+        if ((fd = GetFd(&m->system->fds, fildes))) {
+          if (nb) fd->oflags |= O_NDELAY;
+          else fd->oflags &= ~O_NDELAY;
+        }
+        UNLOCK(&m->system->fds.lock);
+        return 0;
+      }
+      if (request == FIOCLEX_LINUX || request == FIONCLEX_LINUX) {
+        return 0;
+      }
+      int32_t rerr = 0;
+      const uint8_t *aux = NULL;
+      uint32_t alen = 0;
+      int64_t rret = OrbiVsockReplay(vsock_id, ORBI_IO_IOCTL, NULL, &rerr, &aux, &alen);
+      if (rret < 0) { errno = rerr; return -1; }
+      if (alen == 4 && addr && aux) {
+        CopyToUserWrite(m, addr, (void *)aux, 4);
+      }
+      return (int)rret;
+    }
+  }
+  int rc = SysIoctlRaw(m, fildes, request, addr, tcgetattr_impl, tcsetattr_impl,
+                       tcgetwinsize_impl, tcsetwinsize_impl);
+  if (orbi_kind == 4 && vsock_id >= 0 && __builtin_expect(g_orbi_rr_enabled, 0) &&
+      OrbiRrIsRecord() &&
+      request != FIONBIO_LINUX && request != FIOCLEX_LINUX && request != FIONCLEX_LINUX) {
+    int saved_err = errno;
+    u8 out4[4] = {0};
+    bool has_out4 = (rc != -1 && addr &&
+                     (request == FIONREAD_LINUX || request == TIOCOUTQ_LINUX || request == SIOCATMARK_LINUX) &&
+                     CopyFromUserRead(m, out4, addr, 4) == 0);
+    OrbiVsockRecord(vsock_id, ORBI_IO_IOCTL, 0, rc, rc < 0 ? saved_err : 0,
+                    has_out4 ? out4 : NULL, has_out4 ? 4U : 0U);
+    errno = saved_err;
+  }
+  return rc;
+}
+
+static int SysIoctlRaw(
+    struct Machine *m, int fildes, u64 request, i64 addr,
+    int (*tcgetattr_impl)(int, struct termios *),
+    int (*tcsetattr_impl)(int, int, const struct termios *),
+    int (*tcgetwinsize_impl)(int, struct winsize *),
+    int (*tcsetwinsize_impl)(int, const struct winsize *)) {
   switch (request) {
     case TIOCGWINSZ_LINUX:
       return IoctlTiocgwinsz(m, fildes, addr, tcgetwinsize_impl);

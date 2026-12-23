@@ -31,10 +31,11 @@ struct Fd {
   int fildes;      // file descriptor
   int oflags;      // host O_XXX constants
   int socktype;    // host SOCK_XXX constants
-  bool norestart;  // is SO_RCVTIMEO in play?
-  bool linkable;   // is unnamed O_TMPFILE that linkat() may name?
-  u8 orbi_kind;    // 0=normal, 1=/dev/orbi-ctl, 2=/dev/orbi-metal
-  DIR *dirstream;  // for getdents() lazilly
+  bool norestart;      // is SO_RCVTIMEO in play?
+  bool linkable;       // is unnamed O_TMPFILE that linkat() may name?
+  u8 orbi_kind;        // 0=normal, 1=/dev/orbi-ctl, 2=/dev/orbi-metal, 3=pod-shm, 4=vsock
+  i32 orbi_vsock_id;   // virtual socket stream ID (-1 if none)
+  DIR *dirstream;      // for getdents() lazilly
   struct Dll elem;
   pthread_mutex_t_ lock;
   const struct FdCb *cb;

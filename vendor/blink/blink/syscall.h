@@ -67,6 +67,9 @@ int SysPipe2(struct Machine *, i64, i32);
 int SysIoctl(struct Machine *, int, u64, i64);
 int OrbiForkiverseAmd64(struct Machine *, u64, i64);
 int OrbiMetalIoctlAmd64(struct Machine *, u64, i64);
+int OrbiAllocReplayFd(struct Machine *, int, int, u8, int, i32);
+u8 OrbiGetFdKind(struct Machine *, int);
+i32 OrbiGetFdVsockId(struct Machine *, int);
 _Noreturn void SysExitGroup(struct Machine *, int);
 _Noreturn void SysExit(struct Machine *, int);
 

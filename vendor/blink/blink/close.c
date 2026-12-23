@@ -29,6 +29,7 @@
 #include "fds.h"
 #include "log.h"
 #include "machine.h"
+#include "orbi_sandbox.h"
 #include "syscall.h"
 #include "thread.h"
 #include "vfs.h"

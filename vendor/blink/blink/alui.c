@@ -96,7 +96,7 @@ static void AluiUnlocked(P, u8 *p, aluop_f op) {
 
 static void AluiLocked(P, u8 *p, aluop_f op) {
   if (__builtin_expect(g_orbi_chaos || g_orbi_weak_memory, 0)) OrbiChaosPoint();
-  if (__builtin_expect(g_orbi_sched_rr_enabled, 0)) OrbiRrSchedBegin();
+  if (__builtin_expect(g_orbi_sched_rr_enabled, 0)) OrbiRrSchedBeginAddr(p);
   switch (RegLog2(rde)) {
     case 3:
 #if CAN_64BIT

@@ -47,6 +47,7 @@ struct Fd *AddFd(struct Fds *fds, int fildes, int oflags) {
       fd->cb = &kFdCbHost;
       fd->fildes = fildes;
       fd->oflags = oflags;
+      fd->orbi_vsock_id = -1;
       unassert(!pthread_mutex_init(&fd->lock, 0));
       dll_make_first(&fds->list, &fd->elem);
     }
@@ -66,6 +67,7 @@ struct Fd *ForkFd(struct Fds *fds, struct Fd *fd, int fildes, int oflags) {
       fd2->norestart = fd->norestart;
       fd2->linkable = fd->linkable;
       fd2->orbi_kind = fd->orbi_kind;
+      fd2->orbi_vsock_id = fd->orbi_vsock_id;
       memcpy(&fd2->saddr, &fd->saddr, sizeof(fd->saddr));
     }
   }

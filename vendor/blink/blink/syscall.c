@@ -416,6 +416,7 @@ static void ClearChildTid(struct Machine *m) {
 
 _Noreturn void SysExitGroup(struct Machine *m, int rc) {
   THR_LOGF("pid=%d tid=%d SysExitGroup", m->system->pid, m->tid);
+  OrbiRrRecordExit(rc);
   OrbiRrFlush();
   if (g_bus && m->system->pid > 0) {
     long cur_p = atomic_load_explicit(&m->system->rss, memory_order_relaxed);
@@ -748,7 +749,20 @@ int OrbiForkiverseAmd64(struct Machine *m, u64 request, i64 addr) {
   }
 #endif
 
-  const u32 kMaxInflight = 64;
+  bool has_threaded_stream = false;
+  if (num_extra > 0) {
+    int stream_cnt = 0;
+    LOCK(&m->system->fds.lock);
+    for (struct Dll *fe = dll_first(m->system->fds.list); fe;
+         fe = dll_next(m->system->fds.list, fe)) {
+      if (FD_CONTAINER(fe)->socktype == SOCK_STREAM) stream_cnt++;
+    }
+    UNLOCK(&m->system->fds.lock);
+    /* If >=2 stream sockets exist alongside background threads (e.g. connected loopback RPC channel),
+       serialize branches so shared host kernel TCP sockets are not concurrently read by sibling branches */
+    if (stream_cnt >= 2) has_threaded_stream = true;
+  }
+  const u32 kMaxInflight = has_threaded_stream ? 1U : 64U;
   pid_t pids[128] = {0};
   i32 exit_codes[128];
   for (int i = 0; i < 128; ++i) exit_codes[i] = -1;
@@ -998,6 +1012,9 @@ static int SysSpawn(struct Machine *m, u64 flags, u64 stack, u64 ptid, u64 ctid,
     atomic_store_explicit(ptid_ptr, Little32(tid), memory_order_release);
   }
   unassert(!pthread_sigmask(SIG_SETMASK, &oldss, 0));
+  if (__builtin_expect(g_orbi_rr_enabled, 0)) {
+    OrbiRrWaitTidStarted(m2->orbi_tid_seq);
+  }
   return tid;
 }
 #endif
@@ -1136,7 +1153,7 @@ static int SysFutexWait(struct Machine *m,  //
     if ((op & 0x7f) == FUTEX_WAIT_BITSET_LINUX) {
       if (op & FUTEX_CLOCK_REALTIME_LINUX) {
         struct timespec rt_now;
-        OrbiRrClockGettime(ORBI_CLK_REALTIME, CLOCK_REALTIME, &rt_now);
+        OrbiRrPeekClockGettime(ORBI_CLK_REALTIME, CLOCK_REALTIME, &rt_now);
         if (CompareTime(timeout, rt_now) > 0) {
           struct timespec rel = SubtractTime(timeout, rt_now);
           rel_ns = (int64_t)rel.tv_sec * 1000000000LL + rel.tv_nsec;
@@ -1148,7 +1165,7 @@ static int SysFutexWait(struct Machine *m,  //
         clockid_t gclk;
         struct timespec mono_now;
         XlatClock(CLOCK_MONOTONIC_LINUX, &gclk);
-        OrbiRrClockGettime(ORBI_CLK_MONOTONIC, gclk, &mono_now);
+        OrbiRrPeekClockGettime(ORBI_CLK_MONOTONIC, gclk, &mono_now);
         if (CompareTime(timeout, mono_now) > 0) {
           struct timespec rel = SubtractTime(timeout, mono_now);
           rel_ns = (int64_t)rel.tv_sec * 1000000000LL + rel.tv_nsec;
@@ -1367,6 +1384,8 @@ static int SysFutex(struct Machine *m,  //
                     u32 val3) {
   if (uaddr & 3)
     return efault();
+  if (__builtin_expect(g_orbi_weak_memory, 0)) OrbiWeakFlushIfPending();
+  if (__builtin_expect(g_orbi_rr_enabled, 0)) OrbiRrMarkFutexAddr((uintptr_t)uaddr);
   int owner_pid = (op & FUTEX_PRIVATE_FLAG_LINUX) ? m->system->pid : 0;
   op &= ~FUTEX_PRIVATE_FLAG_LINUX;
   switch (op) {
@@ -2320,6 +2339,93 @@ static void FixSocketErrno(void) {
 #endif
 }
 
+u8 OrbiGetFdKind(struct Machine *m, int fildes) {
+  u8 k = 0;
+  struct Fd *fd;
+  if (fildes < 0) return 0;
+  LOCK(&m->system->fds.lock);
+  if ((fd = GetFd(&m->system->fds, fildes))) k = fd->orbi_kind;
+  UNLOCK(&m->system->fds.lock);
+  return k;
+}
+
+i32 OrbiGetFdVsockId(struct Machine *m, int fildes) {
+  i32 v = -1;
+  struct Fd *fd;
+  if (fildes < 0) return -1;
+  LOCK(&m->system->fds.lock);
+  if ((fd = GetFd(&m->system->fds, fildes)) && fd->orbi_kind == 4) v = fd->orbi_vsock_id;
+  UNLOCK(&m->system->fds.lock);
+  return v;
+}
+
+int OrbiAllocReplayFd(struct Machine *m, int want_fd, int oflags, u8 orbi_kind, int socktype, i32 vsock_id) {
+  struct Fd *fd;
+  int vfd = VfsOpen(AT_FDCWD, "/dev/null", O_RDWR, 0);
+  if (vfd == -1) return -1;
+  if (want_fd >= 0 && vfd != want_fd) {
+    LOCK(&m->system->fds.lock);
+    bool busy = (GetFd(&m->system->fds, want_fd) != NULL);
+    UNLOCK(&m->system->fds.lock);
+    if (!busy && VfsDup2(vfd, want_fd) != -1) {
+      VfsClose(vfd);
+      vfd = want_fd;
+    }
+  }
+  if (oflags & O_CLOEXEC) VfsFcntl(vfd, F_SETFD, FD_CLOEXEC);
+  if (oflags & O_NDELAY) VfsFcntl(vfd, F_SETFL, O_NDELAY);
+  LOCK(&m->system->fds.lock);
+  unassert(fd = AddFd(&m->system->fds, vfd, oflags));
+  fd->orbi_kind = orbi_kind;
+  fd->socktype = socktype;
+  fd->orbi_vsock_id = vsock_id;
+  UNLOCK(&m->system->fds.lock);
+  return vfd;
+}
+
+static size_t OrbiGatherIovs(const struct Iovs *iv, uint8_t *dst, size_t max_bytes) {
+  size_t copied = 0;
+  for (int i = 0; i < iv->i && copied < max_bytes; ++i) {
+    size_t chunk = MIN(max_bytes - copied, iv->p[i].iov_len);
+    memcpy(dst + copied, iv->p[i].iov_base, chunk);
+    copied += chunk;
+  }
+  return copied;
+}
+
+static void OrbiScatterIovs(const struct Iovs *iv, const uint8_t *src, size_t len) {
+  size_t off = 0;
+  for (int i = 0; i < iv->i && off < len; ++i) {
+    size_t chunk = MIN(len - off, iv->p[i].iov_len);
+    memcpy(iv->p[i].iov_base, src + off, chunk);
+    off += chunk;
+  }
+}
+
+static bool OrbiExtractLoopbackPort(const struct sockaddr *sa, uint16_t *out_port, bool allow_any) {
+  if (!sa) return false;
+  if (sa->sa_family == AF_INET) {
+    const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
+    uint32_t ip = ntohl(sin->sin_addr.s_addr);
+    if (ip == INADDR_LOOPBACK || (allow_any && ip == INADDR_ANY)) {
+      *out_port = ntohs(sin->sin_port);
+      return *out_port != 0;
+    }
+  } else if (sa->sa_family == AF_INET6) {
+    const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)sa;
+    const uint8_t *b = (const uint8_t *)&sin6->sin6_addr;
+    static const uint8_t v6_loop[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
+    static const uint8_t v6_any[16]  = {0};
+    static const uint8_t v4_map_loop[16] = {0,0,0,0,0,0,0,0,0,0,0xff,0xff,127,0,0,1};
+    if (memcmp(b, v6_loop, 16) == 0 || memcmp(b, v4_map_loop, 16) == 0 ||
+        (allow_any && memcmp(b, v6_any, 16) == 0)) {
+      *out_port = ntohs(sin6->sin6_port);
+      return *out_port != 0;
+    }
+  }
+  return false;
+}
+
 static int SysSocket(struct Machine *m, i32 family, i32 type, i32 protocol) {
   struct Fd *fd;
   int lim, flags, fildes;
@@ -2335,6 +2441,18 @@ static int SysSocket(struct Machine *m, i32 family, i32 type, i32 protocol) {
     return -1;
   if (!(lim = GetFileDescriptorLimit(m->system)))
     return emfile();
+  int sysflags = O_RDWR | (flags & SOCK_CLOEXEC_LINUX ? O_CLOEXEC : 0) |
+                 (flags & SOCK_NONBLOCK_LINUX ? O_NDELAY : 0);
+  if (__builtin_expect(g_orbi_rr_enabled, 0) && OrbiRrIsReplay()) {
+    int32_t vsid = -1, rerr = 0;
+    int64_t rret = OrbiVsockReplay(-1, ORBI_IO_SOCKET, &vsid, &rerr, NULL, NULL);
+    if (rret < 0) { errno = rerr; return -1; }
+    if (!OrbiVsockIsSelfLoopReplay(vsid)) {
+      return OrbiAllocReplayFd(m, (int)rret, sysflags, 4, type, vsid);
+    }
+    /* Intra-process self-loopback socket: fall through to create live loopback VfsSocket */
+  }
+  int32_t new_vsid = -1;
   if (flags)
     LOCK(&m->system->exec_lock);
   if ((fildes = VfsSocket(family, type, protocol)) == -1)
@@ -2345,16 +2463,24 @@ static int SysSocket(struct Machine *m, i32 family, i32 type, i32 protocol) {
       fildes = emfile();
     } else {
       FixupSock(fildes, flags);
+      if (__builtin_expect(g_orbi_rr_enabled, 0) && OrbiRrIsRecord()) {
+        new_vsid = OrbiVsockAllocId();
+      }
       LOCK(&m->system->fds.lock);
-      fd = AddFd(&m->system->fds, fildes,
-                 O_RDWR | (flags & SOCK_CLOEXEC_LINUX ? O_CLOEXEC : 0) |
-                     (flags & SOCK_NONBLOCK_LINUX ? O_NDELAY : 0));
+      fd = AddFd(&m->system->fds, fildes, sysflags);
       fd->socktype = type;
+      fd->orbi_kind = 4;
+      fd->orbi_vsock_id = new_vsid;
       UNLOCK(&m->system->fds.lock);
     }
   }
   if (flags)
     UNLOCK(&m->system->exec_lock);
+  if (__builtin_expect(g_orbi_rr_enabled, 0) && OrbiRrIsRecord()) {
+    int saved_err = errno;
+    OrbiVsockRecord(new_vsid, ORBI_IO_SOCKET, new_vsid, fildes, fildes < 0 ? saved_err : 0, NULL, 0);
+    errno = saved_err;
+  }
   return fildes;
 }
 
@@ -2377,6 +2503,24 @@ static int SysSocketpair(struct Machine *m, i32 family, i32 type, i32 protocol,
     return -1;
   if (!(lim = GetFileDescriptorLimit(m->system)))
     return emfile();
+  sysflags = O_RDWR | (flags & SOCK_CLOEXEC_LINUX ? O_CLOEXEC : 0) |
+             (flags & SOCK_NONBLOCK_LINUX ? O_NDELAY : 0);
+  if (__builtin_expect(g_orbi_rr_enabled, 0) && OrbiRrIsReplay()) {
+    int32_t vs1 = -1, rerr = 0;
+    const uint8_t *aux = NULL;
+    uint32_t alen = 0;
+    int64_t rret = OrbiVsockReplay(-1, ORBI_IO_SOCKETPAIR, &vs1, &rerr, &aux, &alen);
+    if (rret < 0 || alen < 12 || !aux) { errno = rerr; return -1; }
+    int32_t vs0 = 0;
+    memcpy(&vs0, aux + 8, 4);
+    int f0 = OrbiAllocReplayFd(m, (int)Read32(aux), sysflags, 4, type, vs0);
+    int f1 = OrbiAllocReplayFd(m, (int)Read32(aux + 4), sysflags, 4, type, vs1);
+    Write32(fds_linux[0], f0);
+    Write32(fds_linux[1], f1);
+    CopyToUserWrite(m, pipefds_addr, fds_linux, 8);
+    return 0;
+  }
+  int32_t sp_vs0 = -1, sp_vs1 = -1;
   if (flags)
     LOCK(&m->system->exec_lock);
   if ((rc = VfsSocketpair(family, type, protocol, fds)) == -1)
@@ -2389,16 +2533,19 @@ static int SysSocketpair(struct Machine *m, i32 family, i32 type, i32 protocol,
     } else {
       FixupSock(fds[0], flags);
       FixupSock(fds[1], flags);
+      if (__builtin_expect(g_orbi_rr_enabled, 0) && OrbiRrIsRecord()) {
+        sp_vs0 = OrbiVsockAllocId();
+        sp_vs1 = OrbiVsockAllocId();
+      }
       LOCK(&m->system->fds.lock);
-      sysflags = O_RDWR;
-      if (flags & SOCK_CLOEXEC_LINUX)
-        sysflags |= O_CLOEXEC;
-      if (flags & SOCK_NONBLOCK_LINUX)
-        sysflags |= O_NDELAY;
       unassert(fd = AddFd(&m->system->fds, fds[0], sysflags));
       fd->socktype = type;
+      fd->orbi_kind = 4;
+      fd->orbi_vsock_id = sp_vs0;
       unassert(fd = AddFd(&m->system->fds, fds[1], sysflags));
       fd->socktype = type;
+      fd->orbi_kind = 4;
+      fd->orbi_vsock_id = sp_vs1;
       UNLOCK(&m->system->fds.lock);
       Write32(fds_linux[0], fds[0]);
       Write32(fds_linux[1], fds[1]);
@@ -2407,6 +2554,15 @@ static int SysSocketpair(struct Machine *m, i32 family, i32 type, i32 protocol,
   }
   if (flags)
     UNLOCK(&m->system->exec_lock);
+  if (__builtin_expect(g_orbi_rr_enabled, 0) && OrbiRrIsRecord()) {
+    int saved_err = errno;
+    uint8_t sp_aux[12] = {0};
+    memcpy(sp_aux, fds_linux, 8);
+    memcpy(sp_aux + 8, &sp_vs0, 4);
+    OrbiVsockRecord(sp_vs0, ORBI_IO_SOCKETPAIR, sp_vs1, rc, rc < 0 ? saved_err : 0,
+                    rc == 0 ? sp_aux : NULL, rc == 0 ? 12U : 0U);
+    errno = saved_err;
+  }
   return rc;
 }
 
@@ -2480,6 +2636,21 @@ static int SysSocketName(struct Machine *m, i32 fildes, i64 sockaddr_addr,
   int rc;
   socklen_t addrlen;
   struct sockaddr_storage addr;
+  i32 vsid = __builtin_expect(g_orbi_rr_enabled, 0) ? OrbiGetFdVsockId(m, fildes) : -1;
+  if (vsid >= 0 && OrbiRrIsReplay()) {
+    int32_t rerr = 0;
+    const uint8_t *aux = NULL;
+    uint32_t alen = 0;
+    int64_t rret = OrbiVsockReplay(vsid, ORBI_IO_SOCKNAME, NULL, &rerr, &aux, &alen);
+    if (rret < 0) { errno = rerr; return -1; }
+    if (alen >= 4 && aux && sockaddr_addr && sockaddr_size_addr) {
+      u32 cap = LoadAddrSize(m, sockaddr_size_addr);
+      CopyToUserWrite(m, sockaddr_size_addr, (void *)aux, 4);
+      u32 copy_n = MIN(cap, alen - 4U);
+      if (copy_n > 0) CopyToUserWrite(m, sockaddr_addr, (void *)(aux + 4), copy_n);
+    }
+    return 0;
+  }
   addrlen = sizeof(addr);
   rc = SocketName(fildes, (struct sockaddr *)&addr, &addrlen);
   if (rc != -1) {
@@ -2487,6 +2658,20 @@ static int SysSocketName(struct Machine *m, i32 fildes, i64 sockaddr_addr,
                       (struct sockaddr *)&addr, addrlen) == -1) {
       rc = -1;
     }
+  }
+  if (vsid >= 0 && OrbiRrIsRecord()) {
+    int saved_err = errno;
+    uint8_t sbuf[4 + sizeof(struct sockaddr_storage_linux)] = {0};
+    uint32_t slen = 0;
+    if (rc != -1 && sockaddr_addr && sockaddr_size_addr &&
+        CopyFromUserRead(m, sbuf, sockaddr_size_addr, 4) == 0) {
+      u32 out_sz = MIN(Read32(sbuf), (u32)sizeof(struct sockaddr_storage_linux));
+      if (out_sz > 0) CopyFromUserRead(m, sbuf + 4, sockaddr_addr, out_sz);
+      slen = 4U + out_sz;
+    }
+    OrbiVsockRecord(vsid, ORBI_IO_SOCKNAME, 0, rc, rc < 0 ? saved_err : 0,
+                    slen ? sbuf : NULL, slen);
+    errno = saved_err;
   }
   return rc;
 }
@@ -2553,10 +2738,14 @@ static int SysAccept4(struct Machine *m, i32 fildes, i64 sockaddr_addr,
   struct sockaddr_storage addr;
   if (flags & ~(SOCK_CLOEXEC_LINUX | SOCK_NONBLOCK_LINUX))
     return einval();
+  u8 okind = 0;
+  i32 listen_vsid = -1;
   LOCK(&m->system->fds.lock);
   if ((fd = GetFd(&m->system->fds, fildes))) {
     socktype = fd->socktype;
     restartable = !fd->norestart;
+    okind = fd->orbi_kind;
+    listen_vsid = fd->orbi_vsock_id;
   }
   UNLOCK(&m->system->fds.lock);
   if (!fd) {
@@ -2567,33 +2756,65 @@ static int SysAccept4(struct Machine *m, i32 fildes, i64 sockaddr_addr,
     return -1;
   }
   if (socktype != SOCK_STREAM) {
-    // POSIX.1 and Linux require EOPNOTSUPP when called on a file
-    // descriptor that doesn't support accepting, i.e. SOCK_STREAM,
-    // but FreeBSD incorrectly returns EINVAL.
     return eopnotsupp();
   }
   if (!(lim = GetFileDescriptorLimit(m->system)))
     return emfile();
+  if (okind == 4 && listen_vsid >= 0 && __builtin_expect(g_orbi_rr_enabled, 0) && OrbiRrIsReplay()) {
+    int32_t child_vsid = -1, rerr = 0;
+    const uint8_t *aux = NULL;
+    uint32_t alen = 0;
+    int64_t rret = OrbiVsockReplay(listen_vsid, ORBI_IO_ACCEPT, &child_vsid, &rerr, &aux, &alen);
+    if (rret < 0) { errno = rerr; return -1; }
+    int sysflags = O_RDWR | (flags & SOCK_CLOEXEC_LINUX ? O_CLOEXEC : 0) |
+                   (flags & SOCK_NONBLOCK_LINUX ? O_NDELAY : 0);
+    int cfd = OrbiAllocReplayFd(m, (int)rret, sysflags, 4, SOCK_STREAM, child_vsid);
+    if (cfd >= 0 && alen >= 4 && aux && sockaddr_addr && sockaddr_size_addr) {
+      u32 hlen = 0;
+      memcpy(&hlen, aux, 4);
+      if (hlen > 0 && 4U + hlen <= alen) {
+        memcpy(&addr, aux + 4, MIN(hlen, (u32)sizeof(addr)));
+        StoreSockaddr(m, sockaddr_addr, sockaddr_size_addr,
+                      (struct sockaddr *)&addr, (socklen_t)hlen);
+      }
+    }
+    return cfd;
+  }
 #ifndef __linux
   if (!restartable && WaitForAcceptTimeout(m, fildes) == -1)
     return -1;
 #endif
+  memset(&addr, 0, sizeof(addr));
   addrlen = sizeof(addr);
   INTERRUPTIBLE(restartable,
                 newfd = VfsAccept(fildes, (struct sockaddr *)&addr, &addrlen));
+  int32_t acc_vsid = -1;
+  bool is_self_acc = false;
   if (newfd != -1) {
     if (newfd >= lim) {
       VfsClose(newfd);
       newfd = emfile();
     } else {
       FixupSock(newfd, flags);
+      if (okind == 4 && listen_vsid >= 0 && __builtin_expect(g_orbi_rr_enabled, 0) && OrbiRrIsRecord()) {
+        uint16_t pport = 0;
+        if (OrbiExtractLoopbackPort((const struct sockaddr *)&addr, &pport, false) &&
+            OrbiVsockConsumeSelfClientPort(pport)) {
+          is_self_acc = true;
+        } else {
+          acc_vsid = OrbiVsockAllocId();
+        }
+      }
+      struct Fd *cfd_obj = NULL;
       LOCK(&m->system->fds.lock);
       if (!(fd = GetFd(&m->system->fds, fildes)) ||
-          !ForkFd(&m->system->fds, fd, newfd,
-                  O_RDWR | (flags & SOCK_CLOEXEC_LINUX ? O_CLOEXEC : 0) |
-                      (flags & SOCK_NONBLOCK_LINUX ? O_NDELAY : 0))) {
+          !(cfd_obj = ForkFd(&m->system->fds, fd, newfd,
+                             O_RDWR | (flags & SOCK_CLOEXEC_LINUX ? O_CLOEXEC : 0) |
+                                 (flags & SOCK_NONBLOCK_LINUX ? O_NDELAY : 0)))) {
         VfsClose(newfd);
         newfd = -1;
+      } else {
+        cfd_obj->orbi_vsock_id = acc_vsid;
       }
       UNLOCK(&m->system->fds.lock);
       if (newfd != -1) {
@@ -2601,6 +2822,20 @@ static int SysAccept4(struct Machine *m, i32 fildes, i64 sockaddr_addr,
                       (struct sockaddr *)&addr, addrlen);
       }
     }
+  }
+  if (!is_self_acc && okind == 4 && listen_vsid >= 0 && __builtin_expect(g_orbi_rr_enabled, 0) && OrbiRrIsRecord()) {
+    int saved_err = errno;
+    uint8_t abuf[4 + sizeof(struct sockaddr_storage)];
+    uint32_t alen_out = 0;
+    if (newfd != -1 && addrlen > 0 && addrlen <= sizeof(addr)) {
+      u32 hl32 = (u32)addrlen;
+      memcpy(abuf, &hl32, 4);
+      memcpy(abuf + 4, &addr, hl32);
+      alen_out = 4U + hl32;
+    }
+    OrbiVsockRecord(listen_vsid, ORBI_IO_ACCEPT, acc_vsid, newfd,
+                    newfd < 0 ? saved_err : 0, alen_out ? abuf : NULL, alen_out);
+    errno = saved_err;
   }
   return newfd;
 }
@@ -2800,10 +3035,14 @@ static i64 SysSendto(struct Machine *m,  //
   struct msghdr msg;
   int len, hostflags;
   struct sockaddr_storage ss;
+  u8 okind = 0;
+  i32 vsid = -1;
   LOCK(&m->system->fds.lock);
   if ((fd = GetFd(&m->system->fds, fildes))) {
     socktype = fd->socktype;
     norestart = fd->norestart;
+    okind = fd->orbi_kind;
+    vsid = fd->orbi_vsock_id;
   } else {
     socktype = 0;
     norestart = false;
@@ -2815,6 +3054,13 @@ static i64 SysSendto(struct Machine *m,  //
     return einval();
   if ((hostflags = XlatSendFlags(flags, socktype)) == -1)
     return -1;
+  if (okind == 4 && vsid >= 0 && __builtin_expect(g_orbi_rr_enabled, 0) && OrbiRrIsReplay()) {
+    int32_t req_len = (int32_t)MIN(buflen, (u64)0x7fffffff);
+    int32_t rerr = 0;
+    int64_t rret = OrbiVsockReplay(vsid, ORBI_IO_SEND, &req_len, &rerr, NULL, NULL);
+    if (rret < 0) { errno = rerr; return HandleSigpipe(m, -1, flags); }
+    return rret;
+  }
   memset(&msg, 0, sizeof(msg));
   // "If sendto() is used on a connection-mode socket, the arguments
   // dest_addr and addrlen are ignored." ──Quoth the Linux Programmer's
@@ -2835,6 +3081,11 @@ static i64 SysSendto(struct Machine *m,  //
     INTERRUPTIBLE(!norestart, rc = VfsSendmsg(fildes, &msg, hostflags));
   }
   FreeIovs(&iv);
+  if (okind == 4 && vsid >= 0 && __builtin_expect(g_orbi_rr_enabled, 0) && OrbiRrIsRecord()) {
+    int saved_err = errno;
+    OrbiVsockRecord(vsid, ORBI_IO_SEND, 0, rc, rc < 0 ? saved_err : 0, NULL, 0);
+    errno = saved_err;
+  }
   return HandleSigpipe(m, rc, flags);
 }
 
@@ -2857,9 +3108,32 @@ static i64 SysRecvfrom(struct Machine *m,  //
     return -1;
   if (CheckSockaddr(m, sockaddr_addr, sockaddr_size_addr) == -1)
     return -1;
+  i32 vsid = __builtin_expect(g_orbi_rr_enabled, 0) ? OrbiGetFdVsockId(m, fildes) : -1;
+  if (vsid >= 0 && OrbiRrIsReplay()) {
+    int32_t rerr = 0;
+    const uint8_t *aux = NULL;
+    uint32_t alen = 0;
+    int64_t rret = OrbiVsockReplay(vsid, ORBI_IO_RECV, NULL, &rerr, &aux, &alen);
+    if (rret < 0) { errno = rerr; return -1; }
+    if (rret >= 0 && aux && alen >= 4U) {
+      u32 hlen = 0;
+      memcpy(&hlen, aux, 4);
+      if (hlen > 0 && 4U + hlen <= alen && sockaddr_addr && sockaddr_size_addr) {
+        memcpy(&addr, aux + 4, MIN(hlen, (u32)sizeof(addr)));
+        StoreSockaddr(m, sockaddr_addr, sockaddr_size_addr,
+                      (struct sockaddr *)&addr, (socklen_t)hlen);
+      }
+      u32 doff = 4U + hlen;
+      if (rret > 0 && doff < alen) {
+        size_t copy_n = MIN((size_t)rret, (size_t)(alen - doff));
+        CopyToUserWrite(m, bufaddr, (void *)(aux + doff), copy_n);
+      }
+    }
+    return rret;
+  }
   memset(&msg, 0, sizeof(msg));
+  memset(&addr, 0, sizeof(addr));
   if (sockaddr_addr && sockaddr_size_addr) {
-    memset(&addr, 0, sizeof(addr));
     msg.msg_name = &addr;
     msg.msg_namelen = sizeof(addr);
   }
@@ -2868,6 +3142,23 @@ static i64 SysRecvfrom(struct Machine *m,  //
     msg.msg_iov = iv.p;
     msg.msg_iovlen = iv.i;
     INTERRUPTIBLE(!norestart, rc = VfsRecvmsg(fildes, &msg, hostflags));
+    if (vsid >= 0 && OrbiRrIsRecord()) {
+      int saved_err = errno;
+      u32 hlen = (rc >= 0 && msg.msg_name && msg.msg_namelen <= sizeof(addr))
+                     ? (u32)msg.msg_namelen
+                     : 0U;
+      size_t pay = rc > 0 ? (size_t)rc : 0U;
+      size_t tot_aux = (rc >= 0) ? (4U + hlen + pay) : 0U;
+      uint8_t *abuf = tot_aux ? (uint8_t *)malloc(tot_aux) : NULL;
+      if (abuf) {
+        memcpy(abuf, &hlen, 4);
+        if (hlen) memcpy(abuf + 4, &addr, hlen);
+        if (pay) OrbiGatherIovs(&iv, abuf + 4 + hlen, pay);
+      }
+      OrbiVsockRecord(vsid, ORBI_IO_RECV, 0, rc, rc < 0 ? saved_err : 0, abuf, (uint32_t)tot_aux);
+      free(abuf);
+      errno = saved_err;
+    }
     if (rc != -1) {
       StoreSockaddr(m, sockaddr_addr, sockaddr_size_addr,
                     (struct sockaddr *)msg.msg_name, msg.msg_namelen);
@@ -2889,10 +3180,14 @@ static i64 SysSendmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
   struct msghdr msg;
   struct sockaddr_storage ss;
   const struct msghdr_linux *gm;
+  u8 okind = 0;
+  i32 vsid = -1;
   LOCK(&m->system->fds.lock);
   if ((fd = GetFd(&m->system->fds, fildes))) {
     socktype = fd->socktype;
     norestart = fd->norestart;
+    okind = fd->orbi_kind;
+    vsid = fd->orbi_vsock_id;
   } else {
     socktype = 0;
     norestart = false;
@@ -2904,6 +3199,12 @@ static i64 SysSendmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
     return -1;
   if (!(gm = (const struct msghdr_linux *)SchlepR(m, msgaddr, sizeof(*gm)))) {
     return -1;
+  }
+  if (okind == 4 && vsid >= 0 && __builtin_expect(g_orbi_rr_enabled, 0) && OrbiRrIsReplay()) {
+    int32_t rerr = 0, sub_len = 0;
+    int64_t rret = OrbiVsockReplay(vsid, ORBI_IO_SEND, &sub_len, &rerr, NULL, NULL);
+    if (rret < 0) { errno = rerr; return HandleSigpipe(m, -1, flags); }
+    return rret;
   }
   memset(&msg, 0, sizeof(msg));
   if (socktype != SOCK_STREAM && (len = Read32(gm->namelen)) > 0) {
@@ -2937,6 +3238,11 @@ static i64 SysSendmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
     INTERRUPTIBLE(!norestart, rc = VfsSendmsg(fildes, &msg, flags));
   }
   FreeIovs(&iv);
+  if (okind == 4 && vsid >= 0 && __builtin_expect(g_orbi_rr_enabled, 0) && OrbiRrIsRecord()) {
+    int saved_err = errno;
+    OrbiVsockRecord(vsid, ORBI_IO_SEND, 0, rc, rc < 0 ? saved_err : 0, NULL, 0);
+    errno = saved_err;
+  }
   return HandleSigpipe(m, rc, flags);
 }
 
@@ -2962,6 +3268,45 @@ static i64 SysRecvmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
     errno = EMSGSIZE;
     return -1;
   }
+  i32 vsid = __builtin_expect(g_orbi_rr_enabled, 0) ? OrbiGetFdVsockId(m, fildes) : -1;
+  if (vsid >= 0 && OrbiRrIsReplay()) {
+    int32_t rerr = 0;
+    const uint8_t *aux = NULL;
+    uint32_t alen = 0;
+    int64_t rret = OrbiVsockReplay(vsid, ORBI_IO_RECVMSG, NULL, &rerr, &aux, &alen);
+    if (rret < 0) { errno = rerr; return -1; }
+    InitIovs(&iv);
+    if (AppendIovsGuest(m, &iv, iovaddr, iovlen, PROT_WRITE) != -1) {
+      if (aux && alen >= 8U) {
+        u32 gflags = 0, hlen = 0;
+        memcpy(&gflags, aux, 4);
+        memcpy(&hlen, aux + 4, 4);
+        Write32(gm.flags, gflags);
+        Write64(gm.controllen, 0);
+        unassert(CopyToUserWrite(m, msgaddr, &gm, sizeof(gm)) != -1);
+        if (hlen > 0 && 8U + hlen <= alen && Read64(gm.name)) {
+          memcpy(&addr, aux + 8, MIN(hlen, (u32)sizeof(addr)));
+          StoreSockaddr(m, Read64(gm.name),
+                        msgaddr + offsetof(struct msghdr_linux, namelen),
+                        (struct sockaddr *)&addr, (socklen_t)hlen);
+        }
+        u32 doff = 8U + hlen;
+        if (rret > 0 && doff < alen) {
+          OrbiScatterIovs(&iv, aux + doff, MIN((size_t)rret, (size_t)(alen - doff)));
+        }
+      } else if (aux && alen >= 4U) {
+        /* Cross-API compatibility if recorded via read()/recvfrom() */
+        u32 hlen = 0;
+        memcpy(&hlen, aux, 4);
+        u32 doff = 4U + hlen;
+        if (rret > 0 && doff < alen) {
+          OrbiScatterIovs(&iv, aux + doff, MIN((size_t)rret, (size_t)(alen - doff)));
+        }
+      }
+    }
+    FreeIovs(&iv);
+    return rret;
+  }
   if (Read64(gm.controllen)) {
 #ifndef DISABLE_ANCILLARY
     msg.msg_control = AddToFreeList(m, calloc(1, kMaxAncillary));
@@ -2975,17 +3320,37 @@ static i64 SysRecvmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
   if ((rc = AppendIovsGuest(m, &iv, iovaddr, iovlen, PROT_WRITE)) != -1) {
     msg.msg_iov = iv.p;
     msg.msg_iovlen = iv.i;
+    memset(&addr, 0, sizeof(addr));
     if (Read64(gm.name)) {
-      memset(&addr, 0, sizeof(addr));
       msg.msg_name = &addr;
       msg.msg_namelen = sizeof(addr);
     }
     INTERRUPTIBLE(!norestart, rc = VfsRecvmsg(fildes, &msg, flags));
+    if (vsid >= 0 && OrbiRrIsRecord()) {
+      int saved_err = errno;
+      u32 gfl = rc >= 0 ? (u32)UnXlatMsgFlags(msg.msg_flags) : 0U;
+      u32 hlen = (rc >= 0 && msg.msg_name && msg.msg_namelen <= sizeof(addr))
+                     ? (u32)msg.msg_namelen
+                     : 0U;
+      size_t pay = rc > 0 ? (size_t)rc : 0U;
+      size_t tot_aux = (rc >= 0) ? (8U + hlen + pay) : 0U;
+      uint8_t *abuf = tot_aux ? (uint8_t *)malloc(tot_aux) : NULL;
+      if (abuf) {
+        memcpy(abuf, &gfl, 4);
+        memcpy(abuf + 4, &hlen, 4);
+        if (hlen) memcpy(abuf + 8, &addr, hlen);
+        if (pay) OrbiGatherIovs(&iv, abuf + 8 + hlen, pay);
+      }
+      OrbiVsockRecord(vsid, ORBI_IO_RECVMSG, 0, rc, rc < 0 ? saved_err : 0, abuf, (uint32_t)tot_aux);
+      free(abuf);
+      errno = saved_err;
+    }
     if (rc != -1) {
       Write32(gm.flags, UnXlatMsgFlags(msg.msg_flags));
       unassert(CopyToUserWrite(m, msgaddr, &gm, sizeof(gm)) != -1);
 #ifndef DISABLE_ANCILLARY
       if (ReceiveAncillary(m, &gm, &msg, flags) == -1) {
+        FreeIovs(&iv);
         return -1;
       }
 #endif
@@ -3118,6 +3483,19 @@ static int SysConnectBind(struct Machine *m, i32 fildes, i64 sockaddr_addr,
   } else {
     return -1;
   }
+  i32 vsid = __builtin_expect(g_orbi_rr_enabled, 0) ? OrbiGetFdVsockId(m, fildes) : -1;
+  uint16_t cb_op = (impl == VfsConnect) ? ORBI_IO_CONNECT : ORBI_IO_BIND;
+  if (vsid >= 0 && OrbiRrIsReplay()) {
+    int32_t rerr = 0;
+    int64_t rret = OrbiVsockReplay(vsid, cb_op, NULL, &rerr, NULL, NULL);
+    if (rret < 0) { errno = rerr; return -1; }
+    if (impl == VfsBind) {
+      LOCK(&m->system->fds.lock);
+      if ((fd = GetFd(&m->system->fds, fildes))) memcpy(&fd->saddr, &addr, sizeof(fd->saddr));
+      UNLOCK(&m->system->fds.lock);
+    }
+    return 0;
+  }
   INTERRUPTIBLE(!norestart,
                 (rc = impl(fildes, (const struct sockaddr *)&addr, addrlen)));
   if (rc != -1 && impl == VfsBind) {
@@ -3126,6 +3504,38 @@ static int SysConnectBind(struct Machine *m, i32 fildes, i64 sockaddr_addr,
       memcpy(&fd->saddr, &addr, sizeof(fd->saddr));
     }
     UNLOCK(&m->system->fds.lock);
+    if (vsid >= 0 && OrbiRrIsRecord()) {
+      struct sockaddr_storage bsa = {0};
+      socklen_t blen = sizeof(bsa);
+      uint16_t bport = 0;
+      if (VfsGetsockname(fildes, (struct sockaddr *)&bsa, &blen) == 0 &&
+          OrbiExtractLoopbackPort((const struct sockaddr *)&bsa, &bport, true)) {
+        OrbiVsockNoteSelfBind(vsid, bport);
+      }
+    }
+  }
+  if (vsid >= 0 && OrbiRrIsRecord()) {
+    int saved_err = errno;
+    uint16_t dport = 0;
+    if (impl == VfsConnect &&
+        (rc == 0 || (rc == -1 && (saved_err == EINPROGRESS || saved_err == EAGAIN))) &&
+        OrbiExtractLoopbackPort((const struct sockaddr *)&addr, &dport, false) &&
+        OrbiVsockCheckSelfConnectRecord(vsid, dport)) {
+      struct sockaddr_storage lsa = {0};
+      socklen_t llen = sizeof(lsa);
+      uint16_t sport = 0;
+      if (VfsGetsockname(fildes, (struct sockaddr *)&lsa, &llen) == 0 &&
+          OrbiExtractLoopbackPort((const struct sockaddr *)&lsa, &sport, true)) {
+        OrbiVsockNoteSelfClientPort(sport);
+      }
+      LOCK(&m->system->fds.lock);
+      if ((fd = GetFd(&m->system->fds, fildes))) fd->orbi_vsock_id = -1;
+      UNLOCK(&m->system->fds.lock);
+      errno = saved_err;
+      return rc;
+    }
+    OrbiVsockRecord(vsid, cb_op, 0, rc, rc < 0 ? saved_err : 0, NULL, 0);
+    errno = saved_err;
   }
   return rc;
 }
@@ -3262,8 +3672,29 @@ static int SetsockoptTimeout(struct Machine *m, i32 fildes, int sysoptname,
   return rc;
 }
 
+static int SysSetsockoptImpl(struct Machine *m, i32 fildes, i32 level, i32 optname,
+                             i64 optvaladdr, u32 optvalsize);
+
 static int SysSetsockopt(struct Machine *m, i32 fildes, i32 level, i32 optname,
                          i64 optvaladdr, u32 optvalsize) {
+  i32 vsid = __builtin_expect(g_orbi_rr_enabled, 0) ? OrbiGetFdVsockId(m, fildes) : -1;
+  if (vsid >= 0 && OrbiRrIsReplay()) {
+    int32_t rerr = 0;
+    int64_t rret = OrbiVsockReplay(vsid, ORBI_IO_SETSOCKOPT, NULL, &rerr, NULL, NULL);
+    if (rret < 0) { errno = rerr; return -1; }
+    return 0;
+  }
+  int rc = SysSetsockoptImpl(m, fildes, level, optname, optvaladdr, optvalsize);
+  if (vsid >= 0 && OrbiRrIsRecord()) {
+    int saved_err = errno;
+    OrbiVsockRecord(vsid, ORBI_IO_SETSOCKOPT, 0, rc, rc < 0 ? saved_err : 0, NULL, 0);
+    errno = saved_err;
+  }
+  return rc;
+}
+
+static int SysSetsockoptImpl(struct Machine *m, i32 fildes, i32 level, i32 optname,
+                             i64 optvaladdr, u32 optvalsize) {
   void *optval;
   int syslevel, sysoptname;
   switch (level) {
@@ -3295,8 +3726,47 @@ static int SysSetsockopt(struct Machine *m, i32 fildes, i32 level, i32 optname,
   return VfsSetsockopt(fildes, syslevel, sysoptname, optval, optvalsize);
 }
 
+static int SysGetsockoptImpl(struct Machine *m, i32 fildes, i32 level, i32 optname,
+                             i64 optvaladdr, i64 optvalsizeaddr);
+
 static int SysGetsockopt(struct Machine *m, i32 fildes, i32 level, i32 optname,
                          i64 optvaladdr, i64 optvalsizeaddr) {
+  i32 vsid = __builtin_expect(g_orbi_rr_enabled, 0) ? OrbiGetFdVsockId(m, fildes) : -1;
+  if (vsid >= 0 && OrbiRrIsReplay()) {
+    int32_t rerr = 0;
+    const uint8_t *aux = NULL;
+    uint32_t alen = 0;
+    int64_t rret = OrbiVsockReplay(vsid, ORBI_IO_GETSOCKOPT, NULL, &rerr, &aux, &alen);
+    if (rret < 0) { errno = rerr; return -1; }
+    if (alen >= 4 && aux && optvalsizeaddr) {
+      u8 in_sz[4] = {0};
+      CopyFromUserRead(m, in_sz, optvalsizeaddr, 4);
+      u32 cap = Read32(in_sz);
+      CopyToUserWrite(m, optvalsizeaddr, (void *)aux, 4);
+      u32 copy_n = MIN(cap, alen - 4U);
+      if (copy_n > 0 && optvaladdr) CopyToUserWrite(m, optvaladdr, (void *)(aux + 4), copy_n);
+    }
+    return 0;
+  }
+  int rc = SysGetsockoptImpl(m, fildes, level, optname, optvaladdr, optvalsizeaddr);
+  if (vsid >= 0 && OrbiRrIsRecord()) {
+    int saved_err = errno;
+    uint8_t gbuf[4 + 256] = {0};
+    uint32_t glen = 0;
+    if (rc != -1 && optvalsizeaddr && CopyFromUserRead(m, gbuf, optvalsizeaddr, 4) == 0) {
+      u32 out_sz = MIN(Read32(gbuf), 256U);
+      if (out_sz > 0 && optvaladdr) CopyFromUserRead(m, gbuf + 4, optvaladdr, out_sz);
+      glen = 4U + out_sz;
+    }
+    OrbiVsockRecord(vsid, ORBI_IO_GETSOCKOPT, 0, rc, rc < 0 ? saved_err : 0,
+                    glen ? gbuf : NULL, glen);
+    errno = saved_err;
+  }
+  return rc;
+}
+
+static int SysGetsockoptImpl(struct Machine *m, i32 fildes, i32 level, i32 optname,
+                             i64 optvaladdr, i64 optvalsizeaddr) {
   int rc;
   void *optval;
   socklen_t optvalsize;
@@ -3373,12 +3843,16 @@ static i64 SysRead(struct Machine *m, i32 fildes, i64 addr, u64 size) {
   ssize_t (*readv_impl)(int, const struct iovec *, int);
   if (size > NUMERIC_MAX(size_t))
     return eoverflow();
+  u8 okind = 0;
+  i32 vsid = -1;
   LOCK(&m->system->fds.lock);
   if ((fd = GetFd(&m->system->fds, fildes))) {
     unassert(fd->cb);
     unassert(readv_impl = fd->cb->readv);
     oflags = fd->oflags;
     norestart = fd->norestart;
+    okind = fd->orbi_kind;
+    vsid = fd->orbi_vsock_id;
   } else {
     readv_impl = 0;
     oflags = 0;
@@ -3389,16 +3863,48 @@ static i64 SysRead(struct Machine *m, i32 fildes, i64 addr, u64 size) {
     return -1;
   if ((oflags & O_ACCMODE) == O_WRONLY)
     return ebadf();
+  if (okind == 4 && vsid >= 0 && __builtin_expect(g_orbi_rr_enabled, 0) && OrbiRrIsReplay()) {
+    int32_t rerr = 0;
+    const uint8_t *aux = NULL;
+    uint32_t alen = 0;
+    int64_t rret = OrbiVsockReplay(vsid, ORBI_IO_RECV, NULL, &rerr, &aux, &alen);
+    if (rret < 0) { errno = rerr; return -1; }
+    if (rret > 0 && aux && alen >= 4U) {
+      u32 hlen = 0;
+      memcpy(&hlen, aux, 4);
+      u32 doff = 4U + hlen;
+      if (doff < alen) {
+        size_t cn = MIN((size_t)rret, MIN((size_t)size, (size_t)(alen - doff)));
+        CopyToUserWrite(m, addr, (void *)(aux + doff), cn);
+        SetWriteAddr(m, addr, cn);
+      }
+    }
+    return rret;
+  }
   if (size) {
     InitIovs(&iv);
     if ((rc = AppendIovsReal(m, &iv, addr, size, PROT_WRITE)) != -1) {
       INTERRUPTIBLE(!norestart, rc = readv_impl(fildes, iv.p, iv.i));
+      if (okind == 4 && vsid >= 0 && __builtin_expect(g_orbi_rr_enabled, 0) && OrbiRrIsRecord()) {
+        int saved_err = errno;
+        size_t pay = rc > 0 ? (size_t)rc : 0U;
+        size_t tot_aux = rc >= 0 ? (4U + pay) : 0U;
+        uint8_t *abuf = tot_aux ? (uint8_t *)calloc(1, tot_aux) : NULL;
+        if (abuf && pay) OrbiGatherIovs(&iv, abuf + 4, pay);
+        OrbiVsockRecord(vsid, ORBI_IO_RECV, 0, rc, rc < 0 ? saved_err : 0, abuf, (uint32_t)tot_aux);
+        free(abuf);
+        errno = saved_err;
+      }
       if (rc != -1)
         SetWriteAddr(m, addr, rc);
     }
     FreeIovs(&iv);
   } else {
     rc = 0;
+    if (okind == 4 && vsid >= 0 && __builtin_expect(g_orbi_rr_enabled, 0) && OrbiRrIsRecord()) {
+      u32 z = 0;
+      OrbiVsockRecord(vsid, ORBI_IO_RECV, 0, 0, 0, &z, 4);
+    }
   }
   return rc;
 }
@@ -3412,12 +3918,16 @@ static i64 SysWrite(struct Machine *m, i32 fildes, i64 addr, u64 size) {
   ssize_t (*writev_impl)(int, const struct iovec *, int);
   if (size > NUMERIC_MAX(size_t))
     return eoverflow();
+  u8 okind = 0;
+  i32 vsid = -1;
   LOCK(&m->system->fds.lock);
   if ((fd = GetFd(&m->system->fds, fildes))) {
     unassert(fd->cb);
     unassert(writev_impl = fd->cb->writev);
     oflags = fd->oflags;
     norestart = fd->norestart;
+    okind = fd->orbi_kind;
+    vsid = fd->orbi_vsock_id;
   } else {
     writev_impl = 0;
     oflags = 0;
@@ -3428,6 +3938,13 @@ static i64 SysWrite(struct Machine *m, i32 fildes, i64 addr, u64 size) {
     return -1;
   if ((oflags & O_ACCMODE) == O_RDONLY)
     return ebadf();
+  if (okind == 4 && vsid >= 0 && __builtin_expect(g_orbi_rr_enabled, 0) && OrbiRrIsReplay()) {
+    int32_t req_len = (int32_t)MIN(size, (u64)0x7fffffff);
+    int32_t rerr = 0;
+    int64_t rret = OrbiVsockReplay(vsid, ORBI_IO_SEND, &req_len, &rerr, NULL, NULL);
+    if (rret < 0) { errno = rerr; return HandleSigpipe(m, -1, 0); }
+    return rret;
+  }
   if (size) {
     InitIovs(&iv);
     if ((rc = AppendIovsReal(m, &iv, addr, size, PROT_READ)) != -1) {
@@ -3435,8 +3952,6 @@ static i64 SysWrite(struct Machine *m, i32 fildes, i64 addr, u64 size) {
       if (rc != -1)
         SetReadAddr(m, addr, rc);
 #ifndef __linux
-      // bsds say ENOBUFS when a unix socket fills up with tiny writes,
-      // whereas linux would say EAGAIN if the socket is non-blocking
       if (rc == -1 && errno == ENOBUFS && (oflags & O_NONBLOCK))
         errno = EAGAIN;
 #endif
@@ -3444,6 +3959,11 @@ static i64 SysWrite(struct Machine *m, i32 fildes, i64 addr, u64 size) {
     FreeIovs(&iv);
   } else {
     rc = 0;
+  }
+  if (okind == 4 && vsid >= 0 && __builtin_expect(g_orbi_rr_enabled, 0) && OrbiRrIsRecord()) {
+    int saved_err = errno;
+    OrbiVsockRecord(vsid, ORBI_IO_SEND, 0, rc, rc < 0 ? saved_err : 0, NULL, 0);
+    errno = saved_err;
   }
   return HandleSigpipe(m, rc, 0);
 }
@@ -3548,12 +4068,16 @@ static i64 SysPreadv2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
   }
   if (iovlen > IOV_MAX_LINUX)
     return einval();
+  u8 okind = 0;
+  i32 vsid = -1;
   LOCK(&m->system->fds.lock);
   if ((fd = GetFd(&m->system->fds, fildes))) {
     unassert(fd->cb);
     unassert(readv_impl = fd->cb->readv);
     oflags = fd->oflags;
     norestart = fd->norestart;
+    okind = fd->orbi_kind;
+    vsid = fd->orbi_vsock_id;
   } else {
     readv_impl = 0;
     oflags = 0;
@@ -3564,12 +4088,40 @@ static i64 SysPreadv2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
     return -1;
   if ((oflags & O_ACCMODE) == O_WRONLY)
     return ebadf();
+  if (okind == 4 && vsid >= 0 && offset == -1 && __builtin_expect(g_orbi_rr_enabled, 0) && OrbiRrIsReplay()) {
+    int32_t rerr = 0;
+    const uint8_t *aux = NULL;
+    uint32_t alen = 0;
+    int64_t rret = OrbiVsockReplay(vsid, ORBI_IO_RECV, NULL, &rerr, &aux, &alen);
+    if (rret < 0) { errno = rerr; return -1; }
+    if (rret > 0 && iovlen && aux && alen >= 4U) {
+      InitIovs(&iv);
+      if (AppendIovsGuest(m, &iv, iovaddr, iovlen, PROT_WRITE) != -1) {
+        u32 hlen = 0;
+        memcpy(&hlen, aux, 4);
+        u32 doff = 4U + hlen;
+        if (doff < alen) OrbiScatterIovs(&iv, aux + doff, MIN((size_t)rret, (size_t)(alen - doff)));
+      }
+      FreeIovs(&iv);
+    }
+    return rret;
+  }
   if (iovlen) {
     InitIovs(&iv);
     if ((rc = AppendIovsGuest(m, &iv, iovaddr, iovlen, PROT_WRITE)) != -1) {
       if (iv.i) {
         if (offset == -1) {
           INTERRUPTIBLE(!norestart, rc = readv_impl(fildes, iv.p, iv.i));
+          if (okind == 4 && vsid >= 0 && __builtin_expect(g_orbi_rr_enabled, 0) && OrbiRrIsRecord()) {
+            int saved_err = errno;
+            size_t pay = rc > 0 ? (size_t)rc : 0U;
+            size_t tot_aux = rc >= 0 ? (4U + pay) : 0U;
+            uint8_t *abuf = tot_aux ? (uint8_t *)calloc(1, tot_aux) : NULL;
+            if (abuf && pay) OrbiGatherIovs(&iv, abuf + 4, pay);
+            OrbiVsockRecord(vsid, ORBI_IO_RECV, 0, rc, rc < 0 ? saved_err : 0, abuf, (uint32_t)tot_aux);
+            free(abuf);
+            errno = saved_err;
+          }
         } else if (offset < 0) {
           return einval();
         } else if (offset > NUMERIC_MAX(off_t)) {
@@ -3602,12 +4154,16 @@ static i64 SysPwritev2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
   }
   if (iovlen > IOV_MAX_LINUX)
     return einval();
+  u8 okind = 0;
+  i32 vsid = -1;
   LOCK(&m->system->fds.lock);
   if ((fd = GetFd(&m->system->fds, fildes))) {
     unassert(fd->cb);
     unassert(writev_impl = fd->cb->writev);
     oflags = fd->oflags;
     norestart = fd->norestart;
+    okind = fd->orbi_kind;
+    vsid = fd->orbi_vsock_id;
   } else {
     writev_impl = 0;
     oflags = 0;
@@ -3618,12 +4174,23 @@ static i64 SysPwritev2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
     return -1;
   if ((oflags & O_ACCMODE) == O_RDONLY)
     return ebadf();
+  if (okind == 4 && vsid >= 0 && offset == -1 && __builtin_expect(g_orbi_rr_enabled, 0) && OrbiRrIsReplay()) {
+    int32_t rerr = 0, sub_len = 0;
+    int64_t rret = OrbiVsockReplay(vsid, ORBI_IO_SEND, &sub_len, &rerr, NULL, NULL);
+    if (rret < 0) { errno = rerr; return HandleSigpipe(m, -1, 0); }
+    return rret;
+  }
   if (iovlen) {
     InitIovs(&iv);
     if ((rc = AppendIovsGuest(m, &iv, iovaddr, iovlen, PROT_READ)) != -1) {
       if (iv.i) {
         if (offset == -1) {
           INTERRUPTIBLE(!norestart, rc = writev_impl(fildes, iv.p, iv.i));
+          if (okind == 4 && vsid >= 0 && __builtin_expect(g_orbi_rr_enabled, 0) && OrbiRrIsRecord()) {
+            int saved_err = errno;
+            OrbiVsockRecord(vsid, ORBI_IO_SEND, 0, rc, rc < 0 ? saved_err : 0, NULL, 0);
+            errno = saved_err;
+          }
           rc = HandleSigpipe(m, rc, 0);
         } else if (offset < 0) {
           return einval();
@@ -3953,6 +4520,13 @@ static int SysFstat(struct Machine *m, i32 fd, i64 staddr) {
   struct stat st;
   struct stat_linux gst;
   if ((rc = VfsFstat(fd, &st)) != -1) {
+    if (__builtin_expect(g_orbi_rr_enabled, 0) && OrbiGetFdKind(m, fd) == 4) {
+      struct Fd *fdo;
+      LOCK(&m->system->fds.lock);
+      fdo = GetFd(&m->system->fds, fd);
+      if (fdo && fdo->socktype) st.st_mode = (st.st_mode & ~S_IFMT) | S_IFSOCK;
+      UNLOCK(&m->system->fds.lock);
+    }
     XlatStatToLinux(&gst, &st);
     if (CopyToUserWrite(m, staddr, &gst, sizeof(gst)) == -1)
       rc = -1;
@@ -4266,11 +4840,37 @@ static int SysFlock(struct Machine *m, i32 fd, i32 lock) {
 }
 
 static int SysShutdown(struct Machine *m, i32 fd, i32 how) {
-  return VfsShutdown(fd, XlatShutdown(how));
+  i32 vsid = __builtin_expect(g_orbi_rr_enabled, 0) ? OrbiGetFdVsockId(m, fd) : -1;
+  if (vsid >= 0 && OrbiRrIsReplay()) {
+    int32_t rerr = 0;
+    int64_t rret = OrbiVsockReplay(vsid, ORBI_IO_SHUTDOWN, NULL, &rerr, NULL, NULL);
+    if (rret < 0) { errno = rerr; return -1; }
+    return 0;
+  }
+  int rc = VfsShutdown(fd, XlatShutdown(how));
+  if (vsid >= 0 && OrbiRrIsRecord()) {
+    int saved_err = errno;
+    OrbiVsockRecord(vsid, ORBI_IO_SHUTDOWN, 0, rc, rc < 0 ? saved_err : 0, NULL, 0);
+    errno = saved_err;
+  }
+  return rc;
 }
 
 static int SysListen(struct Machine *m, i32 fd, i32 backlog) {
-  return VfsListen(fd, backlog);
+  i32 vsid = __builtin_expect(g_orbi_rr_enabled, 0) ? OrbiGetFdVsockId(m, fd) : -1;
+  if (vsid >= 0 && OrbiRrIsReplay()) {
+    int32_t rerr = 0;
+    int64_t rret = OrbiVsockReplay(vsid, ORBI_IO_LISTEN, NULL, &rerr, NULL, NULL);
+    if (rret < 0) { errno = rerr; return -1; }
+    return 0;
+  }
+  int rc = VfsListen(fd, backlog);
+  if (vsid >= 0 && OrbiRrIsRecord()) {
+    int saved_err = errno;
+    OrbiVsockRecord(vsid, ORBI_IO_LISTEN, 0, rc, rc < 0 ? saved_err : 0, NULL, 0);
+    errno = saved_err;
+  }
+  return rc;
 }
 
 static int SysMkdirat(struct Machine *m, i32 dirfd, i64 path, i32 mode) {
@@ -6051,16 +6651,34 @@ static i32 Select(struct Machine *m,          //
       break;
     }
     int k = 0;
+    int vrc = 0;
     bool bad_fd = false;
+    bool has_vsock_wait = false;
     LOCK(&m->system->fds.lock);
     for (fildes = 0; fildes < nfds; ++fildes) {
       short evs = ((FD_ISSET(fildes, &readfds) ? POLLIN : 0) |
                    (FD_ISSET(fildes, &writefds) ? POLLOUT : 0) |
                    (FD_ISSET(fildes, &exceptfds) ? POLLPRI : 0));
       if (!evs) continue;
-      if (!GetFd(&m->system->fds, fildes)) {
+      struct Fd *sfd = GetFd(&m->system->fds, fildes);
+      if (!sfd) {
         bad_fd = true;
         break;
+      }
+      if (__builtin_expect(g_orbi_rr_enabled, 0) && OrbiRrIsReplay() &&
+          sfd->orbi_kind == 4 && sfd->orbi_vsock_id >= 0) {
+        u32 want_ep = ((evs & POLLIN) ? 0x001U : 0U) | ((evs & POLLOUT) ? 0x004U : 0U);
+        u32 rev_ep = OrbiVsockPollEvents(sfd->orbi_vsock_id, want_ep);
+        has_vsock_wait = true;
+        if (FD_ISSET(fildes, &readfds) && (rev_ep & (0x001U | 0x008U | 0x010U))) {
+          ++vrc;
+          FD_SET(fildes, &readyreadfds);
+        }
+        if (FD_ISSET(fildes, &writefds) && (rev_ep & (0x004U | 0x008U))) {
+          ++vrc;
+          FD_SET(fildes, &readywritefds);
+        }
+        continue;
       }
       pfds[k].fd = fildes;
       pfds[k].events = evs;
@@ -6072,9 +6690,15 @@ static i32 Select(struct Machine *m,          //
       rc = ebadf();
       break;
     }
+    if (vrc > 0) {
+      rc = vrc;
+      break;
+    }
 
     int wait_ms = -1;
-    if (timeoutp) {
+    if (has_vsock_wait) {
+      wait_ms = (timeoutp && CompareTime(GetTime(), deadline) >= 0) ? 0 : 1;
+    } else if (timeoutp) {
       if (__builtin_expect(g_orbi_warp_enabled, 0) && sel_target_virt > 0) {
         int64_t rv = sel_target_virt - OrbiRrNowVirtMonoNs();
         wait_ms = (rv <= 0) ? 0 : 2;
@@ -6302,6 +6926,8 @@ static int Poll(struct Machine *m, i64 fdsaddr, u64 nfds,
     }
 
     bool has_nval = false;
+    bool has_vsock_wait = false;
+    int vrc = 0;
     LOCK(&m->system->fds.lock);
     for (i = 0; i < nfds; ++i) {
       Write16(gfds[i].revents, 0);
@@ -6312,12 +6938,32 @@ static int Poll(struct Machine *m, i64 fdsaddr, u64 nfds,
         hfds[i].revents = 0;
         continue;
       }
-      if (!GetFd(&m->system->fds, fildes)) {
+      struct Fd *pfd_obj = GetFd(&m->system->fds, fildes);
+      if (!pfd_obj) {
         hfds[i].fd = -1;
         hfds[i].events = 0;
         hfds[i].revents = POLLNVAL;
         Write16(gfds[i].revents, POLLNVAL_LINUX);
         has_nval = true;
+      } else if (__builtin_expect(g_orbi_rr_enabled, 0) && OrbiRrIsReplay() &&
+                 pfd_obj->orbi_kind == 4 && pfd_obj->orbi_vsock_id >= 0) {
+        ev = Read16(gfds[i].events);
+        u32 want_ep = (((ev & (POLLIN_LINUX | 0x0040)) ? 0x001U : 0U) |
+                       ((ev & (POLLOUT_LINUX | 0x0100)) ? 0x004U : 0U));
+        u32 rev_ep = OrbiVsockPollEvents(pfd_obj->orbi_vsock_id, want_ep);
+        has_vsock_wait = true;
+        hfds[i].fd = -1;
+        hfds[i].events = 0;
+        hfds[i].revents = 0;
+        int out_ev = 0;
+        if (rev_ep & 0x001U) out_ev |= POLLIN_LINUX;
+        if (rev_ep & 0x004U) out_ev |= POLLOUT_LINUX;
+        if (rev_ep & 0x008U) out_ev |= POLLERR_LINUX;
+        if (rev_ep & 0x010U) out_ev |= POLLHUP_LINUX;
+        if (out_ev) {
+          Write16(gfds[i].revents, out_ev);
+          ++vrc;
+        }
       } else {
         ev = Read16(gfds[i].events);
         hfds[i].fd = fildes;
@@ -6329,7 +6975,7 @@ static int Poll(struct Machine *m, i64 fdsaddr, u64 nfds,
     }
     UNLOCK(&m->system->fds.lock);
 
-    if (has_nval) {
+    if (has_nval || vrc > 0) {
       rc = 0;
       for (i = 0; i < nfds; ++i) {
         if (Read16(gfds[i].revents)) ++rc;
@@ -6338,7 +6984,9 @@ static int Poll(struct Machine *m, i64 fdsaddr, u64 nfds,
     }
 
     int wait_ms = -1;
-    if (deadline.tv_sec != GetMaxTime().tv_sec) {
+    if (has_vsock_wait) {
+      wait_ms = (deadline.tv_sec != GetMaxTime().tv_sec && CompareTime(GetTime(), deadline) >= 0) ? 0 : 1;
+    } else if (deadline.tv_sec != GetMaxTime().tv_sec) {
       if (__builtin_expect(g_orbi_warp_enabled, 0) && poll_target_virt > 0) {
         int64_t rv = poll_target_virt - OrbiRrNowVirtMonoNs();
         wait_ms = (rv <= 0) ? 0 : 2;

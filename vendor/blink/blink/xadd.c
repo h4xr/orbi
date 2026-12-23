@@ -61,7 +61,7 @@ void OpXaddEvqpGvqp(P) {
 #if CAN_64BIT
     if (Lock(rde) && !((uintptr_t)p & 7)) {
       if (__builtin_expect(g_orbi_chaos || g_orbi_weak_memory, 0)) OrbiChaosPoint();
-      if (__builtin_expect(g_orbi_sched_rr_enabled, 0)) OrbiRrSchedBegin();
+      if (__builtin_expect(g_orbi_sched_rr_enabled, 0)) OrbiRrSchedBeginAddr(p);
       x = atomic_load_explicit((_Atomic(u64) *)p, memory_order_acquire);
       y = atomic_load_explicit((_Atomic(u64) *)q, memory_order_relaxed);
       y = Little64(y);
@@ -94,7 +94,7 @@ void OpXaddEvqpGvqp(P) {
     u32 x, y, z;
     if (Lock(rde) && !((uintptr_t)p & 3)) {
       if (__builtin_expect(g_orbi_chaos || g_orbi_weak_memory, 0)) OrbiChaosPoint();
-      if (__builtin_expect(g_orbi_sched_rr_enabled, 0)) OrbiRrSchedBegin();
+      if (__builtin_expect(g_orbi_sched_rr_enabled, 0)) OrbiRrSchedBeginAddr(p);
       x = atomic_load_explicit((_Atomic(u32) *)p, memory_order_acquire);
       y = atomic_load_explicit((_Atomic(u32) *)q, memory_order_relaxed);
       y = Little32(y);
