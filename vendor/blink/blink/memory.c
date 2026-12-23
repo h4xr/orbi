@@ -197,7 +197,7 @@ u64 FindPageTableEntry(struct Machine *m, u64 page) {
   if (UNLIKELY(!m->tlb_gen)) {
     m->tlb_gen = 1;
   }
-  tlbkey = (page >> 12) & (ARRAYLEN(m->tlb) - 1);
+  tlbkey = OrbiTlbIndex(page);
   if (LIKELY(!m->insyscall && m->tlb[tlbkey].gen == m->tlb_gen &&
              m->tlb[tlbkey].page == page &&
              ((entry = m->tlb[tlbkey].entry) & PAGE_V))) {
@@ -281,7 +281,7 @@ MapError:
       }
       LOCK(&m->system->mmap_lock);
       if (IsFullyUnmapped(m->system, (i64)page, 4096)) {
-        (void)ReserveVirtual(m->system, (i64)page, 4096, lkey | PAGE_RSRV, -1, 0, false, true);
+        (void)ReserveVirtual(m->system, (i64)page, 4096, lkey & ~(u64)PAGE_RSRV, -1, 0, false, true);
       }
       UNLOCK(&m->system->mmap_lock);
       goto TryAgain;
@@ -300,7 +300,7 @@ static u8 *LookupAddress2Impl(struct Machine *m, i64 virt, u64 mask, u64 need, b
   if (LIKELY(!m->insyscall && !m->metal && m->mode.omode == XED_MODE_LONG &&
              !atomic_load_explicit(&m->invalidated, memory_order_relaxed))) {
     i64 vpage = virt & -4096;
-    struct MachineTlb *te = &m->tlb[(vpage >> 12) & (ARRAYLEN(m->tlb) - 1)];
+    struct MachineTlb *te = &m->tlb[OrbiTlbIndex((u64)vpage)];
     if (LIKELY(te->gen == m->tlb_gen && te->page == vpage && te->host != NULL)) {
       if (!(need & PAGE_RW)) {
         if (LIKELY((te->entry & mask) == need)) return te->host + (virt & 4095);
@@ -498,7 +498,7 @@ static u8 *ReserveAddressImpl(struct Machine *m, i64 v, size_t n, bool writable,
   if (LIKELY(!m->insyscall && !m->metal && Cpl(m) == 3 && ((v & 4095) + n <= 4096) &&
              !atomic_load_explicit(&m->invalidated, memory_order_relaxed))) {
     i64 vpage = v & -4096;
-    struct MachineTlb *te = &m->tlb[(vpage >> 12) & (ARRAYLEN(m->tlb) - 1)];
+    struct MachineTlb *te = &m->tlb[OrbiTlbIndex((u64)vpage)];
     if (LIKELY(te->gen == m->tlb_gen && te->page == vpage && te->host != NULL)) {
       if (!writable) {
         if (LIKELY(te->entry & PAGE_U)) {
@@ -613,6 +613,22 @@ static u8 *AccessRam2(struct Machine *m, i64 v, size_t n, void *p[2], u8 *tmp,
 }
 
 u8 *AccessRam(struct Machine *m, i64 v, size_t n, void *p[2], u8 *tmp, bool d) {
+  if (LIKELY(!g_orbi_weak_memory && !m->insyscall && !m->metal &&
+             m->mode.omode == XED_MODE_LONG && ((v & 4095) + n <= 4096) &&
+             !atomic_load_explicit(&m->invalidated, memory_order_relaxed))) {
+    i64 vpage = v & -4096;
+    struct MachineTlb *te = &m->tlb[OrbiTlbIndex((u64)vpage)];
+    if (LIKELY(te->gen == m->tlb_gen && te->page == vpage && te->host != NULL)) {
+      if (d) {
+        if (LIKELY(te->entry & PAGE_U)) return te->host + (v & 4095);
+      } else {
+        if (LIKELY((te->entry & (PAGE_U | PAGE_RW | PAGE_XD)) ==
+                   (PAGE_U | PAGE_RW | PAGE_XD))) {
+          return te->host + (v & 4095);
+        }
+      }
+    }
+  }
   return AccessRam2(m, v, n, p, tmp, d, !d);
 }
 

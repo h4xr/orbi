@@ -43,6 +43,12 @@ extern bool g_orbi_weak_memory;
 extern bool g_orbi_rr_recorded_chaos;
 extern _Thread_local int g_orbi_sb_count;
 extern atomic_uint_fast64_t g_orbi_chaos_hits;
+extern atomic_uint_fast64_t g_orbi_chaos_delays;
+extern atomic_uint_fast64_t g_orbi_chaos_sites;
+extern bool g_orbi_chaos_stats;
+
+void OrbiChaosNoteSite(uint64_t pc, bool delayed);
+void OrbiChaosPrintSummaryIfRequested(void);
 
 void OrbiRrInit(void);
 void OrbiRrFlush(void);

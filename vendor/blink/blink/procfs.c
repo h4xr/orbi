@@ -21,12 +21,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include "atomic.h"
+#include "bus.h"
 #include "errno.h"
 #include "log.h"
 #include "machine.h"
+#include "pml4t.h"
 #include "timespec.h"
 #include "util.h"
 #include "vfs.h"
+#include "x86.h"
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
@@ -131,9 +134,11 @@ enum {
   PROCFS_PIDDIR_STAT_TYPE,
   PROCFS_PIDDIR_STATM_TYPE,
   PROCFS_PIDDIR_CMDLINE_TYPE,
+  PROCFS_PIDDIR_ENVIRON_TYPE,
   PROCFS_PIDDIR_MAPS_TYPE,
   PROCFS_PIDDIR_FDDIR_TYPE,
-  PROCFS_PIDDIR_LAST_TYPE = PROCFS_PIDDIR_FDDIR_TYPE
+  PROCFS_PIDDIR_TASK_TYPE,
+  PROCFS_PIDDIR_LAST_TYPE = PROCFS_PIDDIR_TASK_TYPE
 };
 
 static int ProcfsRootReaddir(struct VfsInfo *, struct dirent *);
@@ -154,7 +159,9 @@ static int ProcfsPiddirStatusRead(struct VfsInfo *, struct ProcfsOpenFile *);
 static int ProcfsPiddirStatRead(struct VfsInfo *, struct ProcfsOpenFile *);
 static int ProcfsPiddirStatmRead(struct VfsInfo *, struct ProcfsOpenFile *);
 static int ProcfsPiddirCmdlineRead(struct VfsInfo *, struct ProcfsOpenFile *);
+static int ProcfsPiddirEnvironRead(struct VfsInfo *, struct ProcfsOpenFile *);
 static int ProcfsPiddirMapsRead(struct VfsInfo *, struct ProcfsOpenFile *);
+static int ProcfsPiddirTaskReaddir(struct VfsInfo *, struct dirent *);
 
 static struct ProcfsInfo g_defaultinfos[] = {
     [PROCFS_ROOT_INO] = {PROCFS_ROOT_INO, S_IFDIR | 0555, 0, 0,
@@ -217,6 +224,10 @@ static struct ProcfsInfo g_piddirinfos[] = {
         PROCFS_PIDDIR_TYPE] = {0, S_IFREG | 0444, 0, 0,
                                PROCFS_PIDDIR_CMDLINE_TYPE, 0, "cmdline",
                                .read = ProcfsPiddirCmdlineRead},
+    [PROCFS_PIDDIR_ENVIRON_TYPE -
+        PROCFS_PIDDIR_TYPE] = {0, S_IFREG | 0400, 0, 0,
+                               PROCFS_PIDDIR_ENVIRON_TYPE, 0, "environ",
+                               .read = ProcfsPiddirEnvironRead},
     [PROCFS_PIDDIR_MAPS_TYPE -
         PROCFS_PIDDIR_TYPE] = {0, S_IFREG | 0444, 0, 0,
                                PROCFS_PIDDIR_MAPS_TYPE, 0, "maps",
@@ -224,6 +235,10 @@ static struct ProcfsInfo g_piddirinfos[] = {
     [PROCFS_PIDDIR_FDDIR_TYPE - PROCFS_PIDDIR_TYPE] = {0, S_IFDIR | 0555, 0, 0,
                                                        PROCFS_PIDDIR_FDDIR_TYPE,
                                                        0, "fd"},
+    [PROCFS_PIDDIR_TASK_TYPE - PROCFS_PIDDIR_TYPE] = {0, S_IFDIR | 0555, 0, 0,
+                                                      PROCFS_PIDDIR_TASK_TYPE,
+                                                      0, "task",
+                                                      .readdir = ProcfsPiddirTaskReaddir},
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -368,10 +383,19 @@ static int ProcfsReadmountentry(struct VfsDevice *device, char **spec,
 
 ////////////////////////////////////////////////////////////////////////////////
 
-static int ProcfsFinddir(struct VfsInfo *parent, const char *name,
+static int ProcfsFinddir(struct VfsInfo *parent, const char *raw_name,
                          struct VfsInfo **output) {
   struct ProcfsInfo *procparent = (struct ProcfsInfo *)parent->data;
   struct ProcfsInfo *procoutput = NULL;
+  char clean_name[VFS_NAME_MAX];
+  snprintf(clean_name, sizeof(clean_name), "%s", raw_name);
+  size_t cnlen = strlen(clean_name);
+  bool had_trailing_slash = false;
+  while (cnlen > 1 && clean_name[cnlen - 1] == '/') {
+    clean_name[--cnlen] = '\0';
+    had_trailing_slash = true;
+  }
+  const char *name = clean_name;
   int i, pid;
   VFS_LOGF("ProcfsFinddir(parent=%p (%s), name=\"%s\", output=%p)", parent,
            parent->name, name, output);
@@ -426,6 +450,10 @@ static int ProcfsFinddir(struct VfsInfo *parent, const char *name,
   }
   if (procoutput == NULL) {
     enoent();
+    goto cleananddie;
+  }
+  if (had_trailing_slash && !S_ISDIR(procoutput->mode) && !S_ISLNK(procoutput->mode)) {
+    enotdir();
     goto cleananddie;
   }
   if (VfsCreateInfo(output) == -1) {
@@ -1060,6 +1088,52 @@ static int ProcfsFutime(struct VfsInfo *info, const struct timespec times[2]) {
 ////////////////////////////////////////////////////////////////////////////////
 
 struct VfsInfo *g_selfexeinfo = NULL;
+static char *g_procfs_cmdline = NULL;
+static size_t g_procfs_cmdline_len = 0;
+static char *g_procfs_environ = NULL;
+static size_t g_procfs_environ_len = 0;
+
+void ProcfsSetCmdlineEnviron(char **args, char **vars) {
+  size_t clen = 0, elen = 0;
+  if (args) {
+    for (int i = 0; args[i]; ++i) clen += strlen(args[i]) + 1;
+  }
+  free(g_procfs_cmdline);
+  g_procfs_cmdline = clen ? (char *)malloc(clen) : NULL;
+  g_procfs_cmdline_len = 0;
+  if (g_procfs_cmdline && args) {
+    for (int i = 0; args[i]; ++i) {
+      size_t l = strlen(args[i]) + 1;
+      memcpy(g_procfs_cmdline + g_procfs_cmdline_len, args[i], l);
+      g_procfs_cmdline_len += l;
+    }
+  }
+  if (vars) {
+    for (int i = 0; vars[i]; ++i) {
+      if (strncmp(vars[i], "ORBI_", 5) == 0 &&
+          strncmp(vars[i], "ORBI_TELEPORT_", 14) != 0 &&
+          strncmp(vars[i], "ORBI_CAPABILITY_PROXY=", 22) != 0) {
+        continue;
+      }
+      elen += strlen(vars[i]) + 1;
+    }
+  }
+  free(g_procfs_environ);
+  g_procfs_environ = elen ? (char *)malloc(elen) : NULL;
+  g_procfs_environ_len = 0;
+  if (g_procfs_environ && vars) {
+    for (int i = 0; vars[i]; ++i) {
+      if (strncmp(vars[i], "ORBI_", 5) == 0 &&
+          strncmp(vars[i], "ORBI_TELEPORT_", 14) != 0 &&
+          strncmp(vars[i], "ORBI_CAPABILITY_PROXY=", 22) != 0) {
+        continue;
+      }
+      size_t l = strlen(vars[i]) + 1;
+      memcpy(g_procfs_environ + g_procfs_environ_len, vars[i], l);
+      g_procfs_environ_len += l;
+    }
+  }
+}
 
 int ProcfsRegisterExe(i32 pid, const char *path) {
   struct VfsInfo *newinfo, *tmp;
@@ -1412,7 +1486,9 @@ static int ProcfsPiddirStatusRead(struct VfsInfo *info,
       "nonvoluntary_ctxt_switches:\t1\n"
       "OrbiHwTSO:\t%d\n"
       "OrbiWeakMemory:\t%d\n"
-      "OrbiChaosHits:\t%llu\n",
+      "OrbiChaosHits:\t%llu\n"
+      "OrbiChaosDelays:\t%llu\n"
+      "OrbiChaosSites:\t%llu\n",
       comm, pid, pid, ppid,
       uid, euid, uid, euid,
       gid, egid, gid, egid,
@@ -1426,7 +1502,9 @@ static int ProcfsPiddirStatusRead(struct VfsInfo *info,
       threads,
       g_orbi_weak_memory ? 0 : 1,
       g_orbi_weak_memory ? 1 : 0,
-      (unsigned long long)atomic_load_explicit(&g_orbi_chaos_hits, memory_order_relaxed));
+      (unsigned long long)atomic_load_explicit(&g_orbi_chaos_hits, memory_order_relaxed),
+      (unsigned long long)atomic_load_explicit(&g_orbi_chaos_delays, memory_order_relaxed),
+      (unsigned long long)atomic_load_explicit(&g_orbi_chaos_sites, memory_order_relaxed));
   openfile->index = 1;
   return 0;
 }
@@ -1494,9 +1572,73 @@ static int ProcfsPiddirStatRead(struct VfsInfo *info,
   return 0;
 }
 
+static int ProcfsPiddirTaskReaddir(struct VfsInfo *info, struct dirent *de) {
+  struct ProcfsInfo *procinfo = (struct ProcfsInfo *)info->data;
+  struct ProcfsOpenDir *dir = procinfo->opendir;
+  int ret = 0;
+  LOCK(&dir->lock);
+  if (dir->index == 0) {
+    de->d_ino = info->parent ? info->parent->ino : 1;
+#ifdef DT_DIR
+    de->d_type = DT_DIR;
+#endif
+    strcpy(de->d_name, "..");
+  } else if (dir->index == 1) {
+    de->d_ino = info->ino;
+#ifdef DT_DIR
+    de->d_type = DT_DIR;
+#endif
+    strcpy(de->d_name, ".");
+  } else if (g_machine && g_machine->system) {
+    size_t target_idx = dir->index - 2;
+    size_t cur_idx = 0;
+    int found_tid = -1;
+    LOCK(&g_machine->system->machines_lock);
+    for (struct Dll *e = dll_first(g_machine->system->machines); e;
+         e = dll_next(g_machine->system->machines, e)) {
+      struct Machine *om = MACHINE_CONTAINER(e);
+      if (om->is_vm_tracer) continue;
+      if (cur_idx == target_idx) {
+        found_tid = om->tid;
+        break;
+      }
+      ++cur_idx;
+    }
+    UNLOCK(&g_machine->system->machines_lock);
+    if (found_tid > 0) {
+      de->d_ino = (u64)found_tid;
+#ifdef DT_DIR
+      de->d_type = DT_DIR;
+#endif
+      snprintf(de->d_name, sizeof(de->d_name), "%d", found_tid);
+    } else {
+      ret = enoent();
+    }
+  } else {
+    ret = enoent();
+  }
+  if (ret == 0) ++dir->index;
+  UNLOCK(&dir->lock);
+  return ret;
+}
+
 static int ProcfsPiddirCmdlineRead(struct VfsInfo *info,
                                    struct ProcfsOpenFile *openfile) {
   (void)info;
+  if (g_procfs_cmdline && g_procfs_cmdline_len > 0) {
+    size_t off = openfile->index;
+    if (off >= g_procfs_cmdline_len) {
+      openfile->readbufstart = sizeof(openfile->readbuf) + 1;
+      openfile->readbufend = sizeof(openfile->readbuf) + 1;
+      return 0;
+    }
+    size_t chunk = MIN(g_procfs_cmdline_len - off, sizeof(openfile->readbuf));
+    memcpy(openfile->readbuf, g_procfs_cmdline + off, chunk);
+    openfile->readbufstart = 0;
+    openfile->readbufend = chunk;
+    openfile->index = off + chunk;
+    return 0;
+  }
   if (openfile->index > 0) {
     openfile->readbufstart = sizeof(openfile->readbuf) + 1;
     openfile->readbufend = sizeof(openfile->readbuf) + 1;
@@ -1512,24 +1654,113 @@ static int ProcfsPiddirCmdlineRead(struct VfsInfo *info,
   return 0;
 }
 
-static int ProcfsPiddirMapsRead(struct VfsInfo *info,
-                                struct ProcfsOpenFile *openfile) {
+static int ProcfsPiddirEnvironRead(struct VfsInfo *info,
+                                   struct ProcfsOpenFile *openfile) {
   (void)info;
-  if (openfile->index > 0) {
+  size_t off = openfile->index;
+  if (!g_procfs_environ || off >= g_procfs_environ_len) {
     openfile->readbufstart = sizeof(openfile->readbuf) + 1;
     openfile->readbufend = sizeof(openfile->readbuf) + 1;
     return 0;
   }
-  u64 brk_base = (g_machine && g_machine->system) ? (u64)g_machine->system->brk : 0x110001000000ULL;
+  size_t chunk = MIN(g_procfs_environ_len - off, sizeof(openfile->readbuf));
+  memcpy(openfile->readbuf, g_procfs_environ + off, chunk);
   openfile->readbufstart = 0;
-  openfile->readbufend = snprintf(
-      openfile->readbuf, sizeof(openfile->readbuf),
-      "00400000-00410000 r-xp 00000000 00:00 0                                  [exe]\n"
-      "%012llx-%012llx rw-p 00000000 00:00 0                          [heap]\n"
-      "4fffff800000-500000000000 rw-p 00000000 00:00 0                          [stack]\n",
-      (unsigned long long)(brk_base - 0x10000ULL),
-      (unsigned long long)brk_base);
-  openfile->index = 1;
+  openfile->readbufend = chunk;
+  openfile->index = off + chunk;
+  return 0;
+}
+
+static size_t EmitAmd64MapLine(char *buf, size_t pos, size_t cap,
+                               u64 start, u64 end, int prot, const char *vpath) {
+  if (pos + 320 >= cap) return pos;
+  char r = (prot & 1) ? 'r' : '-';
+  char w = (prot & 2) ? 'w' : '-';
+  char x = (prot & 4) ? 'x' : '-';
+  if (vpath && vpath[0]) {
+    pos += (size_t)snprintf(buf + pos, cap - pos,
+        "%012llx-%012llx %c%c%cp 00000000 00:00 0          %s\n",
+        (unsigned long long)start, (unsigned long long)end, r, w, x, vpath);
+  } else {
+    pos += (size_t)snprintf(buf + pos, cap - pos,
+        "%012llx-%012llx %c%c%cp 00000000 00:00 0\n",
+        (unsigned long long)start, (unsigned long long)end, r, w, x);
+  }
+  return pos;
+}
+
+static int ProcfsPiddirMapsRead(struct VfsInfo *info,
+                                struct ProcfsOpenFile *openfile) {
+  (void)info;
+  if (!g_machine || !g_machine->system || !g_machine->system->cr3) {
+    openfile->readbufstart = sizeof(openfile->readbuf) + 1;
+    openfile->readbufend = sizeof(openfile->readbuf) + 1;
+    return 0;
+  }
+  struct System *s = g_machine->system;
+  size_t cap = 262144;
+  char *mbuf = (char *)malloc(cap);
+  if (!mbuf) return enomem();
+  size_t mlen = 0;
+
+  LOCK(&s->mmap_lock);
+  u64 cur_start = 0, cur_end = 0;
+  int cur_prot = -1;
+  const char *cur_path = NULL;
+  u8 *p0 = GetPageAddress(s, s->cr3, true);
+  for (u64 i0 = 0; p0 && i0 < 256; ++i0) {
+    u64 e0 = LoadPte(p0 + i0 * 8);
+    if (!(e0 & PAGE_V)) continue;
+    u8 *p1 = GetPageAddress(s, e0, false);
+    for (u64 i1 = 0; p1 && i1 < 512; ++i1) {
+      u64 e1 = LoadPte(p1 + i1 * 8);
+      if (!(e1 & PAGE_V)) continue;
+      u8 *p2 = GetPageAddress(s, e1, false);
+      for (u64 i2 = 0; p2 && i2 < 512; ++i2) {
+        u64 e2 = LoadPte(p2 + i2 * 8);
+        if (!(e2 & PAGE_V)) continue;
+        u8 *p3 = GetPageAddress(s, e2, false);
+        for (u64 i3 = 0; p3 && i3 < 512; ++i3) {
+          u64 pte = LoadPte(p3 + i3 * 8);
+          if (!(pte & PAGE_V) || !(pte & PAGE_U)) continue;
+          u64 va = (i0 << 39) | (i1 << 30) | (i2 << 21) | (i3 << 12);
+          int prot = 1 | ((pte & PAGE_RW) ? 2 : 0) | ((!(pte & PAGE_XD)) ? 4 : 0);
+          struct FileMap *fm = (pte & PAGE_FILE) ? GetFileMap(s, (i64)va) : NULL;
+          const char *vp = fm ? fm->path : NULL;
+          bool same_p = (cur_path == vp) || (cur_path && vp && strcmp(cur_path, vp) == 0);
+          if (cur_prot == prot && va == cur_end && same_p) {
+            cur_end = va + 4096;
+          } else {
+            if (cur_prot != -1) {
+              mlen = EmitAmd64MapLine(mbuf, mlen, cap, cur_start, cur_end, cur_prot, cur_path);
+            }
+            cur_start = va;
+            cur_end = va + 4096;
+            cur_prot = prot;
+            cur_path = vp;
+          }
+        }
+      }
+    }
+  }
+  if (cur_prot != -1) {
+    mlen = EmitAmd64MapLine(mbuf, mlen, cap, cur_start, cur_end, cur_prot, cur_path);
+  }
+  UNLOCK(&s->mmap_lock);
+
+  size_t off = openfile->index;
+  if (off >= mlen) {
+    free(mbuf);
+    openfile->readbufstart = sizeof(openfile->readbuf) + 1;
+    openfile->readbufend = sizeof(openfile->readbuf) + 1;
+    return 0;
+  }
+  size_t chunk = MIN(mlen - off, sizeof(openfile->readbuf));
+  memcpy(openfile->readbuf, mbuf + off, chunk);
+  free(mbuf);
+  openfile->readbufstart = 0;
+  openfile->readbufend = chunk;
+  openfile->index = off + chunk;
   return 0;
 }
 

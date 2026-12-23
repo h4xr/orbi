@@ -2,7 +2,7 @@
 """
 End-to-End Empirical Validation Suite for Orbi Next-Gen Capabilities (`feat/sota-capabilities`)
 Verifies:
-  1. "Fork-iverse" Sub-Millisecond Speculative Execution (64 parallel CoW universes)
+  1. "Fork-iverse" Copy-on-Write Speculative Execution (64 parallel CoW universes)
   2. Virtual Time-Warp (1000x) + Deterministic Record/Replay + Dynamic ACTLR_EL1 TSO Toggle
   3. Tri-Silicon Unified AI Fabric (Drop-in Linux `libcuda.so.1` + Zero-Copy MPSGraph/Metal)
   4. Cross-OS Shared-Memory Polyglot Pod (Linux arm64 <-> Windows arm64 Zero-Exit RAM IPC)

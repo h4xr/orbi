@@ -414,8 +414,37 @@ static void ClearChildTid(struct Machine *m) {
 #endif
 }
 
+static atomic_int g_orbi_vm_tracer_tid = 0;
+static atomic_uint g_orbi_vm_tracer_done = 0;
+static int g_orbi_vm_tracer_status = 0;
+static atomic_int g_orbi_fv_release_siblings = 1;
+
+#ifdef HAVE_THREADS
+_Noreturn static void OrbiExitVmTracer(struct Machine *m, int rc) {
+  LOCK(&m->system->machines_lock);
+  for (struct Dll *e = dll_first(m->system->machines); e;
+       e = dll_next(m->system->machines, e)) {
+    struct Machine *om = MACHINE_CONTAINER(e);
+    atomic_store_explicit(&om->orbi_ptrace_stop_req, false, memory_order_release);
+    atomic_store_explicit(&om->orbi_ptrace_stopped, false, memory_order_release);
+  }
+  UNLOCK(&m->system->machines_lock);
+  g_orbi_vm_tracer_status = (rc & 0xff) << 8;
+  atomic_store_explicit(&g_orbi_vm_tracer_done, 1U, memory_order_release);
+  OrbiRrUnregisterThread();
+  ClearChildTid(m);
+  FreeMachine(m);
+  pthread_exit(EXIT_SUCCESS);
+}
+#endif
+
 _Noreturn void SysExitGroup(struct Machine *m, int rc) {
   THR_LOGF("pid=%d tid=%d SysExitGroup", m->system->pid, m->tid);
+#ifdef HAVE_THREADS
+  if (m->is_vm_tracer) {
+    OrbiExitVmTracer(m, rc);
+  }
+#endif
   OrbiRrRecordExit(rc);
   OrbiRrFlush();
   if (g_bus && m->system->pid > 0) {
@@ -482,6 +511,9 @@ _Noreturn void SysExit(struct Machine *m, int rc) {
 #ifdef HAVE_THREADS
   THR_LOGF("pid=%d tid=%d SysExit", m->system->pid, m->tid);
   if (__builtin_expect(g_orbi_weak_memory, 0)) OrbiWeakFlushIfPending();
+  if (m->is_vm_tracer) {
+    OrbiExitVmTracer(m, rc);
+  }
   if (IsOrphan(m)) {
     SysExitGroup(m, rc);
   } else {
@@ -597,8 +629,9 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
 
 static void *OnSpawn(void *arg);
 
-#define ORBI_IOC_FORKIVERSE_U64    0x4F5201ULL
-#define ORBI_IOC_FORKIVERSE_EX_U64 0x4F5202ULL
+#define ORBI_IOC_FORKIVERSE_U64             0x4F5201ULL
+#define ORBI_IOC_FORKIVERSE_EX_U64          0x4F5202ULL
+#define ORBI_IOC_FORKIVERSE_CALLER_ONLY_U64 0x4F5203ULL
 
 struct OrbiFvReqAmd64 {
   u32 num_branches;
@@ -672,15 +705,19 @@ static int OrbiForkBranchUniverse(struct Machine *m, int num_extra) {
 #ifdef HAVE_THREADS
     if (num_extra > 0) {
       struct Dll *e;
+      atomic_store_explicit(&g_orbi_fv_release_siblings, 0, memory_order_relaxed);
+      m->orbi_lazy_fv_wait = false;
       LOCK(&m->system->machines_lock);
       for (e = dll_first(m->system->machines); e; e = dll_next(m->system->machines, e)) {
         struct Machine *om = MACHINE_CONTAINER(e);
         if (om == m) continue;
+        if (om->is_vm_tracer) continue;
         if (om->insyscall && !om->orbi_syscall_done) {
           Put64(om->ax, 0);
         }
         om->insyscall = false;
         om->orbi_syscall_done = false;
+        om->orbi_lazy_fv_wait = true;
         om->sysdepth = 0;
         om->sigdepth = 0;
         om->canhalt = false;
@@ -707,9 +744,12 @@ static int OrbiForkBranchUniverse(struct Machine *m, int num_extra) {
 }
 
 int OrbiForkiverseAmd64(struct Machine *m, u64 request, i64 addr) {
-  if (request != ORBI_IOC_FORKIVERSE_U64 && request != ORBI_IOC_FORKIVERSE_EX_U64) {
+  if (request != ORBI_IOC_FORKIVERSE_U64 &&
+      request != ORBI_IOC_FORKIVERSE_EX_U64 &&
+      request != ORBI_IOC_FORKIVERSE_CALLER_ONLY_U64) {
     return einval();
   }
+  bool caller_only = (request == ORBI_IOC_FORKIVERSE_CALLER_ONLY_U64);
   struct OrbiFvReqAmd64 freq;
   if (CopyFromUserRead(m, &freq, addr, sizeof(freq)) == -1) return -1;
   u32 nb = freq.num_branches;
@@ -724,8 +764,8 @@ int OrbiForkiverseAmd64(struct Machine *m, u64 request, i64 addr) {
     for (struct Dll *e = dll_first(m->system->machines); e;
          e = dll_next(m->system->machines, e)) {
       struct Machine *om = MACHINE_CONTAINER(e);
-      if (om != m) {
-        num_extra++;
+      if (om != m && !om->is_vm_tracer) {
+        if (!caller_only) num_extra++;
         atomic_store_explicit(&om->attention, true, memory_order_release);
       }
     }
@@ -912,6 +952,11 @@ static int SysVfork(struct Machine *m) {
 static void *OnSpawn(void *arg) {
   int rc;
   struct Machine *m = (struct Machine *)arg;
+  if (m->orbi_lazy_fv_wait) {
+    while (!atomic_load_explicit(&g_orbi_fv_release_siblings, memory_order_acquire)) {
+      usleep(250);
+    }
+  }
   THR_LOGF("pid=%d tid=%d OnSpawn", m->system->pid, m->tid);
   SetMxcsr(m, m->mxcsr);  // host rounding mode is per-thread
 #ifdef HAVE_JIT
@@ -945,12 +990,18 @@ static int SysSpawn(struct Machine *m, u64 flags, u64 stack, u64 ptid, u64 ctid,
     return einval();
   }
   flags &= ~255;
+  bool is_tracer_task = ((flags & CLONE_VM_LINUX) &&
+                         !(flags & CLONE_THREAD_LINUX) &&
+                         !(flags & CLONE_VFORK_LINUX));
   supported = CLONE_THREAD_LINUX | CLONE_VM_LINUX | CLONE_FS_LINUX |
               CLONE_FILES_LINUX | CLONE_SIGHAND_LINUX | CLONE_SETTLS_LINUX |
               CLONE_PARENT_SETTID_LINUX | CLONE_CHILD_CLEARTID_LINUX |
-              CLONE_CHILD_SETTID_LINUX | CLONE_SYSVSEM_LINUX;
-  mandatory = CLONE_THREAD_LINUX | CLONE_VM_LINUX | CLONE_FS_LINUX |
-              CLONE_FILES_LINUX | CLONE_SIGHAND_LINUX;
+              CLONE_CHILD_SETTID_LINUX | CLONE_SYSVSEM_LINUX |
+              0x00800000U /* CLONE_UNTRACED */;
+  mandatory = is_tracer_task
+                  ? (CLONE_VM_LINUX)
+                  : (CLONE_THREAD_LINUX | CLONE_VM_LINUX | CLONE_FS_LINUX |
+                     CLONE_FILES_LINUX | CLONE_SIGHAND_LINUX);
   ignored = CLONE_DETACHED_LINUX | CLONE_IO_LINUX;
   flags &= ~ignored;
   if (flags & ~supported) {
@@ -979,9 +1030,15 @@ static int SysSpawn(struct Machine *m, u64 flags, u64 stack, u64 ptid, u64 ctid,
   if (!(m2 = NewMachine(m->system, m))) {
     return eagain();
   }
+  m2->is_vm_tracer = is_tracer_task;
   sigfillset(&ss);
   unassert(!pthread_sigmask(SIG_SETMASK, &ss, &oldss));
   tid = m2->tid;
+  if (is_tracer_task) {
+    atomic_store_explicit(&g_orbi_vm_tracer_done, 0U, memory_order_relaxed);
+    g_orbi_vm_tracer_status = 0;
+    atomic_store_explicit(&g_orbi_vm_tracer_tid, tid, memory_order_release);
+  }
   if (flags & CLONE_SETTLS_LINUX) {
     m2->fs.base = tls;
   }
@@ -1653,6 +1710,24 @@ static int SysPrctlSetTsc(struct Machine *m, i64 arg2) {
 static int SysPrctl(struct Machine *m, int op, i64 arg2, i64 arg3, i64 arg4,
                     i64 arg5) {
   switch (op) {
+    case 1 /* PR_SET_PDEATHSIG */:
+    case 4 /* PR_SET_DUMPABLE */:
+    case 15 /* PR_SET_NAME */:
+    case 0x59616d61 /* PR_SET_PTRACER */:
+    case 0x53564d41 /* PR_SET_VMA */:
+      return 0;
+    case 2 /* PR_GET_PDEATHSIG */: {
+      i32 z = 0;
+      if (arg2 && CopyToUserWrite(m, arg2, &z, 4) == -1) return -1;
+      return 0;
+    }
+    case 3 /* PR_GET_DUMPABLE */:
+      return 1;
+    case 16 /* PR_GET_NAME */: {
+      char nm[16] = "orbi-guest";
+      if (arg2 && CopyToUserWrite(m, arg2, nm, 16) == -1) return -1;
+      return 0;
+    }
     case PR_GET_TSC_LINUX:
       return SysPrctlGetTsc(m, arg2);
     case PR_SET_TSC_LINUX:
@@ -4345,7 +4420,7 @@ static i64 Getdents(struct Machine *m, i32 fildes, i64 addr, i64 size,
     return enotdir();
   if (!IsValidMemory(m, addr, size, PROT_WRITE))
     return -1;
-  if (VfsFstat(fildes, &st) || !st.st_nlink)
+  if (VfsFstat(fd->fildes, &st) || !st.st_nlink)
     return enoent();
   if (!fd->dirstream && !(fd->dirstream = VfsOpendir(fd->fildes))) {
     return -1;
@@ -5440,6 +5515,101 @@ static int SysExecve(struct Machine *m, i64 pa, i64 aa, i64 ea) {
   return -1;
 }
 
+static int SysPtrace(struct Machine *m, i64 req, i32 pid, i64 addr, i64 data) {
+#ifdef HAVE_THREADS
+  struct Machine *target = NULL;
+  LOCK(&m->system->machines_lock);
+  for (struct Dll *e = dll_first(m->system->machines); e;
+       e = dll_next(m->system->machines, e)) {
+    struct Machine *om = MACHINE_CONTAINER(e);
+    if (om->tid == pid) {
+      target = om;
+      break;
+    }
+  }
+  if (!target) {
+    UNLOCK(&m->system->machines_lock);
+    return esrch();
+  }
+  if (req == 16 /* PTRACE_ATTACH */ || req == 0x4206 /* PTRACE_SEIZE */) {
+    atomic_store_explicit(&target->orbi_ptrace_stop_req, true, memory_order_release);
+    atomic_store_explicit(&target->attention, true, memory_order_release);
+    UNLOCK(&m->system->machines_lock);
+    for (int w = 0; w < 2500; ++w) {
+      if (target->insyscall ||
+          atomic_load_explicit(&target->orbi_ptrace_stopped, memory_order_acquire)) {
+        break;
+      }
+      usleep(20);
+    }
+    if (req == 16) {
+      atomic_store_explicit(&target->orbi_wait_stop_pending, true, memory_order_release);
+    }
+    return 0;
+  }
+  if (req == 0x4207 /* PTRACE_INTERRUPT */) {
+    atomic_store_explicit(&target->orbi_wait_stop_pending, true, memory_order_release);
+    UNLOCK(&m->system->machines_lock);
+    return 0;
+  }
+  if (req == 17 /* PTRACE_DETACH */ || req == 7 /* PTRACE_CONT */) {
+    atomic_store_explicit(&target->orbi_ptrace_stop_req, false, memory_order_release);
+    atomic_store_explicit(&target->orbi_ptrace_stopped, false, memory_order_release);
+    UNLOCK(&m->system->machines_lock);
+    return 0;
+  }
+  if (req == 12 /* PTRACE_GETREGS */ || req == 0x4204 /* PTRACE_GETREGSET */) {
+    u64 regs[27] = {0};
+    regs[0]  = Read64(target->r15);
+    regs[1]  = Read64(target->r14);
+    regs[2]  = Read64(target->r13);
+    regs[3]  = Read64(target->r12);
+    regs[4]  = Read64(target->bp);
+    regs[5]  = Read64(target->bx);
+    regs[6]  = Read64(target->r11);
+    regs[7]  = Read64(target->r10);
+    regs[8]  = Read64(target->r9);
+    regs[9]  = Read64(target->r8);
+    regs[10] = Read64(target->ax);
+    regs[11] = Read64(target->cx);
+    regs[12] = Read64(target->dx);
+    regs[13] = Read64(target->si);
+    regs[14] = Read64(target->di);
+    regs[15] = Read64(target->ax);
+    regs[16] = target->ip;
+    regs[17] = 0x33ULL;
+    regs[18] = target->flags;
+    regs[19] = Read64(target->sp);
+    regs[20] = 0x2bULL;
+    regs[21] = (u64)target->fs.base;
+    regs[22] = (u64)target->gs.base;
+    UNLOCK(&m->system->machines_lock);
+    if (req == 12) {
+      if (CopyToUserWrite(m, data, regs, sizeof(regs)) == -1) return -1;
+      return 0;
+    }
+    if (addr != 1 /* NT_PRSTATUS */) return einval();
+    u64 iov[2] = {0, 0};
+    if (CopyFromUserRead(m, iov, data, 16) == -1) return -1;
+    size_t clen = iov[1] < sizeof(regs) ? (size_t)iov[1] : sizeof(regs);
+    if (clen > 0 && CopyToUserWrite(m, (i64)iov[0], regs, clen) == -1) return -1;
+    iov[1] = clen;
+    if (CopyToUserWrite(m, data, iov, 16) == -1) return -1;
+    return 0;
+  }
+  UNLOCK(&m->system->machines_lock);
+  if (req == 1 /* PTRACE_PEEKTEXT */ || req == 2 /* PTRACE_PEEKDATA */) {
+    u64 val = 0;
+    if (CopyFromUserRead(m, &val, addr, 8) == -1) return -1;
+    if (data && CopyToUserWrite(m, data, &val, 8) == -1) return -1;
+    return 0;
+  }
+  return 0;
+#else
+  return enosys();
+#endif
+}
+
 static int SysWait4(struct Machine *m, int pid, i64 opt_out_wstatus_addr,
                     int options, i64 opt_out_rusage_addr) {
   int rc;
@@ -5448,6 +5618,7 @@ static int SysWait4(struct Machine *m, int pid, i64 opt_out_wstatus_addr,
   u8 gwstatusb[4];
   struct rusage hrusage;
   struct rusage_linux grusage;
+  int raw_options = options;
   if ((options = XlatWait(options)) == -1)
     return -1;
   if ((opt_out_wstatus_addr && !IsValidMemory(m, opt_out_wstatus_addr,
@@ -5456,6 +5627,58 @@ static int SysWait4(struct Machine *m, int pid, i64 opt_out_wstatus_addr,
        !IsValidMemory(m, opt_out_rusage_addr, sizeof(grusage), PROT_WRITE))) {
     return -1;
   }
+#ifdef HAVE_THREADS
+  if (m->is_vm_tracer) {
+    int stopped_tid = -1;
+    LOCK(&m->system->machines_lock);
+    for (struct Dll *e = dll_first(m->system->machines); e;
+         e = dll_next(m->system->machines, e)) {
+      struct Machine *om = MACHINE_CONTAINER(e);
+      if (pid > 0 && om->tid != pid) continue;
+      bool exp = true;
+      if (atomic_compare_exchange_strong(&om->orbi_wait_stop_pending, &exp, false)) {
+        stopped_tid = om->tid;
+        break;
+      }
+    }
+    UNLOCK(&m->system->machines_lock);
+    if (stopped_tid > 0) {
+      if (opt_out_wstatus_addr) {
+        Write32(gwstatusb, (19 /* SIGSTOP */ << 8) | 0x7f);
+        CopyToUserWrite(m, opt_out_wstatus_addr, gwstatusb, 4);
+      }
+      return stopped_tid;
+    }
+    if (options & WNOHANG) return 0;
+  }
+  {
+    int tr_tid = atomic_load_explicit(&g_orbi_vm_tracer_tid, memory_order_acquire);
+    if (tr_tid > 0 && (pid == tr_tid || pid == -1)) {
+      if (options & WNOHANG) {
+        if (!atomic_load_explicit(&g_orbi_vm_tracer_done, memory_order_acquire)) {
+          if (pid == tr_tid) return 0;
+        } else {
+          atomic_store_explicit(&g_orbi_vm_tracer_tid, 0, memory_order_release);
+          if (opt_out_wstatus_addr) {
+            Write32(gwstatusb, g_orbi_vm_tracer_status);
+            CopyToUserWrite(m, opt_out_wstatus_addr, gwstatusb, 4);
+          }
+          return tr_tid;
+        }
+      } else if (pid == tr_tid || (raw_options & 0x40000000 /* __WALL */)) {
+        while (!atomic_load_explicit(&g_orbi_vm_tracer_done, memory_order_acquire)) {
+          usleep(100);
+        }
+        atomic_store_explicit(&g_orbi_vm_tracer_tid, 0, memory_order_release);
+        if (opt_out_wstatus_addr) {
+          Write32(gwstatusb, g_orbi_vm_tracer_status);
+          CopyToUserWrite(m, opt_out_wstatus_addr, gwstatusb, 4);
+        }
+        return tr_tid;
+      }
+    }
+  }
+#endif
 #ifdef HAVE_WAIT4
   if (__builtin_expect(g_orbi_warp_enabled, 0) && !(options & WNOHANG)) OrbiRrEnterBlocking(0);
   RESTARTABLE(rc = wait4(pid, &wstatus, options, &hrusage));
@@ -7296,7 +7519,7 @@ static i32 SysGetsid(struct Machine *m, i32 pid) {
 }
 
 static int SysGetpid(struct Machine *m) {
-  return m->system->pid;
+  return m->is_vm_tracer ? m->tid : m->system->pid;
 }
 
 static int SysGettid(struct Machine *m) {
@@ -7304,7 +7527,7 @@ static int SysGettid(struct Machine *m) {
 }
 
 static int SysGetppid(struct Machine *m) {
-  return getppid();
+  return m->is_vm_tracer ? m->system->pid : getppid();
 }
 
 static int SysGetuid(struct Machine *m) {
@@ -7856,6 +8079,17 @@ void OpSyscall(P) {
   r8 = Get64(m->r8);
   r9 = Get64(m->r9);
   bool blk_io_sys = false;
+  if (!m->orbi_lazy_fv_wait &&
+      !atomic_load_explicit(&g_orbi_fv_release_siblings, memory_order_relaxed)) {
+    u64 snr_fv = ax & 0xfff;
+    if (snr_fv == 0x0ca /* futex */ || snr_fv == 0x007 /* poll */ ||
+        snr_fv == 0x017 /* select */ || snr_fv == 0x0e8 /* epoll_wait */ ||
+        snr_fv == 0x119 /* epoll_pwait */ || snr_fv == 0x10f /* ppoll */ ||
+        snr_fv == 0x10e /* pselect6 */ || snr_fv == 0x023 /* nanosleep */ ||
+        snr_fv == 0x0e6 /* clock_nanosleep */) {
+      atomic_store_explicit(&g_orbi_fv_release_siblings, 1, memory_order_release);
+    }
+  }
   if (__builtin_expect(g_orbi_warp_enabled || g_orbi_sched_rr_enabled, 0)) {
     u64 nrx = ax & 0xfff;
     if (nrx == 0x000 /* read */ || nrx == 0x013 /* readv */ ||
@@ -7934,6 +8168,7 @@ void OpSyscall(P) {
     SYSCALL(2, 0x061, "getrlimit", SysGetrlimit, STRACE_GETRLIMIT);
     SYSCALL(2, 0x062, "getrusage", SysGetrusage, STRACE_2);
     SYSCALL(1, 0x064, "times", SysTimes, STRACE_1);
+    SYSCALL(4, 0x065, "ptrace", SysPtrace, STRACE_4);
     SYSCALL(0, 0x06F, "getpgrp", SysGetpgrp, STRACE_GETPGRP);
     SYSCALL(0, 0x070, "setsid", SysSetsid, STRACE_SETSID);
     SYSCALL(2, 0x073, "getgroups", SysGetgroups, STRACE_2);
@@ -8136,7 +8371,8 @@ void OpSyscall(P) {
   CollectPageLocks(m);
   unassert(!m->pagelocks.i || m->sysdepth);
   CollectGarbage(m, mark);
-  while (__builtin_expect(atomic_load_explicit(&g_orbi_fv_quiesce, memory_order_acquire), 0)) {
+  while (__builtin_expect(atomic_load_explicit(&g_orbi_fv_quiesce, memory_order_acquire) ||
+                          atomic_load_explicit(&m->orbi_ptrace_stop_req, memory_order_acquire), 0)) {
     usleep(20);
   }
   m->insyscall = false;

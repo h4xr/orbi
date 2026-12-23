@@ -367,6 +367,11 @@ struct MachineTlb {
   u64 gen;
 };
 
+static inline long OrbiTlbIndex(u64 vpage) {
+  u64 vpn = vpage >> 12;
+  return (long)((vpn ^ (vpn >> 13) ^ (vpn >> 25)) & 16383ULL);
+}
+
 struct Machine {               //
   u64 ip;                      // instruction pointer
   u8 oplen;                    // length of operation
@@ -458,6 +463,11 @@ struct Machine {               //
   int sysdepth;                          //
   u32 orbi_tid_seq;                      // deterministic creation-order thread seq
   _Atomic(bool) orbi_fv_paused;          // parked at instruction boundary for Fork-iverse
+  _Atomic(bool) orbi_ptrace_stop_req;    // ptrace stop requested (LSan StopTheWorld)
+  _Atomic(bool) orbi_ptrace_stopped;     // parked at instruction boundary for ptrace
+  _Atomic(bool) orbi_wait_stop_pending;  // pending WIFSTOPPED delivery to wait4()
+  bool is_vm_tracer;                     // CLONE_VM !CLONE_THREAD !CLONE_VFORK tracer
+  bool orbi_lazy_fv_wait;                // carried-over sibling thread waiting in Fork-iverse
   bool orbi_syscall_done;                // syscall return value already written to ax
   _Atomic(bool) killed;                  // [attention] slay this thread
   _Atomic(bool) invalidated;             // the tlb must be flushed
@@ -477,7 +487,7 @@ struct Machine {               //
   i8 segvcode;                           //
   bool faultwrite;                       // segfault was caused by write
   u64 tlb_gen;                           // O(1) generation counter for TLB flush
-  struct MachineTlb tlb[4096];           // 16 MB L1 software TLB (4096 x 4KB)
+  struct MachineTlb tlb[16384];          // 64 MB XOR-hashed L1 software TLB (16384 x 4KB)
   sigjmp_buf onhalt;                     //
   struct sigaltstack_linux sigaltstack;  //
   i64 robust_list;                       //

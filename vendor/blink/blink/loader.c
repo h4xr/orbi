@@ -871,6 +871,7 @@ error: unsupported executable; we need:\n\
   m->system->loaded = true;
 #ifndef DISABLE_VFS
   unassert(!ProcfsRegisterExe(getpid(), elf->prog));
+  ProcfsSetCmdlineEnviron(args, vars);
 #endif
 }
 

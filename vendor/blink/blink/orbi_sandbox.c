@@ -85,7 +85,6 @@ void OrbiOnSocketChaosReplayActive(bool enable) {
 void OrbiChaosPoint(void) {
   if (g_orbi_weak_memory) OrbiWeakFlushIfPending();
   if (!g_orbi_chaos && !OrbiRrShouldReplayChaos()) return;
-  atomic_fetch_add_explicit(&g_orbi_chaos_hits, 1U, memory_order_relaxed);
   /* Probabilistic Concurrency Testing (PCT) scheduler perturbation:
      fast xorshift PRNG injects rare 60-200 us thread delays at C++ atomic/futex points
      while sibling threads run unthrottled, opening narrow UAF/reload race windows. */
@@ -101,14 +100,19 @@ void OrbiChaosPoint(void) {
   rng ^= rng << 13;
   rng ^= rng >> 17;
   rng ^= rng << 5;
+  bool delayed = false;
   if ((rng & 0x7ffU) == 0) {
+    delayed = true;
     /* Multi-ms stall (~4ms) spans full SSL_CTX / allocator reload windows */
     usleep(3500 + (rng & 0xfffU));
   } else if ((rng & 0x3ffU) == 1) {
+    delayed = true;
     usleep(50 + (rng & 0x7fU));
   } else if ((rng & 0x3fU) == 2) {
+    delayed = true;
     sched_yield();
   }
+  OrbiChaosNoteSite(g_machine ? g_machine->ip : 0ULL, delayed);
 }
 
 static void AppendResolvedFileRule(char *dst, size_t cap, size_t *pos, const char *p, bool rw) {

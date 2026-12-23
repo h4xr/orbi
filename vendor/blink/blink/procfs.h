@@ -6,5 +6,6 @@
 extern struct VfsSystem g_procfs;
 
 int ProcfsRegisterExe(i32 pid, const char *path);
+void ProcfsSetCmdlineEnviron(char **args, char **vars);
 
 #endif  // BLINK_PROCFS_H_

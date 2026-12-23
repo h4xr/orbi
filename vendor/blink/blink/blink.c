@@ -558,6 +558,7 @@ int main(int argc, char *argv[]) {
             strncmp(kv, "ORBI_VOLUMES=", 13) == 0 ||
             strncmp(kv, "ORBI_WORKDIR=", 13) == 0 ||
             strncmp(kv, "ORBI_CHAOS=", 11) == 0 ||
+            strncmp(kv, "ORBI_CHAOS_STATS=", 17) == 0 ||
             strncmp(kv, "ORBI_GPU=", 9) == 0 ||
             strncmp(kv, "ORBI_BROKER=", 12) == 0 ||
             strncmp(kv, "ORBI_AOT_DYLIB=", 15) == 0 ||

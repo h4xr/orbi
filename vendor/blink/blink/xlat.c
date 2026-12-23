@@ -916,6 +916,8 @@ int XlatShutdown(int x) {
 
 int XlatWait(int x) {
   int r = 0;
+  x &= ~(int)(0x40000000U /* __WALL */ | 0x80000000U /* __WCLONE */ |
+              0x20000000U /* __WNOTHREAD */);
   if (x & WNOHANG_LINUX) {
     r |= WNOHANG;
     x &= ~WNOHANG_LINUX;

@@ -358,7 +358,7 @@ def build_env(os_kind="linux", port=None, mem_mb=None, allow_net=False,
               extra_env=None, volumes_str="", workdir=None, chaos=False,
               gpu=False, broker=False, aot_dylib=None,
               time_warp=None, record_path=None, replay_path=None,
-              weak_memory=False, pod_shm=None):
+              weak_memory=False, pod_shm=None, chaos_stats=False):
     # Clean isolated environment (Docker-style: zero host secret/HOME leakage!)
     if os_kind == "windows":
         env = {
@@ -392,8 +392,10 @@ def build_env(os_kind="linux", port=None, mem_mb=None, allow_net=False,
         env["ORBI_VOLUMES"] = volumes_str
     if workdir:
         env["ORBI_WORKDIR"] = workdir
-    if chaos:
+    if chaos or chaos_stats:
         env["ORBI_CHAOS"] = "1"
+    if chaos_stats:
+        env["ORBI_CHAOS_STATS"] = "1"
     if gpu:
         env["ORBI_GPU"] = "1"
     if broker:
@@ -682,7 +684,7 @@ def cmd_run(args):
         getattr(args, "gpu", False), getattr(args, "broker", False), aot_dylib,
         getattr(args, "time_warp", None), getattr(args, "record", None),
         getattr(args, "replay", None), getattr(args, "weak_memory", False),
-        getattr(args, "pod_shm", None)
+        getattr(args, "pod_shm", None), getattr(args, "chaos_stats", False)
     )
 
     if args.detach:
@@ -758,7 +760,8 @@ def cmd_exec(args):
         getattr(args, "chaos", False), getattr(args, "gpu", False),
         getattr(args, "broker", False), aot_dylib,
         getattr(args, "time_warp", None), getattr(args, "record", None),
-        getattr(args, "replay", None), getattr(args, "weak_memory", False)
+        getattr(args, "replay", None), getattr(args, "weak_memory", False),
+        None, getattr(args, "chaos_stats", False)
     )
     try:
         rc = run_supervised(args.name, [runtime, "-C", m["rootfs"]] + args.command, env)
@@ -921,6 +924,7 @@ def main():
     s_run.add_argument("--broker", action="store_true", help="Enable Chromium-style two-process SCM_RIGHTS VFS broker")
     s_run.add_argument("--no-aot", action="store_true", help="Disable AOT .dylib cache for x86_64 comparison")
     s_run.add_argument("--chaos", action="store_true", help="Enable PCT randomized atomic interleaving for race reproduction")
+    s_run.add_argument("--chaos-stats", action="store_true", help="Enable --chaos and print unique preemption-site/delay coverage on exit")
     s_run.add_argument("--time-warp", type=float, help="Virtual monotonic/wall clock acceleration factor (e.g. 1000)")
     s_run.add_argument("--record", help="Record deterministic execution trace to file")
     s_run.add_argument("--replay", help="Replay deterministic execution trace from file")
@@ -942,6 +946,7 @@ def main():
     s_ex.add_argument("--broker", action="store_true")
     s_ex.add_argument("--no-aot", action="store_true")
     s_ex.add_argument("--chaos", action="store_true", help="Enable randomized atomic interleaving for race reproduction")
+    s_ex.add_argument("--chaos-stats", action="store_true", help="Enable --chaos and print unique preemption-site/delay coverage on exit")
     s_ex.add_argument("--time-warp", type=float, help="Virtual monotonic/wall clock acceleration factor")
     s_ex.add_argument("--record", help="Record deterministic execution trace to file")
     s_ex.add_argument("--replay", help="Replay deterministic execution trace from file")

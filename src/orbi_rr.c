@@ -85,6 +85,7 @@ struct OrbiVsockStream {
   uint32_t meta_len, meta_cap, meta_idx;
   int64_t affinity_wait_since_ns;
   uint32_t affinity_wait_idx;
+  uint32_t chaos_accept_burst;
   bool is_listener;
   bool saw_eof;
   bool is_self_loop;
@@ -150,6 +151,43 @@ bool g_orbi_weak_memory = false;
 bool g_orbi_rr_recorded_chaos = false;
 _Thread_local int g_orbi_sb_count = 0;
 atomic_uint_fast64_t g_orbi_chaos_hits = 0;
+atomic_uint_fast64_t g_orbi_chaos_delays = 0;
+atomic_uint_fast64_t g_orbi_chaos_sites = 0;
+bool g_orbi_chaos_stats = false;
+static _Atomic uint64_t g_chaos_site_bitmap[64]; /* 4,096-slot lock-free PC site filter */
+static _Atomic int g_chaos_summary_printed = 0;
+
+void OrbiChaosNoteSite(uint64_t pc, bool delayed) {
+  atomic_fetch_add_explicit(&g_orbi_chaos_hits, 1U, memory_order_relaxed);
+  if (delayed) {
+    atomic_fetch_add_explicit(&g_orbi_chaos_delays, 1U, memory_order_relaxed);
+  }
+  if (pc) {
+    uint64_t h = (pc ^ (pc >> 12) ^ (pc >> 24)) * 0x9e3779b97f4a7c15ULL;
+    uint32_t idx = (uint32_t)((h >> 52) & 4095U);
+    uint64_t mask = 1ULL << (idx & 63U);
+    uint64_t prev = atomic_fetch_or_explicit(&g_chaos_site_bitmap[idx >> 6], mask, memory_order_relaxed);
+    if (!(prev & mask)) {
+      atomic_fetch_add_explicit(&g_orbi_chaos_sites, 1U, memory_order_relaxed);
+    }
+  }
+}
+
+void OrbiChaosPrintSummaryIfRequested(void) {
+  if (!g_orbi_chaos_stats) return;
+  int exp = 0;
+  if (!atomic_compare_exchange_strong(&g_chaos_summary_printed, &exp, 1)) return;
+  uint64_t hits = atomic_load_explicit(&g_orbi_chaos_hits, memory_order_relaxed);
+  uint64_t delays = atomic_load_explicit(&g_orbi_chaos_delays, memory_order_relaxed);
+  uint64_t sites = atomic_load_explicit(&g_orbi_chaos_sites, memory_order_relaxed);
+  char msg[192];
+  int n = snprintf(msg, sizeof(msg),
+                   "[orbi-chaos] preemption coverage: unique_sites=%llu delays=%llu hits=%llu\n",
+                   (unsigned long long)sites,
+                   (unsigned long long)delays,
+                   (unsigned long long)hits);
+  if (n > 0) (void)!write(2, msg, (size_t)n);
+}
 
 static struct OrbiSharedPage *g_rr_shm = NULL;
 static int g_trace_fd = -1;
@@ -808,6 +846,7 @@ void OrbiRrRecordExit(int exit_code) {
 }
 
 void OrbiRrFlush(void) {
+  OrbiChaosPrintSummaryIfRequested();
   OrbiRrUnregisterThread();
   if (!g_rr_shm || g_rr_shm->mode != ORBI_MODE_RECORD || g_trace_fd < 0) return;
   FlushAllSchedBuckets();
@@ -840,6 +879,12 @@ void OrbiRrInit(void) {
     g_proc_key = (uint32_t)strtoul(pk_env, NULL, 10);
     if (!g_proc_key) g_proc_key = 1U;
     unsetenv("ORBI_RR_PROC_KEY");
+  }
+  const char *cs_env = getenv("ORBI_CHAOS_STATS");
+  if (cs_env && strcmp(cs_env, "1") == 0) {
+    g_orbi_chaos_stats = true;
+    atexit(OrbiChaosPrintSummaryIfRequested);
+    unsetenv("ORBI_CHAOS_STATS");
   }
 
   const char *tw_env = getenv("ORBI_TIME_WARP");
@@ -1477,9 +1522,19 @@ int64_t OrbiVsockReplay(int32_t vsock_id, uint16_t io_op, int32_t *out_sub_vsock
              (vs->accept_idx & 7U) != 0U) {
         vs->accept_idx++;
       }
+      if (vs->accept_idx < vs->accept_len &&
+          vs->accept_q[vs->accept_idx].ret_val >= 0 &&
+          vs->chaos_accept_burst >= 2U) {
+        vs->chaos_accept_burst = 0U;
+        pthread_mutex_unlock(&g_vsock_mu);
+        if (out_err) *out_err = EAGAIN;
+        return -1;
+      }
     }
     if (vs->accept_idx < vs->accept_len) {
       struct OrbiVsockEv *ev = &vs->accept_q[vs->accept_idx++];
+      if (ev->ret_val >= 0) vs->chaos_accept_burst++;
+      else vs->chaos_accept_burst = 0U;
       if (out_sub_vsock_id) *out_sub_vsock_id = ev->sub_id;
       if (out_err) *out_err = ev->err_val;
       if (out_aux) *out_aux = ev->aux_ptr;

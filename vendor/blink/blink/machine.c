@@ -2471,12 +2471,18 @@ void Actor(struct Machine *mm) {
     if (!atomic_load_explicit(&m->attention, memory_order_acquire)) {
       ExecuteInstruction(m);
     } else {
-      if (__builtin_expect(atomic_load_explicit(&g_orbi_fv_quiesce, memory_order_acquire), 0)) {
-        atomic_store_explicit(&m->orbi_fv_paused, true, memory_order_release);
-        while (atomic_load_explicit(&g_orbi_fv_quiesce, memory_order_acquire)) {
+      if (__builtin_expect(atomic_load_explicit(&g_orbi_fv_quiesce, memory_order_acquire) ||
+                           atomic_load_explicit(&m->orbi_ptrace_stop_req, memory_order_acquire), 0)) {
+        if (atomic_load_explicit(&g_orbi_fv_quiesce, memory_order_acquire))
+          atomic_store_explicit(&m->orbi_fv_paused, true, memory_order_release);
+        if (atomic_load_explicit(&m->orbi_ptrace_stop_req, memory_order_acquire))
+          atomic_store_explicit(&m->orbi_ptrace_stopped, true, memory_order_release);
+        while (atomic_load_explicit(&g_orbi_fv_quiesce, memory_order_acquire) ||
+               atomic_load_explicit(&m->orbi_ptrace_stop_req, memory_order_acquire)) {
           usleep(20);
         }
         atomic_store_explicit(&m->orbi_fv_paused, false, memory_order_release);
+        atomic_store_explicit(&m->orbi_ptrace_stopped, false, memory_order_release);
       }
       CheckForSignals(m);
     }
