@@ -159,6 +159,10 @@ void TerminateSignal(struct Machine *m, int sig, int code) {
   OrbiRrRecordExit(is_crash ? -s7 : (-1000 - s7));
   OrbiRrFlush();
   ReapProcessFutexes(m->system->pid);
+  if (s7 == SIGSEGV_LINUX || s7 == SIGBUS_LINUX || s7 == SIGILL_LINUX || s7 == SIGFPE_LINUX) {
+    fprintf(stderr, "[orbi] guest %s rip=0x%" PRIx64 " addr=0x%" PRIx64 " code=%d\n",
+            DescribeSignal(sig), m->ip, m->faultaddr, code);
+  }
   if (IsSignalSerious(sig)) {
     ERRF("terminating due to %s ("
          "rip=%#" PRIx64 " "

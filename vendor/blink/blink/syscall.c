@@ -7400,6 +7400,37 @@ static int SysSigpending(struct Machine *m, i64 setaddr) {
 }
 
 static int SysKill(struct Machine *m, int pid, int sig) {
+  if (!(0 <= sig && sig <= 64)) return einval();
+  if (sig > 0 && sig != SIGKILL_LINUX && sig != SIGSTOP_LINUX &&
+      (pid == m->system->pid || pid == 0 || pid == -m->system->pid)) {
+    if (~m->sigmask & ((u64)1 << (sig - 1))) {
+      int rc = 0;
+      LOCK(&m->system->sig_lock);
+      switch (Read64(m->system->hands[sig - 1].handler)) {
+        case SIG_DFL_LINUX:
+          if (!IsSignalIgnoredByDefault(sig)) {
+            UNLOCK(&m->system->sig_lock);
+            TerminateSignal(m, sig, SI_USER_LINUX);
+            return 0;
+          }
+          // fallthrough
+        case SIG_IGN_LINUX:
+          rc = 0;
+          break;
+        default:
+          Put64(m->ax, 0);
+          m->interrupted = true;
+          DeliverSignal(m, sig, SI_USER_LINUX);
+          rc = -1;
+          break;
+      }
+      UNLOCK(&m->system->sig_lock);
+      return rc;
+    } else {
+      EnqueueSignal(m, sig);
+      return 0;
+    }
+  }
   return kill(pid, sig ? XlatSignal(sig) : 0);
 }
 

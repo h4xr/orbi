@@ -97,11 +97,12 @@ void DeliverSignal(struct Machine *m, int sig, int code) {
   // capture the current state of the machine
   Write32(sf.si.signo, sig);
   Write32(sf.si.code, code);
-  if (sig == SIGILL_LINUX ||   //
-      sig == SIGFPE_LINUX ||   //
-      sig == SIGSEGV_LINUX ||  //
-      sig == SIGBUS_LINUX ||   //
-      sig == SIGTRAP_LINUX) {
+  if (code > 0 && code != SI_KERNEL_LINUX &&
+      (sig == SIGILL_LINUX ||   //
+       sig == SIGFPE_LINUX ||   //
+       sig == SIGSEGV_LINUX ||  //
+       sig == SIGBUS_LINUX ||   //
+       sig == SIGTRAP_LINUX)) {
     Write64(sf.si.addr, m->faultaddr);
     if (sig == SIGSEGV_LINUX) {
       // linux reports the x86 page fault error code to signal handlers
@@ -111,15 +112,23 @@ void DeliverSignal(struct Machine *m, int sig, int code) {
       Write64(sf.uc.trapno, 14);
       Write64(sf.uc.err, 4 | (code == SEGV_ACCERR_LINUX ? 1 : 0) |
                              (m->faultwrite ? 2 : 0));
+      Write64(sf.uc.cr2, m->faultaddr);
     }
     SYS_LOGF("delivering %s {.si_code = %d, .si_addr = %#" PRIx64 "}",
              DescribeSignal(sig), code, m->faultaddr);
   } else {
+    if (code == SI_USER_LINUX || code == SI_TKILL_LINUX) {
+      Write32(sf.si.pid, m->system ? m->system->pid : getpid());
+      Write32(sf.si.uid, getuid());
+    }
     SYS_LOGF("delivering %s, {.si_code = %d}", DescribeSignal(sig), code);
     if (sig == SIGTRAP_LINUX) {
       Write64(sf.uc.trapno, m->trapno);
     }
   }
+  memcpy(sf.uc.ss__sp, m->sigaltstack.sp, 8);
+  memcpy(sf.uc.ss__flags, m->sigaltstack.flags, 4);
+  memcpy(sf.uc.ss_size, m->sigaltstack.size, 8);
   Write64(sf.uc.sigmask, m->sigmask);
   memcpy(sf.uc.r8, m->r8, 8);
   memcpy(sf.uc.r9, m->r9, 8);
@@ -318,7 +327,10 @@ static int ConsumeSignalImpl(struct Machine *m, int *delivered, bool *restart) {
     if (restart) {
       *restart = !!(Read64(m->system->hands[sig - 1].flags) & SA_RESTART_LINUX);
     }
-    DeliverSignal(m, sig, SI_KERNEL_LINUX);
+    int kcode = (sig == SIGALRM_LINUX || sig == SIGVTALRM_LINUX || sig == SIGPROF_LINUX)
+                    ? SI_KERNEL_LINUX
+                    : SI_USER_LINUX;
+    DeliverSignal(m, sig, kcode);
     return 0;
   }
   return 0;

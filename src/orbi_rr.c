@@ -239,6 +239,7 @@ static int64_t g_proc_max_mono_ns = 0;
 static int64_t g_proc_max_rt_ns = 0;
 static _Atomic int64_t g_vsock_exhausted_since_ns = 0;
 static _Atomic int64_t g_vsock_last_progress_ns = 0;
+static _Atomic uint32_t g_vsock_replayed_events = 0U;
 static struct { int32_t vsock_id; uint16_t port; bool emitted; } g_self_binds[32];
 static int g_self_binds_cnt = 0;
 static uint16_t g_self_cli_ports[128];
@@ -435,6 +436,7 @@ static void ResetLocalReplayContainers(void) {
   g_proc_max_mono_ns = 0;
   g_proc_max_rt_ns = 0;
   g_vsock_replay_passes = 0;
+  atomic_store_explicit(&g_vsock_replayed_events, 0U, memory_order_relaxed);
   g_tid0_is_supervisor = false;
 }
 
@@ -1436,6 +1438,8 @@ static _Noreturn void AbortReplayDivergence(uint32_t idx, uint32_t want_tid,
             "[orbi-replay] diverged at event #%u (expected tid=%u, arrived tid=%u%s); aborting replay\n",
             idx, want_tid, my_tid, detail ? detail : "");
     fflush(stderr);
+    fprintf(stdout, "[orbi-replay] ABORTED (diverged at event #%u)\n", idx);
+    fflush(stdout);
   }
   _Exit(75);
 }
@@ -1539,6 +1543,7 @@ int64_t OrbiVsockReplay(int32_t vsock_id, uint16_t io_op, int32_t *out_sub_vsock
   atomic_store_explicit(&g_vsock_last_progress_ns,
                         (int64_t)ts_prog.tv_sec * 1000000000LL + ts_prog.tv_nsec,
                         memory_order_relaxed);
+  atomic_fetch_add_explicit(&g_vsock_replayed_events, 1U, memory_order_relaxed);
   if (io_op == ORBI_IO_ACCEPT) {
     if (g_orbi_rr_recorded_chaos && g_proc_crash_sig > 0) {
       while (vs->accept_idx < vs->accept_len &&
@@ -1549,7 +1554,7 @@ int64_t OrbiVsockReplay(int32_t vsock_id, uint16_t io_op, int32_t *out_sub_vsock
       }
       if (vs->accept_idx < vs->accept_len &&
           vs->accept_q[vs->accept_idx].ret_val >= 0 &&
-          vs->chaos_accept_burst >= 2U) {
+          vs->chaos_accept_burst >= 4U) {
         vs->chaos_accept_burst = 0U;
         pthread_mutex_unlock(&g_vsock_mu);
         if (out_err) *out_err = EAGAIN;
@@ -1769,7 +1774,8 @@ void OrbiVsockCheckIdleExhausted(void) {
     char msg[128];
     snprintf(msg, sizeof(msg), ", socket trace timed out before recorded signal %d reproduced",
              g_proc_crash_sig);
-    AbortReplayDivergence(g_vsocks_cap, 0, OrbiRrGetTidSeq(), msg);
+    uint32_t ev_cnt = atomic_load_explicit(&g_vsock_replayed_events, memory_order_relaxed);
+    AbortReplayDivergence(ev_cnt, 0, OrbiRrGetTidSeq(), msg);
   }
   if (OrbiVsockAnyRemainingWork()) return;
   int64_t exp = 0;
@@ -1781,7 +1787,8 @@ void OrbiVsockCheckIdleExhausted(void) {
     char msg[128];
     snprintf(msg, sizeof(msg), ", socket trace exhausted before recorded signal %d reproduced",
              g_proc_crash_sig);
-    AbortReplayDivergence(g_vsocks_cap, 0, OrbiRrGetTidSeq(), msg);
+    uint32_t ev_cnt = atomic_load_explicit(&g_vsock_replayed_events, memory_order_relaxed);
+    AbortReplayDivergence(ev_cnt, 0, OrbiRrGetTidSeq(), msg);
   }
 }
 

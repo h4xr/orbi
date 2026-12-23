@@ -69,7 +69,7 @@ extern int clonefile(const char *src, const char *dst, int flags);
 #define PIE_LOAD_BASE     0x0000aaaaab000000ULL /* Linux arm64 48-bit PIE base   */
 #define INTERP_LOAD_BASE  0x0000fffff7f00000ULL /* Linux arm64 48-bit ld.so base */
 #define VDSO_TRAMP_VA     0x0000fffff7ff0000ULL /* EL0 rt_sigreturn trampoline   */
-#define MMAP_AUTO_BASE    0x0000ffff80000000ULL /* Linux arm64 48-bit mmap base  */
+#define MMAP_AUTO_BASE    0x0000400000000000ULL /* Linux arm64 48-bit mmap arena */
 #define GUEST_STACK_TOP   0x0000ffffff000000ULL /* Linux arm64 48-bit stack top  */
 #define TASK_SIZE_48      0x0001000000000000ULL /* 48-bit user VA ceiling        */
 #define GUEST_STACK_SIZE  (8ULL * 1024ULL * 1024ULL)
@@ -152,13 +152,14 @@ static pthread_mutex_t g_broker_mu = PTHREAD_MUTEX_INITIALIZER;
 #define POD_SHM_BYTES     65536ULL
 static uint8_t *g_pod_shm = NULL;
 
-/* Sparse Demand-Paged VMAs (supports 16-20 TiB AddressSanitizer shadow reservations!) */
+/* Sparse Demand-Paged VMAs (supports Go 64MB PROT_NONE arenas & 16-20 TiB ASan shadows!) */
+#define MAX_LAZY_VMAS 2048
 struct HvfLazyVma {
   uint64_t start;
   uint64_t end;
-  int prot; /* -1 = unmapped tombstone */
+  int prot; /* PROT_* (0 = PROT_NONE reservation) */
 };
-static struct HvfLazyVma g_hvf_lazy_vmas[256];
+static struct HvfLazyVma g_hvf_lazy_vmas[MAX_LAZY_VMAS];
 static int g_hvf_lazy_cnt = 0;
 static uint64_t g_hvf_sparse_cur = 0x0000200000000000ULL; /* 32 TiB+ 48-bit sparse arena */
 
@@ -201,15 +202,61 @@ static const char *HvfLookupNamedVmaLocked(uint64_t start, uint64_t end) {
   return NULL;
 }
 
+/* Carve [s, e) out of existing LazyVMAs (prot < 0 removes; prot >= 0 inserts/coalesces). */
 static void HvfRecordLazyVmaLocked(uint64_t start, size_t len, int prot) {
-  if (g_hvf_lazy_cnt >= 256) {
-    memmove(&g_hvf_lazy_vmas[0], &g_hvf_lazy_vmas[1], 255 * sizeof(struct HvfLazyVma));
-    g_hvf_lazy_cnt = 255;
+  uint64_t s = start & ~0xfffULL;
+  uint64_t e = (start + len + 0xfffULL) & ~0xfffULL;
+  if (e <= s) return;
+
+  for (int i = 0; i < g_hvf_lazy_cnt; ++i) {
+    uint64_t vs = g_hvf_lazy_vmas[i].start;
+    uint64_t ve = g_hvf_lazy_vmas[i].end;
+    if (ve <= s || vs >= e) continue;
+    if (vs >= s && ve <= e) {
+      /* Completely covered: remove entry i */
+      memmove(&g_hvf_lazy_vmas[i], &g_hvf_lazy_vmas[i + 1],
+              (size_t)(g_hvf_lazy_cnt - i - 1) * sizeof(struct HvfLazyVma));
+      --g_hvf_lazy_cnt;
+      --i;
+    } else if (vs < s && ve > e) {
+      /* Split [vs, ve) into [vs, s) and [e, ve) */
+      int old_p = g_hvf_lazy_vmas[i].prot;
+      g_hvf_lazy_vmas[i].end = s;
+      if (g_hvf_lazy_cnt < MAX_LAZY_VMAS) {
+        memmove(&g_hvf_lazy_vmas[i + 2], &g_hvf_lazy_vmas[i + 1],
+                (size_t)(g_hvf_lazy_cnt - i - 1) * sizeof(struct HvfLazyVma));
+        g_hvf_lazy_vmas[i + 1] = (struct HvfLazyVma){e, ve, old_p};
+        ++g_hvf_lazy_cnt;
+        ++i;
+      }
+    } else if (vs < s) {
+      g_hvf_lazy_vmas[i].end = s;
+    } else {
+      g_hvf_lazy_vmas[i].start = e;
+    }
   }
-  g_hvf_lazy_vmas[g_hvf_lazy_cnt].start = start;
-  g_hvf_lazy_vmas[g_hvf_lazy_cnt].end = start + len;
-  g_hvf_lazy_vmas[g_hvf_lazy_cnt].prot = prot;
-  ++g_hvf_lazy_cnt;
+
+  if (prot < 0) return;
+
+  /* Coalesce with an immediately adjacent same-prot LazyVMA when possible */
+  for (int i = 0; i < g_hvf_lazy_cnt; ++i) {
+    if (g_hvf_lazy_vmas[i].prot != prot) continue;
+    if (g_hvf_lazy_vmas[i].end == s) {
+      g_hvf_lazy_vmas[i].end = e;
+      return;
+    }
+    if (g_hvf_lazy_vmas[i].start == e) {
+      g_hvf_lazy_vmas[i].start = s;
+      return;
+    }
+  }
+
+  if (g_hvf_lazy_cnt >= MAX_LAZY_VMAS) {
+    memmove(&g_hvf_lazy_vmas[0], &g_hvf_lazy_vmas[1],
+            (MAX_LAZY_VMAS - 1) * sizeof(struct HvfLazyVma));
+    g_hvf_lazy_cnt = MAX_LAZY_VMAS - 1;
+  }
+  g_hvf_lazy_vmas[g_hvf_lazy_cnt++] = (struct HvfLazyVma){s, e, prot};
 }
 
 static bool HvfLookupLazyVmaLocked(uint64_t va_page, int *out_prot) {
@@ -523,6 +570,84 @@ static void ProtectGuestRangeLocked(uint64_t va_start, size_t len, int prot) {
     }
     va += 4096;
   }
+}
+
+/* Returns 0 if [va_start, va_start + len) is completely unmapped; otherwise returns
+ * the page-aligned end of the first conflicting mapping/reservation to skip past. */
+static uint64_t FirstGuestConflictEndLocked(uint64_t va_start, size_t len) {
+  uint64_t s = va_start & ~0xfffULL;
+  uint64_t e = (s + len + 0xfffULL) & ~0xfffULL;
+  if (s < 0x10000ULL) return 0x10000ULL;
+  if (s >= TASK_SIZE_48 || len > TASK_SIZE_48 - s || e <= s) return TASK_SIZE_48;
+
+  /* Reserved stack, vDSO, and brk heap growth window */
+  uint64_t stk_lo = GUEST_STACK_TOP - GUEST_STACK_SIZE;
+  if (s < GUEST_STACK_TOP && e > stk_lo) return GUEST_STACK_TOP;
+  if (s < VDSO_TRAMP_VA + 0x10000ULL && e > VDSO_TRAMP_VA) return VDSO_TRAMP_VA + 0x10000ULL;
+  uint64_t brk_hi = g_brk_cur + (64ULL << 20);
+  if (s < brk_hi && e > g_brk_base) return brk_hi;
+
+  for (int i = 0; i < g_hvf_lazy_cnt; ++i) {
+    if (g_hvf_lazy_vmas[i].prot < 0) continue;
+    if (s < g_hvf_lazy_vmas[i].end && e > g_hvf_lazy_vmas[i].start) {
+      return g_hvf_lazy_vmas[i].end;
+    }
+  }
+
+  uint64_t *l0 = (uint64_t *)(g_ram + (g_l0_ipa - IPA_BASE));
+  uint64_t va = s;
+  while (va < e) {
+    uint64_t i0 = (va >> 39) & 0x1ff;
+    if (!(l0[i0] & 1)) {
+      uint64_t nxt = ((va >> 39) + 1ULL) << 39;
+      if (nxt <= va) break;
+      va = nxt;
+      continue;
+    }
+    uint64_t *l1 = (uint64_t *)(g_ram + ((l0[i0] & 0xfffffffff000ULL) - IPA_BASE));
+    uint64_t i1 = (va >> 30) & 0x1ff;
+    if (!(l1[i1] & 1)) {
+      uint64_t nxt = ((va >> 30) + 1ULL) << 30;
+      if (nxt <= va) break;
+      va = nxt;
+      continue;
+    }
+    uint64_t *l2 = (uint64_t *)(g_ram + ((l1[i1] & 0xfffffffff000ULL) - IPA_BASE));
+    uint64_t i2 = (va >> 21) & 0x1ff;
+    if (!(l2[i2] & 1)) {
+      uint64_t nxt = ((va >> 21) + 1ULL) << 21;
+      if (nxt <= va) break;
+      va = nxt;
+      continue;
+    }
+    uint64_t *l3 = (uint64_t *)(g_ram + ((l2[i2] & 0xfffffffff000ULL) - IPA_BASE));
+    uint64_t i3 = (va >> 12) & 0x1ff;
+    if ((l3[i3] & 1) || (l3[i3] & (1ULL << 55))) {
+      return va + 4096ULL;
+    }
+    va += 4096ULL;
+  }
+  return 0;
+}
+
+static uint64_t FindUnmappedAreaLocked(uint64_t hint_va, size_t alen) {
+  if (hint_va >= 0x10000ULL) {
+    uint64_t hva = hint_va & ~0xfffULL;
+    if (FirstGuestConflictEndLocked(hva, alen) == 0) {
+      return hva;
+    }
+  }
+  uint64_t align_mask = (alen >= 65536ULL) ? 0xffffULL : 0xfffULL;
+  uint64_t cand = (MMAP_AUTO_BASE + align_mask) & ~align_mask;
+  while (cand < PIE_LOAD_BASE && alen <= PIE_LOAD_BASE - cand) {
+    uint64_t conflict_end = FirstGuestConflictEndLocked(cand, alen);
+    if (conflict_end == 0) return cand;
+    cand = (conflict_end + align_mask) & ~align_mask;
+  }
+  g_hvf_sparse_cur = (g_hvf_sparse_cur + align_mask) & ~align_mask;
+  uint64_t res = g_hvf_sparse_cur;
+  g_hvf_sparse_cur += alen + 0x10000ULL;
+  return res;
 }
 
 static uint8_t *GuestVaToHost(uint64_t va) {
@@ -1050,6 +1175,7 @@ struct HvfEpoll {
 static pthread_mutex_t g_ep_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct HvfEpoll g_hvf_epolls[32];
 static DIR *g_dir_cache[HVF_MAX_GUEST_FD];
+static int g_eventfd_wfd[HVF_MAX_GUEST_FD];
 
 static struct HvfEpoll *GetHvfEpollLocked(int kqfd) {
   pid_t me = getpid();
@@ -1098,6 +1224,10 @@ static void HvfEpollOnClose(int fd) {
   if (g_dir_cache[fd]) {
     closedir(g_dir_cache[fd]);
     g_dir_cache[fd] = NULL;
+  }
+  if (g_eventfd_wfd[fd] > 0) {
+    close(g_eventfd_wfd[fd]);
+    g_eventfd_wfd[fd] = 0;
   }
 }
 
@@ -1728,7 +1858,7 @@ struct ForkSnapshotHdr {
   uint64_t mmap_cur;
   uint64_t sparse_cur;
   int lazy_cnt;
-  struct HvfLazyVma lazy_vmas[256];
+  struct HvfLazyVma lazy_vmas[MAX_LAZY_VMAS];
   int named_vma_cnt;
   struct HvfNamedVma named_vmas[256];
   char rootfs[PATH_MAX];
@@ -1908,6 +2038,10 @@ static void MapVdsoTrampolineLocked(void) {
   ProtectGuestRangeLocked(VDSO_TRAMP_VA, 4096, PROT_READ | PROT_EXEC);
 }
 
+/* Byte-exact Linux AArch64 struct rt_sigframe (arch/arm64/kernel/signal.c):
+ *   +0    (128B) : siginfo_t
+ *   +128  (4560B): struct ucontext (uc_mcontext 16B-aligned at uc+176, __reserved at uc+464)
+ *   +4688 (16B)  : struct frame_record { u64 fp; u64 lr; } */
 struct HvfRtSigFrame {
   uint8_t siginfo[128];
   uint64_t uc_flags;
@@ -1915,16 +2049,32 @@ struct HvfRtSigFrame {
   uint64_t uc_stack[3];
   uint64_t uc_sigmask;
   uint8_t uc_sigmask_pad[120];
+  uint64_t __uc_pad;
   uint64_t fault_address;
   uint64_t regs[31];
   uint64_t sp;
   uint64_t pc;
   uint64_t pstate;
-  uint64_t magic;
-  uint64_t fpcr;
-  uint64_t fpsr;
+  uint64_t __mc_pad;
+  uint32_t fpsimd_magic;
+  uint32_t fpsimd_size;
+  uint32_t fpsr;
+  uint32_t fpcr;
   hv_simd_fp_uchar16_t simd[32];
+  uint32_t end_magic;
+  uint32_t end_size;
+  uint8_t reserved_tail[3560];
+  uint64_t next_fp;
+  uint64_t next_lr;
 };
+_Static_assert(offsetof(struct HvfRtSigFrame, fault_address) == 128 + 176, "uc_mcontext offset");
+_Static_assert(offsetof(struct HvfRtSigFrame, regs) == 128 + 184, "mc.regs offset");
+_Static_assert(offsetof(struct HvfRtSigFrame, sp) == 128 + 432, "mc.sp offset");
+_Static_assert(offsetof(struct HvfRtSigFrame, pc) == 128 + 440, "mc.pc offset");
+_Static_assert(offsetof(struct HvfRtSigFrame, pstate) == 128 + 448, "mc.pstate offset");
+_Static_assert(offsetof(struct HvfRtSigFrame, fpsimd_magic) == 128 + 464, "mc.__reserved offset");
+_Static_assert(offsetof(struct HvfRtSigFrame, next_fp) == 128 + 4560, "sizeof(ucontext_t)");
+_Static_assert((sizeof(struct HvfRtSigFrame) & 15) == 0, "rt_sigframe 16B aligned");
 
 static inline uint64_t PendingDeliverableMask(struct VcpuThreadArgs *targ, uint64_t eff_sigmask) {
   uint64_t pend = atomic_load_explicit(&targ->pending_sigs, memory_order_acquire) |
@@ -1988,7 +2138,12 @@ static bool DeliverPendingSignalToVcpu(hv_vcpu_t vcpu, struct VcpuThreadArgs *ta
     struct HvfRtSigFrame frame;
     memset(&frame, 0, sizeof(frame));
     *(int32_t *)(frame.siginfo + 0) = lsig;
-    *(int32_t *)(frame.siginfo + 16) = (int32_t)getpid();
+    if (lsig == 14 /* SIGALRM */ || lsig == 26 /* SIGVTALRM */ || lsig == 27 /* SIGPROF */) {
+      *(int32_t *)(frame.siginfo + 8) = 0x80 /* SI_KERNEL */;
+    } else {
+      *(int32_t *)(frame.siginfo + 16) = (int32_t)getpid();
+      *(uint32_t *)(frame.siginfo + 20) = (uint32_t)getuid();
+    }
     frame.uc_stack[0] = targ->altstack[0];
     frame.uc_stack[1] = targ->altstack[1];
     frame.uc_stack[2] = targ->altstack[2];
@@ -2000,20 +2155,26 @@ static bool DeliverPendingSignalToVcpu(hv_vcpu_t vcpu, struct VcpuThreadArgs *ta
     for (int q = 0; q < 32; ++q) {
       hv_vcpu_get_simd_fp_reg(vcpu, (hv_simd_fp_reg_t)(HV_SIMD_FP_REG_Q0 + q), &frame.simd[q]);
     }
-    hv_vcpu_get_reg(vcpu, HV_REG_FPCR, &frame.fpcr);
-    hv_vcpu_get_reg(vcpu, HV_REG_FPSR, &frame.fpsr);
+    uint64_t raw_fpcr = 0, raw_fpsr = 0;
+    hv_vcpu_get_reg(vcpu, HV_REG_FPCR, &raw_fpcr);
+    hv_vcpu_get_reg(vcpu, HV_REG_FPSR, &raw_fpsr);
+    frame.fpsimd_magic = 0x46508001U; /* FPSIMD_MAGIC */
+    frame.fpsimd_size = 528U;         /* sizeof(struct fpsimd_context) */
+    frame.fpsr = (uint32_t)raw_fpsr;
+    frame.fpcr = (uint32_t)raw_fpcr;
     uint64_t cur_sp = 0;
     hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_SP_EL0, &cur_sp);
     frame.sp = cur_sp;
     frame.pc = *io_elr;
     frame.pstate = *io_spsr;
-    frame.magic = 0x4f52424953494731ULL;
 
     /* SA_RESTART: rewind PC to re-execute `svc #0` with original X0 after handler returns! */
     if (restartable_eintr && (act.flags & 0x10000000ULL /* SA_RESTART */)) {
       frame.regs[0] = orig_x0;
       frame.pc -= 4ULL;
     }
+    frame.next_fp = frame.regs[29];
+    frame.next_lr = frame.regs[30];
 
     uint64_t frame_top = cur_sp - 128ULL; /* preserve 128B redzone if any */
     if ((act.flags & 0x08000000ULL /* SA_ONSTACK */) &&
@@ -2043,6 +2204,7 @@ static bool DeliverPendingSignalToVcpu(hv_vcpu_t vcpu, struct VcpuThreadArgs *ta
     hv_vcpu_set_reg(vcpu, HV_REG_X0, (uint64_t)lsig);
     hv_vcpu_set_reg(vcpu, HV_REG_X1, (act.flags & 4ULL /* SA_SIGINFO */) ? frame_va : 0ULL);
     hv_vcpu_set_reg(vcpu, HV_REG_X2, (act.flags & 4ULL /* SA_SIGINFO */) ? (frame_va + 128ULL) : 0ULL);
+    hv_vcpu_set_reg(vcpu, HV_REG_X29, frame_va + offsetof(struct HvfRtSigFrame, next_fp));
     hv_vcpu_set_reg(vcpu, HV_REG_X30, restorer);
     hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_SP_EL0, frame_va);
     *io_elr = act.handler;
@@ -2086,14 +2248,20 @@ static bool DeliverSyncFaultSignal(hv_vcpu_t vcpu, struct VcpuThreadArgs *targ,
   for (int q = 0; q < 32; ++q) {
     hv_vcpu_get_simd_fp_reg(vcpu, (hv_simd_fp_reg_t)(HV_SIMD_FP_REG_Q0 + q), &frame.simd[q]);
   }
-  hv_vcpu_get_reg(vcpu, HV_REG_FPCR, &frame.fpcr);
-  hv_vcpu_get_reg(vcpu, HV_REG_FPSR, &frame.fpsr);
+  uint64_t raw_fpcr = 0, raw_fpsr = 0;
+  hv_vcpu_get_reg(vcpu, HV_REG_FPCR, &raw_fpcr);
+  hv_vcpu_get_reg(vcpu, HV_REG_FPSR, &raw_fpsr);
+  frame.fpsimd_magic = 0x46508001U;
+  frame.fpsimd_size = 528U;
+  frame.fpsr = (uint32_t)raw_fpsr;
+  frame.fpcr = (uint32_t)raw_fpcr;
   uint64_t cur_sp = 0;
   hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_SP_EL0, &cur_sp);
   frame.sp = cur_sp;
   frame.pc = *io_elr;
   frame.pstate = *io_spsr;
-  frame.magic = 0x4f52424953494731ULL;
+  frame.next_fp = frame.regs[29];
+  frame.next_lr = frame.regs[30];
 
   uint64_t frame_top = cur_sp - 128ULL;
   if ((act.flags & 0x08000000ULL /* SA_ONSTACK */) &&
@@ -2121,6 +2289,7 @@ static bool DeliverSyncFaultSignal(hv_vcpu_t vcpu, struct VcpuThreadArgs *targ,
   hv_vcpu_set_reg(vcpu, HV_REG_X0, (uint64_t)lsig);
   hv_vcpu_set_reg(vcpu, HV_REG_X1, (act.flags & 4ULL /* SA_SIGINFO */) ? frame_va : 0ULL);
   hv_vcpu_set_reg(vcpu, HV_REG_X2, (act.flags & 4ULL /* SA_SIGINFO */) ? (frame_va + 128ULL) : 0ULL);
+  hv_vcpu_set_reg(vcpu, HV_REG_X29, frame_va + offsetof(struct HvfRtSigFrame, next_fp));
   hv_vcpu_set_reg(vcpu, HV_REG_X30, restorer);
   hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_SP_EL0, frame_va);
   *io_elr = act.handler;
@@ -2215,8 +2384,15 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       int pfds[2];
       if (pipe(pfds) < 0) return -XlatErrnoToLinux(errno);
       pfds[1] = OrbiMoveToHighFd(pfds[1], 58600);
-      fcntl(pfds[0], F_SETFL, O_NONBLOCK);
+      if (a1 & 0x800 /* EFD_NONBLOCK */) fcntl(pfds[0], F_SETFL, O_NONBLOCK);
       fcntl(pfds[1], F_SETFL, O_NONBLOCK);
+      if (a1 & 0x80000 /* EFD_CLOEXEC */) {
+        fcntl(pfds[0], F_SETFD, FD_CLOEXEC);
+        fcntl(pfds[1], F_SETFD, FD_CLOEXEC);
+      }
+      if (pfds[0] >= 0 && pfds[0] < HVF_MAX_GUEST_FD) {
+        g_eventfd_wfd[pfds[0]] = pfds[1];
+      }
       if (a0 > 0) { uint64_t v = a0; (void)write(pfds[1], &v, 8); }
       return pfds[0];
     }
@@ -3063,7 +3239,10 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       }
       void *tmp = malloc((size_t)a2);
       if (CopyFromGuest(tmp, a1, (size_t)a2) < 0) { free(tmp); return -EFAULT; }
-      ssize_t n = write((int)a0, tmp, (size_t)a2);
+      int w_host_fd = ((int)a0 >= 0 && (int)a0 < HVF_MAX_GUEST_FD && g_eventfd_wfd[(int)a0] > 0)
+                          ? g_eventfd_wfd[(int)a0]
+                          : (int)a0;
+      ssize_t n = write(w_host_fd, tmp, (size_t)a2);
       int w_err = (n < 0) ? errno : 0;
       if (wvsid >= 0 && OrbiRrIsRecord()) {
         OrbiVsockRecord(wvsid, ORBI_IO_SEND, 0, n, n < 0 ? XlatErrnoToLinux(w_err) : 0, NULL, 0);
@@ -3898,8 +4077,8 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       uint64_t cur_sp = 0;
       hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_SP_EL0, &cur_sp);
       struct HvfRtSigFrame frame;
-      if (CopyFromGuest(&frame, cur_sp, sizeof(frame)) < 0 ||
-          frame.magic != 0x4f52424953494731ULL) {
+      size_t active_prefix = offsetof(struct HvfRtSigFrame, reserved_tail);
+      if (CopyFromGuest(&frame, cur_sp, active_prefix) < 0) {
         ShutdownHvfProcess(vcpu, true);
         _Exit(139);
       }
@@ -3908,11 +4087,13 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       for (int r = 0; r < 31; ++r) {
         hv_vcpu_set_reg(vcpu, (hv_reg_t)(HV_REG_X0 + r), frame.regs[r]);
       }
-      for (int q = 0; q < 32; ++q) {
-        hv_vcpu_set_simd_fp_reg(vcpu, (hv_simd_fp_reg_t)(HV_SIMD_FP_REG_Q0 + q), frame.simd[q]);
+      if (frame.fpsimd_magic == 0x46508001U) {
+        for (int q = 0; q < 32; ++q) {
+          hv_vcpu_set_simd_fp_reg(vcpu, (hv_simd_fp_reg_t)(HV_SIMD_FP_REG_Q0 + q), frame.simd[q]);
+        }
+        hv_vcpu_set_reg(vcpu, HV_REG_FPCR, (uint64_t)frame.fpcr);
+        hv_vcpu_set_reg(vcpu, HV_REG_FPSR, (uint64_t)frame.fpsr);
       }
-      hv_vcpu_set_reg(vcpu, HV_REG_FPCR, frame.fpcr);
-      hv_vcpu_set_reg(vcpu, HV_REG_FPSR, frame.fpsr);
       hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_SP_EL0, frame.sp);
       hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_ELR_EL1, frame.pc);
       hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_SPSR_EL1, frame.pstate);
@@ -4998,8 +5179,8 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       if ((int)a4 == ORBI_POD_SHM_FD && g_pod_shm) {
         if (alen > POD_SHM_BYTES) alen = POD_SHM_BYTES;
         pthread_mutex_lock(&g_mmu_mu);
-        uint64_t va = (a3 & 0x10) ? (req_va & ~0xfffULL) : g_mmap_cur;
-        if (!(a3 & 0x10)) g_mmap_cur += alen + 0x1000ULL;
+        uint64_t va = (a3 & 0x10) ? (req_va & ~0xfffULL) : FindUnmappedAreaLocked(req_va, alen);
+        if (a3 & 0x10) HvfRecordLazyVmaLocked(va, alen, -1);
         for (size_t off = 0; off < alen; off += 4096) {
           uint64_t *slot = GetL3SlotLocked(va + off, true);
           *slot = MakePte(POD_SHM_IPA + off, true, (int)a2);
@@ -5008,36 +5189,32 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
         *need_tlb_flush = true;
         return (int64_t)va;
       }
-      /* Sparse demand-paged VMA for MAP_NORESERVE or >=256MB anonymous reservations (e.g. ASan shadow!) */
-      if ((a3 & 0x20 /* MAP_ANONYMOUS */) && ((a3 & 0x4000 /* MAP_NORESERVE */) || alen >= (256ULL << 20))) {
+      /* Zero-physical-RAM demand-paged LazyVMA for:
+       *  - any anonymous PROT_NONE reservation (e.g. Go 64MB heap arenas, guard pages),
+       *  - MAP_NORESERVE, or
+       *  - anonymous mappings >= 4 MiB (unless GPU contiguous slab is active, where
+       *    MapGuestRangeLocked allocates physically contiguous frames for MTLBuffer no-copy). */
+      bool want_lazy_anon =
+          (a3 & 0x20 /* MAP_ANONYMOUS */) &&
+          (((int)a2 == 0 /* PROT_NONE */) ||
+           (a3 & 0x4000 /* MAP_NORESERVE */) ||
+           (alen >= (256ULL << 20)) ||
+           (!g_gpu_enabled && alen >= (4ULL << 20)));
+      if (want_lazy_anon) {
         pthread_mutex_lock(&g_mmu_mu);
         uint64_t sva;
-        uint64_t core_pie_end = g_brk_cur + (256ULL << 20);
-        bool overlaps_core =
-            (req_va < core_pie_end && req_va + alen > PIE_LOAD_BASE) ||
-            (req_va < GUEST_STACK_TOP && req_va + alen > MMAP_AUTO_BASE) ||
-            (req_va >= TASK_SIZE_48 || alen > TASK_SIZE_48 - req_va);
-        if (!overlaps_core && req_va >= 0x10000ULL) {
-          for (int li = 0; li < g_hvf_lazy_cnt; ++li) {
-            if (g_hvf_lazy_vmas[li].prot >= 0 &&
-                req_va < g_hvf_lazy_vmas[li].end && req_va + alen > g_hvf_lazy_vmas[li].start) {
-              overlaps_core = true;
-              break;
-            }
-          }
-        }
         if (a3 & 0x10 /* MAP_FIXED */) {
           sva = req_va & ~0xfffULL;
-          if (alen <= (64ULL << 20)) UnmapGuestRangeLocked(sva, alen);
-        } else if ((a3 & 0x100000 /* MAP_FIXED_NOREPLACE */) && req_va >= 0x10000ULL) {
-          if (overlaps_core) { pthread_mutex_unlock(&g_mmu_mu); return -17 /* -EEXIST */; }
+          if (sva < 0x10000ULL) { pthread_mutex_unlock(&g_mmu_mu); return -22 /* -EINVAL */; }
+          UnmapGuestRangeLocked(sva, alen);
+        } else if (a3 & 0x100000 /* MAP_FIXED_NOREPLACE */) {
           sva = req_va & ~0xfffULL;
-        } else if (req_va >= 0x10000ULL && !overlaps_core) {
-          sva = req_va & ~0xfffULL;
+          if (sva < 0x10000ULL || FirstGuestConflictEndLocked(sva, alen) != 0) {
+            pthread_mutex_unlock(&g_mmu_mu);
+            return -17 /* -EEXIST */;
+          }
         } else {
-          g_hvf_sparse_cur = (g_hvf_sparse_cur + 0xffffULL) & ~0xffffULL;
-          sva = g_hvf_sparse_cur;
-          g_hvf_sparse_cur += alen + 0x10000ULL;
+          sva = FindUnmappedAreaLocked(req_va, alen);
         }
         HvfRecordLazyVmaLocked(sva, alen, (int)a2);
         pthread_mutex_unlock(&g_mmu_mu);
@@ -5048,11 +5225,18 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       uint64_t va;
       if (a3 & 0x10 /* MAP_FIXED */) {
         va = req_va & ~0xfffULL;
+        if (va < 0x10000ULL) { pthread_mutex_unlock(&g_mmu_mu); return -22 /* -EINVAL */; }
+        HvfRecordLazyVmaLocked(va, alen, -1);
+        UnmapGuestRangeLocked(va, alen);
         *need_tlb_flush = true;
+      } else if (a3 & 0x100000 /* MAP_FIXED_NOREPLACE */) {
+        va = req_va & ~0xfffULL;
+        if (va < 0x10000ULL || FirstGuestConflictEndLocked(va, alen) != 0) {
+          pthread_mutex_unlock(&g_mmu_mu);
+          return -17 /* -EEXIST */;
+        }
       } else {
-        if (alen >= 65536ULL) g_mmap_cur = (g_mmap_cur + 0xffffULL) & ~0xffffULL;
-        va = g_mmap_cur;
-        g_mmap_cur += alen + 0x1000ULL;
+        va = FindUnmappedAreaLocked(req_va, alen);
       }
       MapGuestRangeLocked(va, alen, (int)a2 | PROT_WRITE);
       if (!(a3 & 0x20 /* MAP_ANONYMOUS */) && (int)a4 >= 0) {
@@ -5101,10 +5285,19 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
     }
     case 226: { /* mprotect */
       pthread_mutex_lock(&g_mmu_mu);
+      uint64_t mva = a0 & 0x0000ffffffffffffULL & ~0xfffULL;
       size_t plen = ((size_t)a1 + 0xfffULL) & ~0xfffULL;
-      int tmp_prot = 0;
-      if (plen >= (256ULL << 20) || HvfLookupLazyVmaLocked(a0 & ~0xfffULL, &tmp_prot)) {
-        HvfRecordLazyVmaLocked(a0 & ~0xfffULL, plen, (int)a2);
+      /* Update any overlapping LazyVMA slices within [mva, mva + plen) */
+      bool has_lazy_overlap = false;
+      for (int i = 0; i < g_hvf_lazy_cnt; ++i) {
+        if (g_hvf_lazy_vmas[i].prot >= 0 &&
+            mva < g_hvf_lazy_vmas[i].end && mva + plen > g_hvf_lazy_vmas[i].start) {
+          has_lazy_overlap = true;
+          break;
+        }
+      }
+      if (plen >= (256ULL << 20) || has_lazy_overlap) {
+        HvfRecordLazyVmaLocked(mva, plen, (int)a2);
       }
       ProtectGuestRangeLocked(a0, (size_t)a1, (int)a2);
       pthread_mutex_unlock(&g_mmu_mu);
@@ -5112,10 +5305,14 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       return 0;
     }
     case 233: { /* madvise */
-      if (a2 == 4 /* MADV_DONTNEED */ && !(a0 & 0xfffULL) && a1 > 0) {
+      if ((a2 == 4 /* MADV_DONTNEED */ || a2 == 8 /* MADV_FREE */) && !(a0 & 0xfffULL) && a1 > 0) {
+        uint64_t adv_va = a0 & 0x0000ffffffffffffULL;
+        size_t adv_len = ((size_t)a1 + 0xfffULL) & ~0xfffULL;
         pthread_mutex_lock(&g_mmu_mu);
-        UnmapGuestRangeLocked(a0, (size_t)a1);
-        MapGuestRangeLocked(a0, (size_t)a1, PROT_READ | PROT_WRITE);
+        int cur_lprot = PROT_READ | PROT_WRITE;
+        (void)HvfLookupLazyVmaLocked(adv_va, &cur_lprot);
+        UnmapGuestRangeLocked(adv_va, adv_len);
+        HvfRecordLazyVmaLocked(adv_va, adv_len, cur_lprot);
         pthread_mutex_unlock(&g_mmu_mu);
         *need_tlb_flush = true;
       }
@@ -5380,7 +5577,9 @@ static void *VcpuWorkerLoop(void *arg) {
           continue;
         }
         int dfsc = (int)(esr_el1 & 0x3f);
-        int scode = (dfsc >= 0x0c && dfsc <= 0x0f) ? 2 /* SEGV_ACCERR */ : 1 /* SEGV_MAPERR */;
+        int scode = ((is_lazy && lazy_prot == 0) || (dfsc >= 0x0c && dfsc <= 0x0f))
+                        ? 2 /* SEGV_ACCERR */
+                        : 1 /* SEGV_MAPERR */;
         if (DeliverSyncFaultSignal(vcpu, targ, 11 /* SIGSEGV */, scode, ufar, &elr_el1, &spsr_el1)) {
           hv_vcpu_set_reg(vcpu, HV_REG_CPSR, spsr_el1 & 0xf0000000ULL);
           hv_vcpu_set_reg(vcpu, HV_REG_PC, elr_el1);
@@ -5506,7 +5705,7 @@ static void LoadElfImage(const char *host_or_guest_path, const char *guest_vma_n
     }
   }
 
-  if (load_bias_if_pie == PIE_LOAD_BASE && max_va > 0) {
+  if (out_interp != NULL && max_va > 0) {
     g_brk_base = g_brk_cur = max_va + 0x10000ULL;
   }
 
@@ -5565,9 +5764,10 @@ static void EnterSeatbeltIfConfigured(void) {
 
   char rr_rules[4096] = "";
   size_t rr_pos = 0;
-  const char *rr_paths[4] = {getenv("ORBI_WARP_SHM"), OrbiProcShmGetPath(),
-                             getenv("ORBI_RECORD"), getenv("ORBI_REPLAY")};
-  for (int i = 0; i < 4; ++i) {
+  const char *rr_paths[5] = {getenv("ORBI_WARP_SHM"), OrbiProcShmGetPath(),
+                             getenv("ORBI_POD_SHM"), getenv("ORBI_RECORD"),
+                             getenv("ORBI_REPLAY")};
+  for (int i = 0; i < 5; ++i) {
     if (!rr_paths[i] || !rr_paths[i][0]) continue;
     char rp[PATH_MAX];
     if (!realpath(rr_paths[i], rp)) {
@@ -5578,7 +5778,7 @@ static void EnterSeatbeltIfConfigured(void) {
       else snprintf(rp, sizeof(rp), "%s", rr_paths[i]);
     }
     rr_pos += (size_t)snprintf(rr_rules + rr_pos, sizeof(rr_rules) - rr_pos,
-                               i == 3 ? "(allow file-read* (literal \"%s\"))\n"
+                               i == 4 ? "(allow file-read* (literal \"%s\"))\n"
                                       : "(allow file-read* file-write* (literal \"%s\"))\n", rp);
   }
 

@@ -4,11 +4,12 @@
 #include "machine.h"
 
 // stack frame pushed by DeliverSignalToUser(). the restorer address is
-// popped by the handler's ret, so __restore_rt runs with rsp at &si.
+// popped by the handler's ret, so __restore_rt runs with rsp at &uc
+// (matching Linux arch/x86/include/asm/sigframe.h struct rt_sigframe).
 struct SignalFrame {
   u8 ret[8];
-  struct siginfo_linux si;
   struct ucontext_linux uc;
+  struct siginfo_linux si;
   struct fpstate_linux fp;
   // linux xsave extended state, which follows the legacy fxsave area
   u8 xsave_header[64];

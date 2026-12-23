@@ -29,7 +29,17 @@ DAEMON_PY = os.path.join(ROOT, "src", "docker_sock_daemon.py")
 AOT_CACHE_DIR = os.path.join(ROOT, "aot-cache")
 IMAGES_DIR = os.path.join(ROOT, "images")
 CTRS_DIR = os.path.join(ROOT, "containers")
-IPC_DIR = os.path.join(ROOT, "run", "ipc")
+libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+
+def _resolve_ipc_dir() -> str:
+    buf = ctypes.create_string_buffer(1024)
+    n = libc.confstr(65537, buf, ctypes.sizeof(buf))  # _CS_DARWIN_USER_TEMP_DIR = 65537
+    base = buf.value.decode("utf-8", errors="ignore") if n > 0 else ""
+    if not base or not os.path.isdir(base):
+        base = os.environ.get("TMPDIR") or "/private/tmp"
+    return os.path.join(os.path.realpath(base), f"orbi-ipc-{os.getuid()}")
+
+IPC_DIR = _resolve_ipc_dir()
 
 def ensure_private_ipc_dir() -> str:
     os.makedirs(IPC_DIR, mode=0o700, exist_ok=True)
@@ -44,17 +54,21 @@ def wipe_and_remove(path: str):
         return
     try:
         st = os.lstat(path)
-        if st.st_size > 0 and st.st_size <= 8 * 1024 * 1024:
+        if st.st_size > 0 and st.st_size <= 16 * 1024 * 1024:
+            zeros = b"\x00" * 65536
             with open(path, "r+b") as f:
-                f.write(b"\x00" * min(st.st_size, 65536))
+                rem = st.st_size
+                while rem > 0:
+                    ch = 65536 if rem >= 65536 else rem
+                    f.write(zeros[:ch])
+                    rem -= ch
+                f.flush()
     except OSError:
         pass
     try:
         os.remove(path)
     except OSError:
         pass
-
-libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
 
 def apfs_clone(src: str, dst: str):
     os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -717,21 +731,38 @@ def cmd_run(args):
 
     if args.detach:
         log_file = os.path.join(CTRS_DIR, f".{name}.log")
-        lf = open(log_file, "ab")
-        proc = subprocess.Popen(
-            full_cmd,
+        r_fd, w_fd = os.pipe()
+        os.set_inheritable(w_fd, True)
+        sup = subprocess.Popen(
+            [
+                sys.executable, "-I", os.path.abspath(__file__),
+                "_detached-supervise", name, log_file, str(w_fd),
+                "1" if args.rm else "0", m["rootfs"],
+                env["ORBI_PROC_SHM"], env.get("ORBI_WARP_SHM") or "",
+                "--", *full_cmd,
+            ],
             env=env,
             stdin=subprocess.DEVNULL,
-            stdout=lf,
-            stderr=subprocess.STDOUT,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            pass_fds=(w_fd,),
             start_new_session=True,
         )
-        m["pid"] = proc.pid
+        os.close(w_fd)
+        pid_bytes = b""
+        try:
+            pid_bytes = os.read(r_fd, 32)
+        except OSError:
+            pass
+        os.close(r_fd)
+        child_pid = int(pid_bytes.decode().strip()) if pid_bytes.strip().isdigit() else sup.pid
+        m["pid"] = child_pid
         m["cmd"] = " ".join(args.command)
         m["log"] = log_file
         save_meta(name, m)
-        record_pgid(name, proc.pid)
-        print(f"[orbi] Started detached {m['os']} container '{name}' (PID/PGID {proc.pid}, clone={m['clone_ms']:.2f}ms, Seatbelt=enforced)")
+        record_pgid(name, sup.pid)
+        record_pgid(name, child_pid)
+        print(f"[orbi] Started detached {m['os']} container '{name}' (PID/PGID {child_pid}, clone={m['clone_ms']:.2f}ms, Seatbelt=enforced)")
         return
 
     m["cmd"] = " ".join(args.command)
@@ -796,11 +827,8 @@ def cmd_exec(args):
         rc = run_supervised(args.name, [runtime, "-C", m["rootfs"]] + args.command, env)
     finally:
         wshm = env.get("ORBI_WARP_SHM")
-        if wshm and os.path.exists(wshm):
-            try:
-                os.remove(wshm)
-            except OSError:
-                pass
+        if wshm:
+            wipe_and_remove(wshm)
     sys.exit(rc)
 
 def cmd_ps(_args):
@@ -888,7 +916,73 @@ def cmd_teleport_wrap(args):
     import orbi_ops
     orbi_ops.cmd_teleport(args)
 
+def _run_detached_supervisor(argv):
+    sep = argv.index("--")
+    name, log_file, w_fd_s, auto_rm, rfs, pshm, wshm = argv[:sep]
+    full_cmd = argv[sep + 1:]
+    w_fd = int(w_fd_s)
+    lf = open(log_file, "ab")
+    child = None
+    try:
+        child = subprocess.Popen(
+            full_cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            close_fds=True,
+            start_new_session=True,
+        )
+        for _ in range(20):
+            if (pshm and os.path.exists(pshm)) or child.poll() is not None:
+                break
+            time.sleep(0.005)
+        try:
+            os.write(w_fd, f"{child.pid}\n".encode())
+        except OSError:
+            pass
+        try:
+            os.close(w_fd)
+        except OSError:
+            pass
+        w_fd = -1
+
+        def _fwd_sig(sig, _frame):
+            if child and child.poll() is None:
+                try:
+                    os.killpg(child.pid, sig)
+                except OSError:
+                    pass
+
+        for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(s, _fwd_sig)
+
+        rc = child.wait()
+    finally:
+        if w_fd >= 0:
+            try:
+                os.close(w_fd)
+            except OSError:
+                pass
+        lf.close()
+        if wshm:
+            wipe_and_remove(wshm)
+        if pshm:
+            wipe_and_remove(pshm)
+        if auto_rm == "1":
+            for ext in (".json", ".log", ".pgids.json"):
+                p = os.path.join(CTRS_DIR, f".{name}{ext}")
+                if os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+            shutil.rmtree(rfs, ignore_errors=True)
+    sys.exit(rc)
+
 def main():
+    if len(sys.argv) > 2 and sys.argv[1] == "_detached-supervise":
+        _run_detached_supervisor(sys.argv[2:])
+        return
     p = argparse.ArgumentParser(prog="orbi", description="Zero-VM, Zero-Rosetta Multi-Arch Container Runtime for Apple Silicon")
     sub = p.add_subparsers(dest="subcmd", required=True)
 
