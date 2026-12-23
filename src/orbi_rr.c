@@ -237,6 +237,9 @@ static uint32_t g_vsock_replay_passes = 0U;
 static int64_t g_proc_load_mono_ns = 0;
 static int64_t g_proc_max_mono_ns = 0;
 static int64_t g_proc_max_rt_ns = 0;
+static struct OrbiClockSample *g_proc_shared_rt = NULL;
+static uint32_t g_proc_shared_rt_len = 0, g_proc_shared_rt_cap = 0;
+static _Atomic uint32_t g_proc_shared_rt_idx = 0;
 static _Atomic int64_t g_vsock_exhausted_since_ns = 0;
 static _Atomic int64_t g_vsock_last_progress_ns = 0;
 static struct { int32_t vsock_id; uint16_t port; bool emitted; } g_self_binds[32];
@@ -254,6 +257,7 @@ static _Thread_local int tls_slot_idx = -1;
 static _Thread_local int tls_block_depth = 0;
 
 int OrbiMoveToHighFd(int fd, int min_fd) {
+  if (min_fd < 6144) min_fd = 6144;
   if (fd < 0 || fd >= min_fd) return fd;
   int fl = fcntl(fd, F_GETFD);
   int hi = fcntl(fd, (fl & FD_CLOEXEC) ? F_DUPFD_CLOEXEC : F_DUPFD, min_fd);
@@ -284,6 +288,19 @@ static inline bool SpinTryLock(_Atomic uint32_t *lk) {
   uint32_t exp = 0;
   return atomic_compare_exchange_strong_explicit(
       lk, &exp, 1U, memory_order_acquire, memory_order_relaxed);
+}
+
+static inline bool SpinTryLockBounded(_Atomic uint32_t *lk, int max_iters) {
+  uint32_t exp = 0;
+  for (int i = 0; i < max_iters; ++i) {
+    exp = 0;
+    if (atomic_compare_exchange_weak_explicit(
+            lk, &exp, 1U, memory_order_acquire, memory_order_relaxed)) {
+      return true;
+    }
+    if ((i & 63) == 63) usleep(10);
+  }
+  return false;
 }
 
 static inline void SpinUnlock(_Atomic uint32_t *lk) {
@@ -321,7 +338,7 @@ static void AppendTracePair(const void *hdr, size_t hlen, const void *payload, s
 
 static void SyncHeaderOffset(void) {
   if (!g_rr_shm || g_rr_shm->mode != ORBI_MODE_RECORD || g_trace_fd < 0) return;
-  SpinLock(&g_rr_shm->hdr_spin);
+  bool got_lk = SpinTryLockBounded(&g_rr_shm->hdr_spin, 4096);
   struct OrbiTraceHeader hdr;
   memset(&hdr, 0, sizeof(hdr));
   memcpy(hdr.magic, ORBI_TRACE_MAGIC, 8);
@@ -333,7 +350,7 @@ static void SyncHeaderOffset(void) {
       atomic_load_explicit(&g_rr_shm->virtual_ns_offset, memory_order_relaxed);
   hdr.start_counter_ticks = g_rr_shm->start_counter_ticks;
   PwriteAllFd(g_trace_fd, &hdr, sizeof(hdr), 0);
-  SpinUnlock(&g_rr_shm->hdr_spin);
+  if (got_lk) SpinUnlock(&g_rr_shm->hdr_spin);
 }
 
 static void FlushBucketSchedHeld(uint16_t b) {
@@ -358,9 +375,13 @@ static void FlushBucketSchedHeld(uint16_t b) {
 static void FlushAllSchedBuckets(void) {
   if (!g_rr_shm || g_rr_shm->mode != ORBI_MODE_RECORD || g_trace_fd < 0) return;
   for (uint16_t b = 0; b < SCHED_BUCKETS; ++b) {
-    SpinLock(&g_sbuckets[b].spin);
-    if (g_sbuckets[b].rec_has_cur) FlushBucketSchedHeld(b);
-    SpinUnlock(&g_sbuckets[b].spin);
+    /* Bounded acquire so fatal signal exit cannot self-deadlock if a thread died mid-LOCK */
+    if (SpinTryLockBounded(&g_sbuckets[b].spin, 1024)) {
+      if (g_sbuckets[b].rec_has_cur) FlushBucketSchedHeld(b);
+      SpinUnlock(&g_sbuckets[b].spin);
+    } else if (g_sbuckets[b].rec_has_cur) {
+      FlushBucketSchedHeld(b);
+    }
   }
 }
 
@@ -416,6 +437,10 @@ static void ResetLocalReplayContainers(void) {
   atomic_store_explicit(&g_proc_match_streak, 0U, memory_order_relaxed);
   g_proc_max_mono_ns = 0;
   g_proc_max_rt_ns = 0;
+  free(g_proc_shared_rt);
+  g_proc_shared_rt = NULL;
+  g_proc_shared_rt_len = g_proc_shared_rt_cap = 0;
+  atomic_store_explicit(&g_proc_shared_rt_idx, 0U, memory_order_relaxed);
   g_vsock_replay_passes = 0;
   g_tid0_is_supervisor = false;
 }
@@ -543,6 +568,14 @@ static void EnsureProcReplayLoaded(void) {
             ts->rt = (struct OrbiClockSample *)realloc(ts->rt, (size_t)ts->rt_cap * sizeof(*ts->rt));
           }
           ts->rt[ts->rt_len++] = (struct OrbiClockSample){sec, nsec};
+          if (tid16 > 0) {
+            if (g_proc_shared_rt_len == g_proc_shared_rt_cap) {
+              g_proc_shared_rt_cap = g_proc_shared_rt_cap ? g_proc_shared_rt_cap * 2U : 32U;
+              g_proc_shared_rt = (struct OrbiClockSample *)realloc(
+                  g_proc_shared_rt, (size_t)g_proc_shared_rt_cap * sizeof(*g_proc_shared_rt));
+            }
+            g_proc_shared_rt[g_proc_shared_rt_len++] = (struct OrbiClockSample){sec, nsec};
+          }
         }
       }
     } else if (tag == TAG_COUNTER) {
@@ -886,6 +919,11 @@ void OrbiRrInit(void) {
     atexit(OrbiChaosPrintSummaryIfRequested);
     unsetenv("ORBI_CHAOS_STATS");
   }
+  const char *pshm_env = getenv("ORBI_PROC_SHM");
+  if (pshm_env && pshm_env[0]) {
+    OrbiProcShmInitPath(pshm_env);
+    unsetenv("ORBI_PROC_SHM");
+  }
 
   const char *tw_env = getenv("ORBI_TIME_WARP");
   const char *rec_env = getenv("ORBI_RECORD");
@@ -1204,6 +1242,14 @@ int OrbiRrClockGettime(int kind, clockid_t host_clk, struct timespec *out) {
     } else {
       if (ts->rt_idx < ts->rt_len) {
         struct OrbiClockSample s = ts->rt[ts->rt_idx++];
+        out->tv_sec = (time_t)s.sec;
+        out->tv_nsec = (long)s.nsec;
+        tls_last_rt_ns = s.sec * 1000000000LL + s.nsec;
+        return 0;
+      }
+      uint32_t sidx = atomic_fetch_add_explicit(&g_proc_shared_rt_idx, 1U, memory_order_relaxed);
+      if (sidx < g_proc_shared_rt_len) {
+        struct OrbiClockSample s = g_proc_shared_rt[g_proc_shared_rt_len - 1U - sidx];
         out->tv_sec = (time_t)s.sec;
         out->tv_nsec = (long)s.nsec;
         tls_last_rt_ns = s.sec * 1000000000LL + s.nsec;
@@ -1801,6 +1847,177 @@ bool OrbiVsockCheckSelfConnectRecord(int32_t cli_vsock_id, uint16_t dst_port_hos
   if (emit_listener) EmitSelfLoopTag(lvsid);
   EmitSelfLoopTag(cli_vsock_id);
   return true;
+}
+
+/* ==================== Shared Per-Container Process Metadata Table ==================== */
+#define ORBI_PROC_SLOTS 64
+
+struct OrbiProcSlot {
+  _Atomic int32_t pid;
+  int32_t ppid;
+  _Atomic uint32_t exec_gen;
+  int64_t spawn_mono_ns;
+  char comm[32];
+  char exe[256];
+  uint16_t cmdline_len;
+  uint16_t environ_len;
+  char cmdline[768];
+  char environ_buf[896];
+};
+
+static struct OrbiProcSlot *g_proc_table = NULL;
+static char g_proc_shm_path[PATH_MAX] = "";
+
+void OrbiProcShmInitPath(const char *shm_path) {
+  if (g_proc_table || !shm_path || !shm_path[0]) return;
+  ResolveCanonicalHostPath(shm_path, g_proc_shm_path);
+  int fd = open(g_proc_shm_path, O_RDWR | O_CREAT, 0600);
+  if (fd < 0) return;
+  size_t sz = ORBI_PROC_SLOTS * sizeof(struct OrbiProcSlot);
+  struct stat st;
+  if (fstat(fd, &st) == 0 && (size_t)st.st_size < sz) {
+    (void)ftruncate(fd, (off_t)sz);
+  }
+  void *mp = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  close(fd);
+  if (mp != MAP_FAILED) {
+    g_proc_table = (struct OrbiProcSlot *)mp;
+  }
+}
+
+const char *OrbiProcShmGetPath(void) {
+  return g_proc_shm_path;
+}
+
+static void OrbiProcTableWritePid(int32_t target_pid, int32_t ppid_val, bool bump_exec,
+                                  const char *guest_exe,
+                                  const char *cmdline, size_t cmdline_len,
+                                  const char *envbuf, size_t env_len) {
+  if (!g_proc_table || target_pid <= 0) return;
+  int slot_idx = -1;
+  for (int i = 0; i < ORBI_PROC_SLOTS; ++i) {
+    int32_t p = atomic_load_explicit(&g_proc_table[i].pid, memory_order_acquire);
+    if (p == target_pid) {
+      slot_idx = i;
+      break;
+    }
+  }
+  if (slot_idx < 0) {
+    for (int i = 0; i < ORBI_PROC_SLOTS; ++i) {
+      int32_t p = atomic_load_explicit(&g_proc_table[i].pid, memory_order_acquire);
+      if (p > 0 && kill((pid_t)p, 0) == -1 && errno == ESRCH) {
+        int32_t exp = p;
+        atomic_compare_exchange_strong(&g_proc_table[i].pid, &exp, 0);
+      }
+      int32_t z = 0;
+      if (atomic_compare_exchange_strong(&g_proc_table[i].pid, &z, target_pid)) {
+        slot_idx = i;
+        atomic_store_explicit(&g_proc_table[i].exec_gen, 0U, memory_order_relaxed);
+        g_proc_table[i].spawn_mono_ns = HostMonoNs();
+        break;
+      }
+    }
+  }
+  if (slot_idx < 0) slot_idx = (int)((uint32_t)target_pid % ORBI_PROC_SLOTS);
+  struct OrbiProcSlot *s = &g_proc_table[slot_idx];
+  s->ppid = ppid_val;
+  const char *ex = (guest_exe && guest_exe[0]) ? guest_exe : "/bin/exe";
+  snprintf(s->exe, sizeof(s->exe), "%s", ex);
+  const char *bn = strrchr(ex, '/');
+  bn = bn ? (bn + 1) : ex;
+  snprintf(s->comm, sizeof(s->comm), "%s", bn[0] ? bn : "app");
+  size_t cl = cmdline_len < sizeof(s->cmdline) ? cmdline_len : sizeof(s->cmdline);
+  if (cl > 0 && cmdline) memcpy(s->cmdline, cmdline, cl);
+  s->cmdline_len = (uint16_t)cl;
+  size_t el = env_len < sizeof(s->environ_buf) ? env_len : sizeof(s->environ_buf);
+  if (el > 0 && envbuf) memcpy(s->environ_buf, envbuf, el);
+  s->environ_len = (uint16_t)el;
+  if (bump_exec) {
+    atomic_fetch_add_explicit(&s->exec_gen, 1U, memory_order_release);
+  }
+  atomic_store_explicit(&s->pid, target_pid, memory_order_release);
+}
+
+void OrbiProcTableUpdateSelf(const char *guest_exe,
+                             const char *cmdline, size_t cmdline_len,
+                             const char *envbuf, size_t env_len) {
+  OrbiProcTableWritePid((int32_t)getpid(), (int32_t)getppid(), false,
+                        guest_exe, cmdline, cmdline_len, envbuf, env_len);
+}
+
+void OrbiProcTableNoteExec(void) {
+  if (!g_proc_table) return;
+  int32_t me = (int32_t)getpid();
+  for (int i = 0; i < ORBI_PROC_SLOTS; ++i) {
+    if (atomic_load_explicit(&g_proc_table[i].pid, memory_order_acquire) == me) {
+      atomic_fetch_add_explicit(&g_proc_table[i].exec_gen, 1U, memory_order_release);
+      break;
+    }
+  }
+}
+
+void OrbiProcTablePreRegisterChild(int32_t child_pid, const char *guest_exe,
+                                   const char *cmdline, size_t cmdline_len,
+                                   const char *envbuf, size_t env_len) {
+  OrbiProcTableWritePid(child_pid, (int32_t)getpid(), false,
+                        guest_exe, cmdline, cmdline_len, envbuf, env_len);
+}
+
+bool OrbiProcTableLookup(int32_t pid, int32_t *out_ppid,
+                         char out_comm[32], char out_exe[256],
+                         const char **out_cmd, size_t *out_cmd_len,
+                         const char **out_env, size_t *out_env_len) {
+  if (!g_proc_table || pid <= 0) return false;
+  if (pid != (int32_t)getpid() && kill((pid_t)pid, 0) == -1 && errno == ESRCH) {
+    return false;
+  }
+  for (int i = 0; i < ORBI_PROC_SLOTS; ++i) {
+    if (atomic_load_explicit(&g_proc_table[i].pid, memory_order_acquire) == pid) {
+      struct OrbiProcSlot *s = &g_proc_table[i];
+      /* If caller queries cmdline/exe of a child spawned <35ms ago that hasn't completed
+         its initial execve yet (e.g. `sleep 2 & p=$!; cat /proc/$p/cmdline`), give the
+         fork-resume child up to 25ms to finish in-place execve! */
+      if (pid != (int32_t)getpid() && (out_cmd || out_exe) &&
+          atomic_load_explicit(&s->exec_gen, memory_order_acquire) == 0U &&
+          (HostMonoNs() - s->spawn_mono_ns) < 35000000LL) {
+        for (int w = 0; w < 50; ++w) {
+          if (atomic_load_explicit(&s->exec_gen, memory_order_acquire) > 0U) break;
+          if (kill((pid_t)pid, 0) == -1 && errno == ESRCH) break;
+          usleep(500);
+        }
+      }
+      if (out_ppid) *out_ppid = s->ppid;
+      if (out_comm) snprintf(out_comm, 32, "%s", s->comm[0] ? s->comm : "app");
+      if (out_exe) snprintf(out_exe, 256, "%s", s->exe[0] ? s->exe : "/bin/exe");
+      if (out_cmd) *out_cmd = s->cmdline;
+      if (out_cmd_len) *out_cmd_len = s->cmdline_len;
+      if (out_env) *out_env = s->environ_buf;
+      if (out_env_len) *out_env_len = s->environ_len;
+      return true;
+    }
+  }
+  return false;
+}
+
+int OrbiProcTableListPids(int32_t *out_pids, int max_pids) {
+  if (!out_pids || max_pids <= 0) return 0;
+  int n = 0;
+  int32_t me = (int32_t)getpid();
+  out_pids[n++] = me;
+  if (!g_proc_table) return n;
+  for (int i = 0; i < ORBI_PROC_SLOTS && n < max_pids; ++i) {
+    int32_t p = atomic_load_explicit(&g_proc_table[i].pid, memory_order_acquire);
+    if (p <= 0 || p == me) continue;
+    if (kill((pid_t)p, 0) == -1 && errno == ESRCH) {
+      int32_t exp = p;
+      atomic_compare_exchange_strong(&g_proc_table[i].pid, &exp, 0);
+      continue;
+    }
+    bool dup_pid = false;
+    for (int k = 0; k < n; ++k) if (out_pids[k] == p) { dup_pid = true; break; }
+    if (!dup_pid) out_pids[n++] = p;
+  }
+  return n;
 }
 
 void OrbiVsockNoteSelfClientPort(uint16_t src_port_host_order) {

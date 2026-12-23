@@ -104,6 +104,7 @@
 #include "darwin_epoll.h"
 #endif
 #include "orbi_sandbox.h"
+#include "procfs.h"
 
 #ifdef HAVE_SYS_MOUNT_H
 #include <sys/mount.h>
@@ -605,6 +606,9 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
       }
     }
     RemoveOtherThreads(m->system);
+#ifndef DISABLE_VFS
+    ProcfsRefreshSelfInProcTable();
+#endif
 #ifdef HAVE_JIT
     FixJitWriteProtection();
 #endif

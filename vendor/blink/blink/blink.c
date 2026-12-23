@@ -209,15 +209,12 @@ static void ProgramLimit(struct System *s, int hresource, int gresource) {
     // files open. telling the guest the truth matters, since programs do
     // things like close() every fd below the limit on startup.
     if (hresource == RLIMIT_NOFILE) {
-      int maxfiles;
-      size_t len = sizeof(maxfiles);
-      if (!sysctlbyname("kern.maxfilesperproc", &maxfiles, &len, 0, 0) &&
-          maxfiles > 0) {
-        if (rlim.rlim_cur > (rlim_t)maxfiles)
-          rlim.rlim_cur = maxfiles;
-        if (rlim.rlim_max > (rlim_t)maxfiles)
-          rlim.rlim_max = maxfiles;
-      }
+      /* Keep guest RLIMIT_NOFILE <= 4096 while host has 8192 so Orbi internal
+         descriptors (>=6000) never collide with guest FD space! */
+      if (rlim.rlim_cur > 4096)
+        rlim.rlim_cur = 4096;
+      if (rlim.rlim_max > 4096)
+        rlim.rlim_max = 4096;
     }
 #endif
     XlatRlimitToLinux(s->rlim + gresource, &rlim);
@@ -567,6 +564,7 @@ int main(int argc, char *argv[]) {
             strncmp(kv, "ORBI_REPLAY=", 12) == 0 ||
             strncmp(kv, "ORBI_WEAK_MEMORY=", 17) == 0 ||
             strncmp(kv, "ORBI_WARP_SHM=", 14) == 0 ||
+            strncmp(kv, "ORBI_PROC_SHM=", 14) == 0 ||
             strncmp(kv, "ORBI_POD_SHM=", 13) == 0) {
           continue;
         }

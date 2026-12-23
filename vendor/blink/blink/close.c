@@ -68,14 +68,16 @@ static int FinishClose(struct Machine *m, int rc) {
 
 int SysClose(struct Machine *m, i32 fildes) {
   struct Fd *fd;
+  int rc;
   LOCK(&m->system->fds.lock);
   if ((fd = GetFd(&m->system->fds, fildes))) {
     dll_remove(&m->system->fds.list, &fd->elem);
+    rc = CloseFd(fd);
+    UNLOCK(&m->system->fds.lock);
+    return FinishClose(m, rc);
   }
   UNLOCK(&m->system->fds.lock);
-  if (!fd)
-    return -1;
-  return FinishClose(m, CloseFd(fd));
+  return -1;
 }
 
 void SysCloseExec(struct System *s) {

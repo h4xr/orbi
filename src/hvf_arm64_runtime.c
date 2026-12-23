@@ -31,6 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/event.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/random.h>
@@ -39,6 +40,7 @@
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
+#include <sys/times.h>
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -66,6 +68,7 @@ extern int clonefile(const char *src, const char *dst, int flags);
 #define VBAR_VA           0xffffffffffff0000ULL /* EL1-only vectors in TTBR1_EL1 */
 #define PIE_LOAD_BASE     0x0000aaaaab000000ULL /* Linux arm64 48-bit PIE base   */
 #define INTERP_LOAD_BASE  0x0000fffff7f00000ULL /* Linux arm64 48-bit ld.so base */
+#define VDSO_TRAMP_VA     0x0000fffff7ff0000ULL /* EL0 rt_sigreturn trampoline   */
 #define MMAP_AUTO_BASE    0x0000ffff80000000ULL /* Linux arm64 48-bit mmap base  */
 #define GUEST_STACK_TOP   0x0000ffffff000000ULL /* Linux arm64 48-bit stack top  */
 #define TASK_SIZE_48      0x0001000000000000ULL /* 48-bit user VA ceiling        */
@@ -1161,7 +1164,106 @@ static void HostToGuestSockaddr(const struct sockaddr_storage *hss, uint64_t add
 }
 
 /* ==================== Synthetic /proc Support ==================== */
-static uint8_t g_proc_task_fd[4096];
+static uint8_t g_proc_task_fd[4096]; /* 1=unread task dir, 2=task EOF, 3=unread /proc root, 4=/proc EOF */
+
+static bool RewriteGuestProcExe(const char *gp, char out_gp[PATH_MAX]) {
+  char self_exe[64];
+  snprintf(self_exe, sizeof(self_exe), "/proc/%d/exe", getpid());
+  if (strcmp(gp, "/proc/self/exe") == 0 || strcmp(gp, self_exe) == 0) {
+    snprintf(out_gp, PATH_MAX, "%s", g_exe_guest_path[0] ? g_exe_guest_path : "/bin/exe");
+    return true;
+  }
+  int pid = 0;
+  char tail[32] = "";
+  if (sscanf(gp, "/proc/%d/%31s", &pid, tail) == 2 && pid > 0 && strcmp(tail, "exe") == 0) {
+    char oexe[256];
+    if (OrbiProcTableLookup(pid, NULL, NULL, oexe, NULL, NULL, NULL, NULL)) {
+      snprintf(out_gp, PATH_MAX, "%s", oexe);
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool StatSyntheticProc(const char *raw_gpath, bool follow_links, struct stat *st) {
+  if (strncmp(raw_gpath, "/proc", 5) != 0 && strncmp(raw_gpath, "/sys/", 5) != 0) return false;
+  char gpath[256];
+  snprintf(gpath, sizeof(gpath), "%s", raw_gpath);
+  size_t gplen = strlen(gpath);
+  while (gplen > 1 && gpath[gplen - 1] == '/') gpath[--gplen] = '\0';
+
+  memset(st, 0, sizeof(*st));
+  st->st_uid = getuid();
+  st->st_gid = getgid();
+  st->st_blksize = 4096;
+  st->st_ino = 100;
+  clock_gettime(CLOCK_REALTIME, &st->st_mtimespec);
+  st->st_atimespec = st->st_ctimespec = st->st_mtimespec;
+
+  if (strcmp(gpath, "/proc") == 0 || strcmp(gpath, "/proc/sys") == 0 ||
+      strcmp(gpath, "/proc/sys/vm") == 0 || strcmp(gpath, "/proc/sys/net") == 0 ||
+      strcmp(gpath, "/proc/sys/net/core") == 0 || strcmp(gpath, "/sys") == 0 ||
+      strcmp(gpath, "/sys/kernel") == 0 || strcmp(gpath, "/sys/kernel/mm") == 0 ||
+      strcmp(gpath, "/sys/kernel/mm/transparent_hugepage") == 0) {
+    st->st_mode = S_IFDIR | 0555;
+    st->st_nlink = 2;
+    return true;
+  }
+  if (strcmp(gpath, "/proc/self") == 0) {
+    st->st_mode = follow_links ? (S_IFDIR | 0555) : (S_IFLNK | 0777);
+    st->st_nlink = follow_links ? 2 : 1;
+    return true;
+  }
+  if (strcmp(gpath, "/proc/cpuinfo") == 0 || strcmp(gpath, "/proc/meminfo") == 0 ||
+      strcmp(gpath, "/proc/loadavg") == 0 || strcmp(gpath, "/proc/uptime") == 0 ||
+      strcmp(gpath, "/proc/sys/net/core/somaxconn") == 0 ||
+      strcmp(gpath, "/proc/sys/vm/overcommit_memory") == 0 ||
+      strcmp(gpath, "/sys/kernel/mm/transparent_hugepage/enabled") == 0) {
+    st->st_mode = S_IFREG | 0444;
+    st->st_nlink = 1;
+    return true;
+  }
+
+  int pid = -1;
+  const char *sub = NULL;
+  if (strncmp(gpath, "/proc/self", 10) == 0 && (gpath[10] == '\0' || gpath[10] == '/')) {
+    pid = (int)getpid();
+    sub = gpath[10] ? (gpath + 11) : "";
+  } else if (strncmp(gpath, "/proc/", 6) == 0) {
+    char *endp = NULL;
+    long pv = strtol(gpath + 6, &endp, 10);
+    if (pv > 0 && endp && (*endp == '\0' || *endp == '/')) {
+      pid = (int)pv;
+      sub = (*endp == '/') ? (endp + 1) : "";
+    }
+  }
+  if (pid <= 0) return false;
+  if (pid != (int)getpid() && kill((pid_t)pid, 0) == -1 && errno == ESRCH) return false;
+
+  if (!sub || sub[0] == '\0' || strcmp(sub, "task") == 0 || strcmp(sub, "fd") == 0) {
+    st->st_mode = S_IFDIR | 0555;
+    st->st_nlink = 2;
+    return true;
+  }
+  if (strncmp(sub, "task/", 5) == 0) {
+    st->st_mode = S_IFDIR | 0555;
+    st->st_nlink = 2;
+    return true;
+  }
+  if (strcmp(sub, "exe") == 0 || strcmp(sub, "cwd") == 0 || strcmp(sub, "root") == 0) {
+    st->st_mode = follow_links ? (S_IFREG | 0755) : (S_IFLNK | 0777);
+    st->st_nlink = 1;
+    return true;
+  }
+  if (strcmp(sub, "maps") == 0 || strcmp(sub, "smaps") == 0 || strcmp(sub, "status") == 0 ||
+      strcmp(sub, "stat") == 0 || strcmp(sub, "statm") == 0 || strcmp(sub, "cmdline") == 0 ||
+      strcmp(sub, "environ") == 0) {
+    st->st_mode = S_IFREG | 0444;
+    st->st_nlink = 1;
+    return true;
+  }
+  return false;
+}
 
 static int MakeSyntheticReadFd(const void *data, size_t len) {
   if (len <= 12288) {
@@ -1269,59 +1371,118 @@ static int OpenSyntheticProc(const char *raw_gpath) {
   size_t gplen = strlen(gpath);
   while (gplen > 1 && gpath[gplen - 1] == '/') gpath[--gplen] = '\0';
 
-  char self_smaps[64], self_maps[64], self_stat[64], self_status[64];
-  char self_env[64], self_cmd[64], self_task[64];
-  snprintf(self_smaps, sizeof(self_smaps), "/proc/%d/smaps", getpid());
-  snprintf(self_maps, sizeof(self_maps), "/proc/%d/maps", getpid());
-  snprintf(self_stat, sizeof(self_stat), "/proc/%d/stat", getpid());
-  snprintf(self_status, sizeof(self_status), "/proc/%d/status", getpid());
-  snprintf(self_env, sizeof(self_env), "/proc/%d/environ", getpid());
-  snprintf(self_cmd, sizeof(self_cmd), "/proc/%d/cmdline", getpid());
-  snprintf(self_task, sizeof(self_task), "/proc/%d/task", getpid());
-
-  if (strcmp(gpath, "/proc/self/task") == 0 || strcmp(gpath, self_task) == 0) {
+  if (strcmp(gpath, "/proc") == 0) {
     int fd = open("/dev/null", O_RDONLY);
-    if (fd >= 0 && fd < 4096) g_proc_task_fd[fd] = 1;
+    if (fd >= 0 && fd < 4096) g_proc_task_fd[fd] = 3;
     return fd;
   }
 
-  if (strcmp(gpath, "/proc/self/environ") == 0 || strcmp(gpath, self_env) == 0) {
-    return MakeSyntheticReadFd(g_environ_buf, g_environ_len);
-  }
-  if (strcmp(gpath, "/proc/self/cmdline") == 0 || strcmp(gpath, self_cmd) == 0) {
-    return MakeSyntheticReadFd(g_cmdline_buf, g_cmdline_len);
+  /* Parse /proc/self/<leaf> or /proc/<pid>/<leaf> */
+  int tpid = -1;
+  const char *leaf = NULL;
+  if (strncmp(gpath, "/proc/self/", 11) == 0) {
+    tpid = (int)getpid();
+    leaf = gpath + 11;
+  } else if (strncmp(gpath, "/proc/", 6) == 0) {
+    char *endp = NULL;
+    long pv = strtol(gpath + 6, &endp, 10);
+    if (pv > 0 && endp && *endp == '/') {
+      tpid = (int)pv;
+      leaf = endp + 1;
+    }
   }
 
-  if (strcmp(gpath, "/proc/self/smaps") == 0 || strcmp(gpath, self_smaps) == 0 ||
-      strcmp(gpath, "/proc/self/maps") == 0 || strcmp(gpath, self_maps) == 0) {
-    bool smaps = strstr(gpath, "smaps") != NULL;
-    size_t cap = 262144;
-    char *mbuf = malloc(cap);
-    if (!mbuf) return -1;
-    size_t mlen = FormatGuestMaps(mbuf, cap, smaps);
-    int rfd = MakeSyntheticReadFd(mbuf, mlen);
-    free(mbuf);
-    return rfd;
+  if (tpid > 0 && leaf) {
+    if (tpid != (int)getpid() && kill((pid_t)tpid, 0) == -1 && errno == ESRCH) {
+      return -1;
+    }
+    if (strcmp(leaf, "task") == 0) {
+      int fd = open("/dev/null", O_RDONLY);
+      if (fd >= 0 && fd < 4096) g_proc_task_fd[fd] = 1;
+      return fd;
+    }
+    if (strcmp(leaf, "environ") == 0) {
+      if (tpid == (int)getpid()) return MakeSyntheticReadFd(g_environ_buf, g_environ_len);
+      const char *oenv = NULL;
+      size_t oelen = 0;
+      if (OrbiProcTableLookup(tpid, NULL, NULL, NULL, NULL, NULL, &oenv, &oelen) && oenv) {
+        return MakeSyntheticReadFd(oenv, oelen);
+      }
+      return MakeSyntheticReadFd("", 0);
+    }
+    if (strcmp(leaf, "cmdline") == 0) {
+      if (tpid == (int)getpid()) return MakeSyntheticReadFd(g_cmdline_buf, g_cmdline_len);
+      const char *ocmd = NULL;
+      size_t oclen = 0;
+      if (OrbiProcTableLookup(tpid, NULL, NULL, NULL, &ocmd, &oclen, NULL, NULL) && ocmd) {
+        return MakeSyntheticReadFd(ocmd, oclen);
+      }
+      return MakeSyntheticReadFd("", 0);
+    }
+    if (tpid == (int)getpid() && (strcmp(leaf, "maps") == 0 || strcmp(leaf, "smaps") == 0)) {
+      bool smaps = (strcmp(leaf, "smaps") == 0);
+      size_t cap = 262144;
+      char *mbuf = malloc(cap);
+      if (!mbuf) return -1;
+      size_t mlen = FormatGuestMaps(mbuf, cap, smaps);
+      int rfd = MakeSyntheticReadFd(mbuf, mlen);
+      free(mbuf);
+      return rfd;
+    }
+    if (strcmp(leaf, "status") == 0) {
+      char comm_nm[32] = "app";
+      int32_t ppid_v = (int32_t)getppid();
+      const char *bn = strrchr(g_exe_guest_path, '/');
+      snprintf(comm_nm, sizeof(comm_nm), "%s", (bn && bn[1]) ? (bn + 1) : g_exe_guest_path);
+      if (tpid != (int)getpid()) {
+        (void)OrbiProcTableLookup(tpid, &ppid_v, comm_nm, NULL, NULL, NULL, NULL, NULL);
+      }
+      long rss_kb = atomic_load_explicit(&g_rss_pages, memory_order_relaxed) * 4L;
+      long hwm_kb = atomic_load_explicit(&g_hwm_pages, memory_order_relaxed) * 4L;
+      char sbuf[2048];
+      int slen = snprintf(sbuf, sizeof(sbuf),
+          "Name:\t%s\nState:\tR (running)\nPid:\t%d\nPPid:\t%d\n"
+          "Uid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\n"
+          "VmHWM:\t%8ld kB\nVmRSS:\t%8ld kB\nVmData:\t%8ld kB\nThreads:\t1\n"
+          "OrbiBroker:\t%s\nOrbiHwTSO:\t%d\nOrbiWeakMemory:\t%d\nOrbiMetalGPU:\t%d\n"
+          "OrbiChaosHits:\t%llu\nOrbiChaosDelays:\t%llu\nOrbiChaosSites:\t%llu\n",
+          comm_nm, tpid, (int)ppid_v,
+          getuid(), geteuid(), getuid(), geteuid(),
+          getgid(), getegid(), getgid(), getegid(),
+          hwm_kb, rss_kb, rss_kb,
+          g_broker_sock >= 0 ? "scm_rights_enforced" : "direct",
+          atomic_load(&g_hw_tso), g_weak_memory ? 1 : 0, g_gpu_enabled ? 1 : 0,
+          (unsigned long long)atomic_load_explicit(&g_orbi_chaos_hits, memory_order_relaxed),
+          (unsigned long long)atomic_load_explicit(&g_orbi_chaos_delays, memory_order_relaxed),
+          (unsigned long long)atomic_load_explicit(&g_orbi_chaos_sites, memory_order_relaxed));
+      return MakeSyntheticReadFd(sbuf, slen > 0 ? (size_t)slen : 0);
+    }
+    if (strcmp(leaf, "stat") == 0) {
+      char comm_nm[32] = "app";
+      int32_t ppid_v = (int32_t)getppid();
+      const char *bn = strrchr(g_exe_guest_path, '/');
+      snprintf(comm_nm, sizeof(comm_nm), "%s", (bn && bn[1]) ? (bn + 1) : g_exe_guest_path);
+      if (tpid != (int)getpid()) {
+        (void)OrbiProcTableLookup(tpid, &ppid_v, comm_nm, NULL, NULL, NULL, NULL, NULL);
+      }
+      struct rusage ru = {0};
+      getrusage(RUSAGE_SELF, &ru);
+      unsigned long uticks = (unsigned long)(ru.ru_utime.tv_sec * 100 + ru.ru_utime.tv_usec / 10000);
+      unsigned long sticks = (unsigned long)(ru.ru_stime.tv_sec * 100 + ru.ru_stime.tv_usec / 10000);
+      long rss_pg = atomic_load_explicit(&g_rss_pages, memory_order_relaxed);
+      char stbuf[1024];
+      int stlen = snprintf(stbuf, sizeof(stbuf),
+          "%d (%s) R %d %d %d 0 -1 4194304 0 0 0 0 %lu %lu 0 0 20 0 1 0 100 %lu %ld "
+          "18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
+          tpid, comm_nm, (int)ppid_v, (int)getpgrp(), (int)getsid(0), uticks, sticks,
+          (unsigned long)(rss_pg * 4096UL), rss_pg);
+      return MakeSyntheticReadFd(stbuf, stlen > 0 ? (size_t)stlen : 0);
+    }
   }
 
   char content[16384];
   int len = -1;
-  if (strcmp(gpath, "/proc/self/status") == 0 || strcmp(gpath, self_status) == 0) {
-    long rss_kb = atomic_load_explicit(&g_rss_pages, memory_order_relaxed) * 4L;
-    long hwm_kb = atomic_load_explicit(&g_hwm_pages, memory_order_relaxed) * 4L;
-    len = snprintf(content, sizeof(content),
-        "Name:\thvf-guest\nState:\tR (running)\nPid:\t%d\nPPid:\t%d\n"
-        "Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n"
-        "VmHWM:\t%8ld kB\nVmRSS:\t%8ld kB\nVmData:\t%8ld kB\nThreads:\t1\n"
-        "OrbiBroker:\t%s\nOrbiHwTSO:\t%d\nOrbiWeakMemory:\t%d\nOrbiMetalGPU:\t%d\n"
-        "OrbiChaosHits:\t%llu\nOrbiChaosDelays:\t%llu\nOrbiChaosSites:\t%llu\n",
-        getpid(), getppid(), hwm_kb, rss_kb, rss_kb,
-        g_broker_sock >= 0 ? "scm_rights_enforced" : "direct",
-        atomic_load(&g_hw_tso), g_weak_memory ? 1 : 0, g_gpu_enabled ? 1 : 0,
-        (unsigned long long)atomic_load_explicit(&g_orbi_chaos_hits, memory_order_relaxed),
-        (unsigned long long)atomic_load_explicit(&g_orbi_chaos_delays, memory_order_relaxed),
-        (unsigned long long)atomic_load_explicit(&g_orbi_chaos_sites, memory_order_relaxed));
-  } else if (strcmp(gpath, "/proc/cpuinfo") == 0) {
+  if (strcmp(gpath, "/proc/cpuinfo") == 0) {
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
     if (ncpu < 1) ncpu = 1;
     if (ncpu > 32) ncpu = 32;
@@ -1349,17 +1510,6 @@ static int OpenSyntheticProc(const char *raw_gpath) {
     OrbiRrClockGettime(ORBI_CLK_MONOTONIC, CLOCK_UPTIME_RAW, &uts);
     double up = (double)uts.tv_sec + (double)uts.tv_nsec / 1e9;
     len = snprintf(content, sizeof(content), "%.2f %.2f\n", up, up * 0.5);
-  } else if (strcmp(gpath, "/proc/self/stat") == 0 || strcmp(gpath, self_stat) == 0) {
-    struct rusage ru;
-    getrusage(RUSAGE_SELF, &ru);
-    unsigned long uticks = (unsigned long)(ru.ru_utime.tv_sec * 100 + ru.ru_utime.tv_usec / 10000);
-    unsigned long sticks = (unsigned long)(ru.ru_stime.tv_sec * 100 + ru.ru_stime.tv_usec / 10000);
-    long rss_pg = atomic_load_explicit(&g_rss_pages, memory_order_relaxed);
-    len = snprintf(content, sizeof(content),
-        "%d (hvf-guest) R %d %d %d 0 -1 4194304 0 0 0 0 %lu %lu 0 0 20 0 1 0 100 %lu %ld "
-        "18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
-        getpid(), getppid(), getpgrp(), getsid(0), uticks, sticks,
-        (unsigned long)(rss_pg * 4096UL), rss_pg);
   } else if (strcmp(gpath, "/proc/meminfo") == 0) {
     long tot_kb = (long)(g_ram_size / 1024);
     long used_kb = atomic_load_explicit(&g_rss_pages, memory_order_relaxed) * 4L;
@@ -1374,14 +1524,22 @@ static int OpenSyntheticProc(const char *raw_gpath) {
     len = snprintf(content, sizeof(content), "always [madvise] never\n");
   }
   if (len < 0) return -1;
-  int pfds[2];
-  if (pipe(pfds) != 0) return -1;
-  (void)write(pfds[1], content, (size_t)len);
-  close(pfds[1]);
-  return pfds[0];
+  return MakeSyntheticReadFd(content, (size_t)len);
 }
 
 /* ==================== Per-Thread vCPU Execution Context ==================== */
+struct HvfSigAction {
+  uint64_t handler;  /* 0=SIG_DFL, 1=SIG_IGN, else guest VA */
+  uint64_t flags;
+  uint64_t restorer;
+  uint64_t mask;
+};
+
+static pthread_mutex_t g_sig_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct HvfSigAction g_sigactions[65];
+static _Atomic uint64_t g_proc_sigpending = 0;
+static _Atomic uint32_t g_sig_ulock_seq = 0;
+
 struct VcpuThreadArgs {
   uint64_t regs[31];
   hv_simd_fp_uchar16_t simd[32];
@@ -1392,6 +1550,8 @@ struct VcpuThreadArgs {
   uint64_t tls_el0;
   uint64_t clear_tid_va;
   uint64_t altstack[3]; /* Linux stack_t: ss_sp, ss_flags, ss_size */
+  uint64_t sigmask;
+  _Atomic uint64_t pending_sigs;
   bool has_simd;
   bool is_vm_tracer;
   bool lazy_fv_wait;
@@ -1458,6 +1618,7 @@ struct ActiveVcpuEntry {
   int tid;
   bool is_tracer;
   hv_vcpu_t vcpu;
+  struct VcpuThreadArgs *targ_ptr;
   _Atomic int in_syscall;
   _Atomic int paused;
   _Atomic int ptrace_stop_req;
@@ -1475,13 +1636,14 @@ static uint32_t g_vm_tracer_done = 0; /* 0 = none/running, 1 = exited */
 static int g_vm_tracer_status = 0;
 static void *VcpuWorkerLoop(void *arg);
 
-static int RegisterActiveVcpu(int tid, hv_vcpu_t vcpu, const struct VcpuThreadArgs *init_t) {
+static int RegisterActiveVcpu(int tid, hv_vcpu_t vcpu, struct VcpuThreadArgs *init_t) {
   for (int i = 0; i < 64; ++i) {
     int exp = 0;
     if (atomic_compare_exchange_strong(&g_active_vcpus[i].in_use, &exp, 1)) {
       g_active_vcpus[i].tid = tid;
       g_active_vcpus[i].is_tracer = init_t->is_vm_tracer;
       g_active_vcpus[i].vcpu = vcpu;
+      g_active_vcpus[i].targ_ptr = init_t;
       g_active_vcpus[i].snap = *init_t;
       g_active_vcpus[i].orig_x0 = init_t->regs[0];
       g_active_vcpus[i].spsr_el1 = 0;
@@ -1537,6 +1699,8 @@ struct ForkSnapshotHdr {
   char cwd[PATH_MAX];
   char self_bin[PATH_MAX];
   char exe_guest_path[PATH_MAX];
+  char proc_shm_path[PATH_MAX];
+  struct HvfSigAction sigactions[65];
   size_t cmdline_len;
   char cmdline_buf[16384];
   size_t environ_len;
@@ -1612,6 +1776,213 @@ static int ReadFull(int fd, void *buf, size_t len) {
     len -= (size_t)n;
   }
   return 0;
+}
+
+/* ==================== Linux AArch64 Signal Subsystem ==================== */
+static int XlatSigLinuxToHost(int lsig) {
+  switch (lsig) {
+    case 7 /* SIGBUS */: return SIGBUS;
+    case 10 /* SIGUSR1 */: return SIGUSR1;
+    case 12 /* SIGUSR2 */: return SIGUSR2;
+    case 17 /* SIGCHLD */: return SIGCHLD;
+    case 18 /* SIGCONT */: return SIGCONT;
+    case 19 /* SIGSTOP */: return SIGSTOP;
+    case 20 /* SIGTSTP */: return SIGTSTP;
+    case 23 /* SIGURG */: return SIGURG;
+    default: return (lsig >= 1 && lsig <= 31) ? lsig : 0;
+  }
+}
+
+static int XlatSigHostToLinux(int hsig) {
+  switch (hsig) {
+    case SIGBUS: return 7;
+    case SIGUSR1: return 10;
+    case SIGUSR2: return 12;
+    case SIGCHLD: return 17;
+    case SIGCONT: return 18;
+    case SIGSTOP: return 19;
+    case SIGTSTP: return 20;
+    case SIGURG: return 23;
+    default: return (hsig >= 1 && hsig <= 31) ? hsig : 0;
+  }
+}
+
+static bool IsLinuxSigDefaultIgnore(int lsig) {
+  return lsig == 17 /* SIGCHLD */ || lsig == 18 /* SIGCONT */ ||
+         lsig == 23 /* SIGURG */ || lsig == 28 /* SIGWINCH */;
+}
+
+static void WakeGuestSignalWaiters(void) {
+  atomic_fetch_add_explicit(&g_sig_ulock_seq, 1U, memory_order_release);
+  __ulock_wake(UL_COMPARE_AND_WAIT | ULF_WAKE_ALL | ULF_NO_ERRNO, &g_sig_ulock_seq, 0);
+  for (int i = 0; i < 64; ++i) {
+    if (atomic_load_explicit(&g_active_vcpus[i].in_use, memory_order_relaxed) &&
+        !g_active_vcpus[i].is_tracer &&
+        !atomic_load_explicit(&g_active_vcpus[i].in_syscall, memory_order_relaxed)) {
+      hv_vcpus_exit(&g_active_vcpus[i].vcpu, 1);
+      break;
+    }
+  }
+}
+
+static void OnHostSignal(int hsig) {
+  int saved_errno = errno;
+  int lsig = XlatSigHostToLinux(hsig);
+  if (lsig >= 1 && lsig <= 64) {
+    atomic_fetch_or_explicit(&g_proc_sigpending, 1ULL << (lsig - 1), memory_order_release);
+    WakeGuestSignalWaiters();
+  }
+  errno = saved_errno;
+}
+
+static void InstallHostSignalBridges(void) {
+  const int hsigs[] = {SIGCHLD, SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGUSR1, SIGUSR2, SIGALRM, SIGWINCH};
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = OnHostSignal;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = 0; /* No SA_RESTART so blocking host syscalls wake with EINTR for prompt guest delivery! */
+  for (size_t i = 0; i < sizeof(hsigs) / sizeof(hsigs[0]); ++i) {
+    (void)sigaction(hsigs[i], &sa, NULL);
+  }
+}
+
+static void MapVdsoTrampolineLocked(void) {
+  MapGuestRangeLocked(VDSO_TRAMP_VA, 4096, PROT_READ | PROT_WRITE);
+  HvfRecordNamedVmaLocked(VDSO_TRAMP_VA, 4096, "[vdso]");
+  uint64_t *slot = GetL3SlotLocked(VDSO_TRAMP_VA, false);
+  if (slot && (*slot & 1)) {
+    uint32_t *tp = (uint32_t *)(g_ram + ((*slot & 0xfffffffff000ULL) - IPA_BASE));
+    tp[0] = 0xd2801168U; /* mov x8, #139 (SYS_rt_sigreturn) */
+    tp[1] = 0xd4000001U; /* svc #0                          */
+    sys_icache_invalidate(tp, 8);
+  }
+  ProtectGuestRangeLocked(VDSO_TRAMP_VA, 4096, PROT_READ | PROT_EXEC);
+}
+
+struct HvfRtSigFrame {
+  uint8_t siginfo[128];
+  uint64_t uc_flags;
+  uint64_t uc_link;
+  uint64_t uc_stack[3];
+  uint64_t uc_sigmask;
+  uint8_t uc_sigmask_pad[120];
+  uint64_t fault_address;
+  uint64_t regs[31];
+  uint64_t sp;
+  uint64_t pc;
+  uint64_t pstate;
+  uint64_t magic;
+  uint64_t fpcr;
+  uint64_t fpsr;
+  hv_simd_fp_uchar16_t simd[32];
+};
+
+static inline uint64_t PendingDeliverableMask(struct VcpuThreadArgs *targ, uint64_t eff_sigmask) {
+  uint64_t pend = atomic_load_explicit(&targ->pending_sigs, memory_order_acquire) |
+                  atomic_load_explicit(&g_proc_sigpending, memory_order_acquire);
+  uint64_t cant_block = (1ULL << (9 - 1)) | (1ULL << (19 - 1));
+  return pend & ~(eff_sigmask & ~cant_block);
+}
+
+static bool DeliverPendingSignalToVcpu(hv_vcpu_t vcpu, struct VcpuThreadArgs *targ,
+                                       uint64_t *io_elr, uint64_t *io_spsr,
+                                       bool use_saved_mask, uint64_t saved_mask,
+                                       bool restartable_eintr, uint64_t orig_x0) {
+  for (;;) {
+    uint64_t avail = PendingDeliverableMask(targ, targ->sigmask);
+    if (!avail) return false;
+    int lsig = __builtin_ctzll(avail) + 1;
+    uint64_t bit = 1ULL << (lsig - 1);
+    uint64_t old_t = atomic_fetch_and_explicit(&targ->pending_sigs, ~bit, memory_order_acq_rel);
+    uint64_t old_p = 0;
+    if (!(old_t & bit)) {
+      old_p = atomic_fetch_and_explicit(&g_proc_sigpending, ~bit, memory_order_acq_rel);
+      if (!(old_p & bit)) continue;
+    }
+
+    pthread_mutex_lock(&g_sig_mu);
+    struct HvfSigAction act = g_sigactions[lsig];
+    if (act.handler >= 0x1000ULL && (act.flags & 0x80000000ULL /* SA_RESETHAND */)) {
+      g_sigactions[lsig].handler = 0;
+    }
+    pthread_mutex_unlock(&g_sig_mu);
+
+    if (act.handler == 1ULL /* SIG_IGN */) continue;
+    if (act.handler == 0ULL /* SIG_DFL */) {
+      if (IsLinuxSigDefaultIgnore(lsig)) continue;
+      OrbiRrRecordExit(-lsig);
+      ShutdownHvfProcess(vcpu, true);
+      _Exit(128 + lsig);
+    }
+
+    /* Build Linux AArch64 rt_sigframe on guest stack (or sigaltstack if SA_ONSTACK) */
+    struct HvfRtSigFrame frame;
+    memset(&frame, 0, sizeof(frame));
+    *(int32_t *)(frame.siginfo + 0) = lsig;
+    *(int32_t *)(frame.siginfo + 16) = (int32_t)getpid();
+    frame.uc_stack[0] = targ->altstack[0];
+    frame.uc_stack[1] = targ->altstack[1];
+    frame.uc_stack[2] = targ->altstack[2];
+    frame.uc_sigmask = use_saved_mask ? saved_mask : targ->sigmask;
+
+    for (int r = 0; r < 31; ++r) {
+      hv_vcpu_get_reg(vcpu, (hv_reg_t)(HV_REG_X0 + r), &frame.regs[r]);
+    }
+    for (int q = 0; q < 32; ++q) {
+      hv_vcpu_get_simd_fp_reg(vcpu, (hv_simd_fp_reg_t)(HV_SIMD_FP_REG_Q0 + q), &frame.simd[q]);
+    }
+    hv_vcpu_get_reg(vcpu, HV_REG_FPCR, &frame.fpcr);
+    hv_vcpu_get_reg(vcpu, HV_REG_FPSR, &frame.fpsr);
+    uint64_t cur_sp = 0;
+    hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_SP_EL0, &cur_sp);
+    frame.sp = cur_sp;
+    frame.pc = *io_elr;
+    frame.pstate = *io_spsr;
+    frame.magic = 0x4f52424953494731ULL;
+
+    /* SA_RESTART: rewind PC to re-execute `svc #0` with original X0 after handler returns! */
+    if (restartable_eintr && (act.flags & 0x10000000ULL /* SA_RESTART */)) {
+      frame.regs[0] = orig_x0;
+      frame.pc -= 4ULL;
+    }
+
+    uint64_t frame_top = cur_sp - 128ULL; /* preserve 128B redzone if any */
+    if ((act.flags & 0x08000000ULL /* SA_ONSTACK */) &&
+        !(targ->altstack[1] & 2ULL /* SS_DISABLE */) &&
+        targ->altstack[0] != 0 && targ->altstack[2] > sizeof(frame)) {
+      uint64_t as_lo = targ->altstack[0];
+      uint64_t as_hi = as_lo + targ->altstack[2];
+      if (!(cur_sp >= as_lo && cur_sp < as_hi)) {
+        frame_top = as_hi;
+      }
+    }
+    uint64_t frame_va = (frame_top - sizeof(frame)) & ~15ULL;
+    if (CopyToGuest(frame_va, &frame, sizeof(frame)) < 0) {
+      ShutdownHvfProcess(vcpu, true);
+      _Exit(139);
+    }
+
+    uint64_t restorer = ((act.flags & 0x04000000ULL /* SA_RESTORER */) && act.restorer)
+                            ? act.restorer
+                            : VDSO_TRAMP_VA;
+    uint64_t cant_block = (1ULL << (9 - 1)) | (1ULL << (19 - 1));
+    uint64_t base_mask = use_saved_mask ? saved_mask : targ->sigmask;
+    uint64_t next_mask = base_mask | act.mask;
+    if (!(act.flags & 0x40000000ULL /* SA_NODEFER */)) next_mask |= bit;
+    targ->sigmask = next_mask & ~cant_block;
+
+    hv_vcpu_set_reg(vcpu, HV_REG_X0, (uint64_t)lsig);
+    hv_vcpu_set_reg(vcpu, HV_REG_X1, (act.flags & 4ULL /* SA_SIGINFO */) ? frame_va : 0ULL);
+    hv_vcpu_set_reg(vcpu, HV_REG_X2, (act.flags & 4ULL /* SA_SIGINFO */) ? (frame_va + 128ULL) : 0ULL);
+    hv_vcpu_set_reg(vcpu, HV_REG_X30, restorer);
+    hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_SP_EL0, frame_va);
+    *io_elr = act.handler;
+    *io_spsr = 0ULL;
+    hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_ELR_EL1, act.handler);
+    hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_SPSR_EL1, 0ULL);
+    return true;
+  }
 }
 
 static void *VcpuWorkerLoop(void *);
@@ -1707,8 +2078,18 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       pthread_mutex_unlock(&g_ep_mu);
       return 0;
     }
-    case 22: { /* epoll_pwait(epfd, events, maxevents, timeout_ms, sigmask, sigsetsize) */
-      int epfd = (int)a0, maxev = (int)a2, tms = (int)a3;
+    case 22:    /* epoll_pwait(epfd, events, maxevents, timeout_ms, sigmask, sigsetsize) */
+    case 441: { /* epoll_pwait2(epfd, events, maxevents, timeout_ts, sigmask, sigsetsize) */
+      int epfd = (int)a0, maxev = (int)a2;
+      int tms = -1;
+      if (nr == 22) {
+        tms = (int)a3;
+      } else if (a3) {
+        int64_t ets[2] = {0, 0};
+        if (CopyFromGuest(ets, a3, 16) < 0) return -14 /* -EFAULT */;
+        int64_t ns = ets[0] * 1000000000LL + ets[1];
+        tms = ns <= 0 ? 0 : (int)((ns + 999999LL) / 1000000LL);
+      }
       if (maxev <= 0) return -EINVAL;
       pthread_mutex_lock(&g_ep_mu);
       bool valid_ep = (GetHvfEpollLocked(epfd) != NULL);
@@ -1981,6 +2362,10 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
         memcpy(hdr->cwd, g_cwd, sizeof(hdr->cwd));
         memcpy(hdr->self_bin, g_self_bin, sizeof(hdr->self_bin));
         memcpy(hdr->exe_guest_path, g_exe_guest_path, sizeof(hdr->exe_guest_path));
+        snprintf(hdr->proc_shm_path, sizeof(hdr->proc_shm_path), "%s", OrbiProcShmGetPath());
+        pthread_mutex_lock(&g_sig_mu);
+        memcpy(hdr->sigactions, g_sigactions, sizeof(g_sigactions));
+        pthread_mutex_unlock(&g_sig_mu);
         hdr->cmdline_len = g_cmdline_len;
         memcpy(hdr->cmdline_buf, g_cmdline_buf, g_cmdline_len);
         hdr->environ_len = g_environ_len;
@@ -2108,6 +2493,10 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       }
       return isatty((int)a0) ? 0 : -ENOTTY;
     }
+    case 32: { /* flock(fd, operation) */
+      int r = flock((int)a0, (int)a1);
+      return r < 0 ? -XlatErrnoToLinux(errno) : 0;
+    }
     case 34: { /* mkdirat */
       char gp[PATH_MAX], hp[PATH_MAX];
       if (ReadGuestStr(a1, gp, sizeof(gp)) < 0) return -EFAULT;
@@ -2163,8 +2552,11 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
     }
     case 48:
     case 439: { /* faccessat / faccessat2 */
-      char gp[PATH_MAX], hp[PATH_MAX];
+      char gp[PATH_MAX], hp[PATH_MAX], rew[PATH_MAX];
       if (ReadGuestStr(a1, gp, sizeof(gp)) < 0) return -EFAULT;
+      if (RewriteGuestProcExe(gp, rew)) snprintf(gp, sizeof(gp), "%s", rew);
+      struct stat st_s;
+      if (StatSyntheticProc(gp, !(a3 & 0x100), &st_s)) return 0;
       if (g_broker_sock >= 0) {
         int r = BrokerCall(BROKER_OP_ACCESS, (int)a0, gp, 0, (int)a2, NULL, NULL, 0);
         return r < 0 ? -XlatErrnoToLinux(-r) : 0;
@@ -2184,8 +2576,20 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       snprintf(g_cwd, sizeof(g_cwd), "%s", sub[0] ? sub : "/");
       return 0;
     }
+    case 50: { /* fchdir */
+      char hp[PATH_MAX];
+      if (fcntl((int)a0, F_GETPATH, hp) < 0) return -EBADF;
+      struct stat st;
+      if (fstat((int)a0, &st) < 0) return -XlatErrnoToLinux(errno);
+      if (!S_ISDIR(st.st_mode)) return -ENOTDIR;
+      size_t rlen = strlen(g_rootfs);
+      const char *sub = (strncmp(hp, g_rootfs, rlen) == 0) ? (hp + rlen) : "/";
+      snprintf(g_cwd, sizeof(g_cwd), "%s", sub[0] ? sub : "/");
+      return 0;
+    }
     case 52: return fchmod((int)a0, (mode_t)a1) < 0 ? -XlatErrnoToLinux(errno) : 0;
-    case 53: { /* fchmodat */
+    case 53:
+    case 452: { /* fchmodat / fchmodat2 */
       char gp[PATH_MAX], hp[PATH_MAX];
       if (ReadGuestStr(a1, gp, sizeof(gp)) < 0) return -EFAULT;
       if (ResolvePath((int)a0, gp, hp, sizeof(hp)) < 0) return -ENOENT;
@@ -2194,8 +2598,14 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
     case 54:
     case 55: return 0; /* fchownat / fchown no-op inside unprivileged container */
     case 56: { /* openat(dirfd, pathname, flags, mode) */
-      char gp[PATH_MAX], hp[PATH_MAX];
+      char gp[PATH_MAX], hp[PATH_MAX], rew[PATH_MAX];
       if (ReadGuestStr(a1, gp, sizeof(gp)) < 0) return -EFAULT;
+      if (RewriteGuestProcExe(gp, rew)) {
+        snprintf(gp, sizeof(gp), "%s", rew);
+      } else if (strncmp(gp, "/proc", 5) == 0 || strncmp(gp, "/sys/", 5) == 0) {
+        int pfd = OpenSyntheticProc(gp);
+        if (pfd >= 0) return pfd;
+      }
       if (strcmp(gp, "/dev/orbi-metal") == 0) {
         return g_gpu_enabled ? ORBI_METAL_FD : -EACCES;
       }
@@ -2204,10 +2614,6 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       }
       if (strcmp(gp, "/dev/orbi-pod-shm") == 0) {
         return g_pod_shm ? ORBI_POD_SHM_FD : -ENOENT;
-      }
-      if (strncmp(gp, "/proc/", 6) == 0 || strncmp(gp, "/sys/", 5) == 0) {
-        int pfd = OpenSyntheticProc(gp);
-        if (pfd >= 0) return pfd;
       }
       int hflags = XlatOpenFlagsExact((int)a2);
       if (g_broker_sock >= 0 && strcmp(gp, "/dev/null") != 0 &&
@@ -2225,10 +2631,10 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       return fd < 0 ? -XlatErrnoToLinux(errno) : fd;
     }
     case 57: { /* close */
+      if ((int)a0 < 0) return -EBADF;
       if ((int)a0 == ORBI_METAL_FD || (int)a0 == ORBI_CTL_FD ||
           (int)a0 == ORBI_POD_SHM_FD || (int)a0 == g_ram_backing_fd) return 0;
       if ((int)a0 == g_broker_sock) return 0;
-      if ((int)a0 <= 2) return 0;
       if ((int)a0 >= 0 && (int)a0 < 4096) g_proc_task_fd[(int)a0] = 0;
       pthread_mutex_lock(&g_ino_mu);
       for (int i = 0; i < 64; ++i) {
@@ -2255,37 +2661,58 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
     case 61: { /* getdents64(fd, dirp, count) */
       int fd = (int)a0;
       if (fd >= 0 && fd < 4096 && g_proc_task_fd[fd]) {
-        if (g_proc_task_fd[fd] == 2) return 0;
+        if (g_proc_task_fd[fd] == 2 || g_proc_task_fd[fd] == 4) return 0;
+        bool is_proc_root = (g_proc_task_fd[fd] == 3);
         uint8_t *kbuf = (uint8_t *)calloc(1, a2 ? (size_t)a2 : 1);
         if (!kbuf) return -ENOMEM;
         size_t pos = 0;
-        const char *dots[2] = {".", ".."};
-        for (int d = 0; d < 2; ++d) {
+        const char *dots[7] = {".", "..", "self", "cpuinfo", "meminfo", "loadavg", "uptime"};
+        int ndots = is_proc_root ? 7 : 2;
+        for (int d = 0; d < ndots; ++d) {
           size_t nlen = strlen(dots[d]) + 1;
           size_t reclen = (19 + nlen + 7) & ~7ULL;
           if (pos + reclen > a2) break;
           *(uint64_t *)(kbuf + pos + 0) = (uint64_t)(d + 1);
           *(int64_t  *)(kbuf + pos + 8) = (int64_t)(pos + reclen);
           *(uint16_t *)(kbuf + pos + 16) = (uint16_t)reclen;
-          kbuf[pos + 18] = DT_DIR;
+          kbuf[pos + 18] = (d < 2) ? DT_DIR : (d == 2 ? DT_LNK : DT_REG);
           memcpy(kbuf + pos + 19, dots[d], nlen);
           pos += reclen;
         }
-        for (int s = 0; s < 64; ++s) {
-          if (!atomic_load(&g_active_vcpus[s].in_use) || g_active_vcpus[s].is_tracer) continue;
-          char tname[32];
-          snprintf(tname, sizeof(tname), "%d", g_active_vcpus[s].tid);
-          size_t nlen = strlen(tname) + 1;
-          size_t reclen = (19 + nlen + 7) & ~7ULL;
-          if (pos + reclen > a2) break;
-          *(uint64_t *)(kbuf + pos + 0) = (uint64_t)g_active_vcpus[s].tid;
-          *(int64_t  *)(kbuf + pos + 8) = (int64_t)(pos + reclen);
-          *(uint16_t *)(kbuf + pos + 16) = (uint16_t)reclen;
-          kbuf[pos + 18] = DT_DIR;
-          memcpy(kbuf + pos + 19, tname, nlen);
-          pos += reclen;
+        if (is_proc_root) {
+          int32_t pids[64];
+          int np = OrbiProcTableListPids(pids, 64);
+          for (int k = 0; k < np; ++k) {
+            char pname[32];
+            snprintf(pname, sizeof(pname), "%d", (int)pids[k]);
+            size_t nlen = strlen(pname) + 1;
+            size_t reclen = (19 + nlen + 7) & ~7ULL;
+            if (pos + reclen > a2) break;
+            *(uint64_t *)(kbuf + pos + 0) = (uint64_t)pids[k];
+            *(int64_t  *)(kbuf + pos + 8) = (int64_t)(pos + reclen);
+            *(uint16_t *)(kbuf + pos + 16) = (uint16_t)reclen;
+            kbuf[pos + 18] = DT_DIR;
+            memcpy(kbuf + pos + 19, pname, nlen);
+            pos += reclen;
+          }
+          g_proc_task_fd[fd] = 4;
+        } else {
+          for (int s = 0; s < 64; ++s) {
+            if (!atomic_load(&g_active_vcpus[s].in_use) || g_active_vcpus[s].is_tracer) continue;
+            char tname[32];
+            snprintf(tname, sizeof(tname), "%d", g_active_vcpus[s].tid);
+            size_t nlen = strlen(tname) + 1;
+            size_t reclen = (19 + nlen + 7) & ~7ULL;
+            if (pos + reclen > a2) break;
+            *(uint64_t *)(kbuf + pos + 0) = (uint64_t)g_active_vcpus[s].tid;
+            *(int64_t  *)(kbuf + pos + 8) = (int64_t)(pos + reclen);
+            *(uint16_t *)(kbuf + pos + 16) = (uint16_t)reclen;
+            kbuf[pos + 18] = DT_DIR;
+            memcpy(kbuf + pos + 19, tname, nlen);
+            pos += reclen;
+          }
+          g_proc_task_fd[fd] = 2;
         }
-        g_proc_task_fd[fd] = 2;
         if (pos > 0) CopyToGuest(a1, kbuf, pos);
         free(kbuf);
         return (int64_t)pos;
@@ -2546,15 +2973,41 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       free(pfds);
       return r < 0 ? -XlatErrnoToLinux(errno) : r;
     }
+    case 74: { /* signalfd4(ufd, user_mask, sizemask, flags) */
+      int sfd = (int)a0;
+      if (sfd == -1) {
+        int pf[2];
+        if (pipe(pf) < 0) return -XlatErrnoToLinux(errno);
+        if (a3 & 0x800) fcntl(pf[0], F_SETFL, O_NONBLOCK);
+        if (a3 & 0x80000) fcntl(pf[0], F_SETFD, FD_CLOEXEC);
+        close(pf[1]);
+        sfd = pf[0];
+      }
+      return sfd;
+    }
     case 78: { /* readlinkat */
-      char gp[PATH_MAX], hp[PATH_MAX], lbuf[PATH_MAX];
+      char gp[PATH_MAX], hp[PATH_MAX], lbuf[PATH_MAX], rew[PATH_MAX];
       if (ReadGuestStr(a1, gp, sizeof(gp)) < 0) return -EFAULT;
-      char self_exe[64];
-      snprintf(self_exe, sizeof(self_exe), "/proc/%d/exe", getpid());
-      if (strcmp(gp, "/proc/self/exe") == 0 || strcmp(gp, self_exe) == 0) {
-        const char *exe = g_exe_guest_path[0] ? g_exe_guest_path : "/bin/exe";
-        size_t l = strlen(exe) < a3 ? strlen(exe) : a3;
-        CopyToGuest(a2, exe, l);
+      if (strcmp(gp, "/proc/self") == 0) {
+        char spid[32];
+        int sl = snprintf(spid, sizeof(spid), "%d", getpid());
+        size_t l = (size_t)sl < a3 ? (size_t)sl : a3;
+        CopyToGuest(a2, spid, l);
+        return (int64_t)l;
+      }
+      if (RewriteGuestProcExe(gp, rew)) {
+        size_t l = strlen(rew) < a3 ? strlen(rew) : a3;
+        CopyToGuest(a2, rew, l);
+        return (int64_t)l;
+      }
+      if (strcmp(gp, "/proc/self/cwd") == 0) {
+        size_t l = strlen(g_cwd) < a3 ? strlen(g_cwd) : a3;
+        CopyToGuest(a2, g_cwd, l);
+        return (int64_t)l;
+      }
+      if (strcmp(gp, "/proc/self/root") == 0) {
+        size_t l = 1 < a3 ? 1 : a3;
+        CopyToGuest(a2, "/", l);
         return (int64_t)l;
       }
       if (g_broker_sock >= 0) {
@@ -2572,19 +3025,29 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       return n;
     }
     case 79: { /* newfstatat(dirfd, pathname, statbuf, flag) */
-      char gp[PATH_MAX], hp[PATH_MAX];
+      char gp[PATH_MAX], hp[PATH_MAX], rew[PATH_MAX];
       if (ReadGuestStr(a1, gp, sizeof(gp)) < 0) return -EFAULT;
       struct stat st;
       int r;
+      bool follow = !(a3 & 0x100 /* AT_SYMLINK_NOFOLLOW */);
       if ((a3 & 0x1000 /* AT_EMPTY_PATH */) && gp[0] == '\0') {
         r = fstat((int)a0, &st);
         if (r < 0) return -XlatErrnoToLinux(errno);
+        if ((int)a0 >= 0 && (int)a0 < 4096 && g_proc_task_fd[(int)a0]) st.st_mode = S_IFDIR | 0555;
+      } else if (follow && RewriteGuestProcExe(gp, rew)) {
+        if (g_broker_sock >= 0) {
+          int br = BrokerCall(BROKER_OP_STAT, -100, rew, 0, 0, &st, NULL, 0);
+          if (br < 0) return -XlatErrnoToLinux(-br);
+        } else {
+          if (ResolvePathEx(-100, rew, hp, sizeof(hp), true) < 0) return -ENOENT;
+          if (stat(hp, &st) < 0) return -XlatErrnoToLinux(errno);
+        }
+      } else if (StatSyntheticProc(gp, follow, &st)) {
+        /* Filled synthetic /proc or /sys stat */
       } else if (g_broker_sock >= 0) {
-        bool follow = !(a3 & 0x100 /* AT_SYMLINK_NOFOLLOW */);
         int br = BrokerCall(follow ? BROKER_OP_STAT : BROKER_OP_LSTAT, (int)a0, gp, 0, 0, &st, NULL, 0);
         if (br < 0) return -XlatErrnoToLinux(-br);
       } else {
-        bool follow = !(a3 & 0x100 /* AT_SYMLINK_NOFOLLOW */);
         if (ResolvePathEx((int)a0, gp, hp, sizeof(hp), follow) < 0) return -ENOENT;
         r = follow ? stat(hp, &st) : lstat(hp, &st);
         if (r < 0) return -XlatErrnoToLinux(errno);
@@ -2606,6 +3069,38 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
     case 82:
     case 83: return fsync((int)a0) < 0 ? -XlatErrnoToLinux(errno) : 0;
     case 88: return 0; /* utimensat */
+    case 90: { /* capget(hdrp, datap) */
+      if (a0) {
+        uint32_t ver = 0x20080522U;
+        CopyToGuest(a0, &ver, 4);
+      }
+      if (a1) {
+        uint32_t caps[6] = {0xffffffffU, 0xffffffffU, 0, 0xffffffffU, 0xffffffffU, 0};
+        CopyToGuest(a1, caps, sizeof(caps));
+      }
+      return 0;
+    }
+    case 91: return 0; /* capset */
+    case 95: { /* waitid(which, upid, infop, options, ru) */
+      int which = (int)a0;
+      pid_t wpid = (which == 0 /* P_ALL */) ? -1 : (which == 2 /* P_PGID */ ? -(pid_t)a1 : (pid_t)a1);
+      int hopt = ((a3 & 1) ? WNOHANG : 0);
+      int status = 0;
+      pid_t r = waitpid(wpid, &status, hopt);
+      if (r < 0) return -XlatErrnoToLinux(errno);
+      if (a2) {
+        uint8_t si[128] = {0};
+        if (r > 0) {
+          *(int32_t *)(si + 0) = 17 /* SIGCHLD */;
+          *(int32_t *)(si + 8) = WIFEXITED(status) ? 1 /* CLD_EXITED */ : 2 /* CLD_KILLED */;
+          *(int32_t *)(si + 16) = (int32_t)r;
+          *(uint32_t *)(si + 20) = (uint32_t)getuid();
+          *(int32_t *)(si + 24) = WIFEXITED(status) ? WEXITSTATUS(status) : WTERMSIG(status);
+        }
+        CopyToGuest(a2, si, sizeof(si));
+      }
+      return 0;
+    }
     case 93:   /* exit (thread) */
     case 94: { /* exit_group */
       if (targ->is_vm_tracer) {
@@ -2716,6 +3211,32 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       return 0;
     }
     case 99: return 0; /* set_robust_list */
+    case 102: { /* getitimer */
+      struct itimerval it = {{0, 0}, {0, 0}};
+      if (getitimer((int)a0, &it) < 0) return -XlatErrnoToLinux(errno);
+      int64_t out[4] = {it.it_interval.tv_sec, it.it_interval.tv_usec,
+                        it.it_value.tv_sec, it.it_value.tv_usec};
+      if (a1) CopyToGuest(a1, out, sizeof(out));
+      return 0;
+    }
+    case 103: { /* setitimer */
+      struct itimerval nit = {{0, 0}, {0, 0}}, oit = {{0, 0}, {0, 0}};
+      if (a1) {
+        int64_t in[4] = {0};
+        if (CopyFromGuest(in, a1, sizeof(in)) < 0) return -14;
+        nit.it_interval.tv_sec = (time_t)in[0];
+        nit.it_interval.tv_usec = (suseconds_t)in[1];
+        nit.it_value.tv_sec = (time_t)in[2];
+        nit.it_value.tv_usec = (suseconds_t)in[3];
+      }
+      if (setitimer((int)a0, a1 ? &nit : NULL, &oit) < 0) return -XlatErrnoToLinux(errno);
+      if (a2) {
+        int64_t out[4] = {oit.it_interval.tv_sec, oit.it_interval.tv_usec,
+                          oit.it_value.tv_sec, oit.it_value.tv_usec};
+        CopyToGuest(a2, out, sizeof(out));
+      }
+      return 0;
+    }
     case 101:
     case 115: { /* nanosleep / clock_nanosleep — supports Virtual Time-Warp & TIMER_ABSTIME! */
       int64_t ts[2] = {0};
@@ -2814,6 +3335,7 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       }
       return 0;
     }
+    case 122: return 0; /* sched_setaffinity */
     case 123: { /* sched_getaffinity */
       uint64_t mask = 0x3ffULL;
       size_t sz = a1 < 8 ? (size_t)a1 : 8;
@@ -2823,14 +3345,40 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
     case 124: sched_yield(); return 0;
     case 129:
     case 130:
-    case 131: { /* kill / tkill / tgkill */
-      int sig = (int)(nr == 131 ? a2 : a1);
+    case 131:
+    case 138:
+    case 240: { /* kill / tkill / tgkill / rt_sigqueueinfo / rt_tgsigqueueinfo */
+      int lsig = (int)((nr == 131 || nr == 240) ? a2 : a1);
       int target_pid = (int)a0;
-      if (sig == 6 /* SIGABRT */ && (target_pid == getpid() || target_pid == targ->tid)) {
-        ShutdownHvfProcess(vcpu, true);
-        _Exit(134);
+      int target_tid = (nr == 131 || nr == 240) ? (int)a1 : (int)a0;
+      if (lsig < 0 || lsig > 64) return -22 /* -EINVAL */;
+      if (lsig == 0) {
+        if (target_pid == getpid() || target_pid == targ->tid) return 0;
+        return (kill((pid_t)target_pid, 0) == 0 || errno == EPERM) ? 0 : -XlatErrnoToLinux(errno);
       }
-      return kill(target_pid, sig) < 0 ? -XlatErrnoToLinux(errno) : 0;
+      if (nr == 130 || nr == 131 || nr == 240) {
+        for (int s = 0; s < 64; ++s) {
+          if (atomic_load(&g_active_vcpus[s].in_use) && g_active_vcpus[s].tid == target_tid &&
+              g_active_vcpus[s].targ_ptr) {
+            atomic_fetch_or_explicit(&g_active_vcpus[s].targ_ptr->pending_sigs,
+                                     1ULL << (lsig - 1), memory_order_release);
+            if (target_tid != targ->tid && !atomic_load(&g_active_vcpus[s].in_syscall)) {
+              hv_vcpus_exit(&g_active_vcpus[s].vcpu, 1);
+            }
+            WakeGuestSignalWaiters();
+            return 0;
+          }
+        }
+        return -3 /* -ESRCH */;
+      }
+      if (target_pid == getpid() || target_pid == 0) {
+        atomic_fetch_or_explicit(&g_proc_sigpending, 1ULL << (lsig - 1), memory_order_release);
+        WakeGuestSignalWaiters();
+        return 0;
+      }
+      int hsig = XlatSigLinuxToHost(lsig);
+      if (hsig <= 0) return 0;
+      return kill((pid_t)target_pid, hsig) < 0 ? -XlatErrnoToLinux(errno) : 0;
     }
     case 132: { /* sigaltstack(ss, old_ss) — 24-byte Linux AArch64 stack_t */
       if (targ->altstack[0] == 0 && targ->altstack[1] == 0 && targ->altstack[2] == 0) {
@@ -2854,8 +3402,209 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       }
       return 0;
     }
-    case 134:
-    case 135: return 0; /* rt_sigaction / rt_sigprocmask */
+    case 133: { /* rt_sigsuspend(mask_va, sigsetsize) */
+      if (a1 != 8) return -22 /* -EINVAL */;
+      uint64_t tmp_mask = 0;
+      if (CopyFromGuest(&tmp_mask, a0, 8) < 0) return -14 /* -EFAULT */;
+      uint64_t cant_block = (1ULL << (9 - 1)) | (1ULL << (19 - 1));
+      uint64_t saved_mask = targ->sigmask;
+      targ->sigmask = tmp_mask & ~cant_block;
+
+      for (;;) {
+        if (PendingDeliverableMask(targ, targ->sigmask) != 0) break;
+        uint32_t seq = atomic_load_explicit(&g_sig_ulock_seq, memory_order_acquire);
+        if (PendingDeliverableMask(targ, targ->sigmask) != 0) break;
+        (void)__ulock_wait(UL_COMPARE_AND_WAIT | ULF_NO_ERRNO, &g_sig_ulock_seq, seq, 5000);
+      }
+
+      uint64_t elr_s = 0, spsr_s = 0;
+      hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ELR_EL1, &elr_s);
+      hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_SPSR_EL1, &spsr_s);
+      /* rt_sigsuspend always returns -EINTR (-4) after handler returns */
+      hv_vcpu_set_reg(vcpu, HV_REG_X0, (uint64_t)(int64_t)-4);
+      if (DeliverPendingSignalToVcpu(vcpu, targ, &elr_s, &spsr_s, true, saved_mask, false, 0)) {
+        hv_vcpu_set_reg(vcpu, HV_REG_PC, VBAR_VA + 0x404ULL);
+        return INT64_MIN;
+      }
+      targ->sigmask = saved_mask;
+      return -4 /* -EINTR */;
+    }
+    case 134: { /* rt_sigaction(sig, act_va, oact_va, sigsetsize) */
+      int lsig = (int)a0;
+      if (lsig < 1 || lsig > 64 || lsig == 9 /* SIGKILL */ || lsig == 19 /* SIGSTOP */) {
+        return -22 /* -EINVAL */;
+      }
+      if (a3 != 8) return -22 /* -EINVAL */;
+      pthread_mutex_lock(&g_sig_mu);
+      struct HvfSigAction old_a = g_sigactions[lsig];
+      if (a1) {
+        uint64_t in_a[4] = {0, 0, 0, 0};
+        if (CopyFromGuest(in_a, a1, 32) < 0) {
+          pthread_mutex_unlock(&g_sig_mu);
+          return -14 /* -EFAULT */;
+        }
+        g_sigactions[lsig].handler = in_a[0];
+        g_sigactions[lsig].flags = in_a[1];
+        g_sigactions[lsig].restorer = (in_a[1] & 0x04000000ULL /* SA_RESTORER */) ? in_a[2] : 0ULL;
+        g_sigactions[lsig].mask = in_a[3];
+      }
+      pthread_mutex_unlock(&g_sig_mu);
+      if (a2) {
+        uint64_t out_a[4] = {old_a.handler, old_a.flags, old_a.restorer, old_a.mask};
+        if (CopyToGuest(a2, out_a, 32) < 0) return -14 /* -EFAULT */;
+      }
+      return 0;
+    }
+    case 135: { /* rt_sigprocmask(how, set_va, oset_va, sigsetsize) */
+      if (a3 != 8) return -22 /* -EINVAL */;
+      uint64_t old_m = targ->sigmask;
+      if (a1) {
+        uint64_t set_m = 0;
+        if (CopyFromGuest(&set_m, a1, 8) < 0) return -14 /* -EFAULT */;
+        uint64_t cant_block = (1ULL << (9 - 1)) | (1ULL << (19 - 1));
+        if (a0 == 0 /* SIG_BLOCK */) targ->sigmask = (targ->sigmask | set_m) & ~cant_block;
+        else if (a0 == 1 /* SIG_UNBLOCK */) targ->sigmask &= ~set_m;
+        else if (a0 == 2 /* SIG_SETMASK */) targ->sigmask = set_m & ~cant_block;
+        else return -22 /* -EINVAL */;
+      }
+      if (a2) {
+        if (CopyToGuest(a2, &old_m, 8) < 0) return -14 /* -EFAULT */;
+      }
+      return 0;
+    }
+    case 136: { /* rt_sigpending(set_va, sigsetsize) */
+      if (a1 != 8) return -22 /* -EINVAL */;
+      uint64_t pend = (atomic_load_explicit(&targ->pending_sigs, memory_order_acquire) |
+                       atomic_load_explicit(&g_proc_sigpending, memory_order_acquire)) &
+                      targ->sigmask;
+      if (CopyToGuest(a0, &pend, 8) < 0) return -14 /* -EFAULT */;
+      return 0;
+    }
+    case 137: { /* rt_sigtimedwait(uthese_va, uinfo_va, uts_va, sigsetsize) */
+      if (a3 != 8) return -22 /* -EINVAL */;
+      uint64_t want = 0;
+      if (CopyFromGuest(&want, a0, 8) < 0) return -14 /* -EFAULT */;
+      int64_t rem_ns = -1;
+      if (a2) {
+        int64_t ts[2] = {0, 0};
+        if (CopyFromGuest(ts, a2, 16) < 0) return -14 /* -EFAULT */;
+        rem_ns = ts[0] * 1000000000LL + ts[1];
+      }
+      for (;;) {
+        uint64_t pend = (atomic_load_explicit(&targ->pending_sigs, memory_order_acquire) |
+                         atomic_load_explicit(&g_proc_sigpending, memory_order_acquire)) & want;
+        if (pend) {
+          int lsig = __builtin_ctzll(pend) + 1;
+          uint64_t bit = 1ULL << (lsig - 1);
+          uint64_t ot = atomic_fetch_and_explicit(&targ->pending_sigs, ~bit, memory_order_acq_rel);
+          if (!(ot & bit)) {
+            uint64_t op = atomic_fetch_and_explicit(&g_proc_sigpending, ~bit, memory_order_acq_rel);
+            if (!(op & bit)) continue;
+          }
+          if (a1) {
+            uint8_t si[128] = {0};
+            *(int32_t *)(si + 0) = lsig;
+            CopyToGuest(a1, si, sizeof(si));
+          }
+          return lsig;
+        }
+        if (rem_ns == 0) return -11 /* -EAGAIN */;
+        uint32_t seq = atomic_load_explicit(&g_sig_ulock_seq, memory_order_acquire);
+        uint32_t sl_us = (rem_ns > 0 && rem_ns < 5000000LL) ? (uint32_t)(rem_ns / 1000LL + 1) : 5000U;
+        (void)__ulock_wait(UL_COMPARE_AND_WAIT | ULF_NO_ERRNO, &g_sig_ulock_seq, seq, sl_us);
+        if (rem_ns > 0) {
+          rem_ns -= (int64_t)sl_us * 1000LL;
+          if (rem_ns < 0) rem_ns = 0;
+        }
+      }
+    }
+    case 139: { /* rt_sigreturn */
+      uint64_t cur_sp = 0;
+      hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_SP_EL0, &cur_sp);
+      struct HvfRtSigFrame frame;
+      if (CopyFromGuest(&frame, cur_sp, sizeof(frame)) < 0 ||
+          frame.magic != 0x4f52424953494731ULL) {
+        ShutdownHvfProcess(vcpu, true);
+        _Exit(139);
+      }
+      uint64_t cant_block = (1ULL << (9 - 1)) | (1ULL << (19 - 1));
+      targ->sigmask = frame.uc_sigmask & ~cant_block;
+      for (int r = 0; r < 31; ++r) {
+        hv_vcpu_set_reg(vcpu, (hv_reg_t)(HV_REG_X0 + r), frame.regs[r]);
+      }
+      for (int q = 0; q < 32; ++q) {
+        hv_vcpu_set_simd_fp_reg(vcpu, (hv_simd_fp_reg_t)(HV_SIMD_FP_REG_Q0 + q), frame.simd[q]);
+      }
+      hv_vcpu_set_reg(vcpu, HV_REG_FPCR, frame.fpcr);
+      hv_vcpu_set_reg(vcpu, HV_REG_FPSR, frame.fpsr);
+      hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_SP_EL0, frame.sp);
+      hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_ELR_EL1, frame.pc);
+      hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_SPSR_EL1, frame.pstate);
+      /* Deliver any newly unmasked signal before returning to EL0 */
+      uint64_t r_elr = frame.pc, r_spsr = frame.pstate;
+      (void)DeliverPendingSignalToVcpu(vcpu, targ, &r_elr, &r_spsr, false, 0, false, 0);
+      hv_vcpu_set_reg(vcpu, HV_REG_PC, VBAR_VA + 0x404ULL);
+      return INT64_MIN;
+    }
+    case 140: return 0;  /* setpriority */
+    case 141: return 20; /* getpriority */
+    case 143: /* setregid */
+    case 144: /* setgid */
+    case 145: /* setreuid */
+    case 146: /* setuid */
+    case 147: /* setresuid */
+    case 149: /* setresgid */
+    case 159: /* setgroups */
+      return 0;
+    case 148: { /* getresuid */
+      uint32_t u = (uint32_t)getuid(), eu = (uint32_t)geteuid();
+      if (a0) CopyToGuest(a0, &u, 4);
+      if (a1) CopyToGuest(a1, &eu, 4);
+      if (a2) CopyToGuest(a2, &eu, 4);
+      return 0;
+    }
+    case 150: { /* getresgid */
+      uint32_t g = (uint32_t)getgid(), eg = (uint32_t)getegid();
+      if (a0) CopyToGuest(a0, &g, 4);
+      if (a1) CopyToGuest(a1, &eg, 4);
+      if (a2) CopyToGuest(a2, &eg, 4);
+      return 0;
+    }
+    case 151: return (int64_t)geteuid(); /* setfsuid */
+    case 152: return (int64_t)getegid(); /* setfsgid */
+    case 153: { /* times */
+      struct tms ht = {0};
+      clock_t c = times(&ht);
+      if (a0) {
+        int64_t gt[4] = {ht.tms_utime, ht.tms_stime, ht.tms_cutime, ht.tms_cstime};
+        CopyToGuest(a0, gt, sizeof(gt));
+      }
+      return c == (clock_t)-1 ? 0 : (int64_t)c;
+    }
+    case 154: { /* setpgid */
+      int r = setpgid((pid_t)a0, (pid_t)a1);
+      return r < 0 ? -XlatErrnoToLinux(errno) : 0;
+    }
+    case 155: { /* getpgid */
+      pid_t r = getpgid((pid_t)a0);
+      return r < 0 ? -XlatErrnoToLinux(errno) : (int64_t)r;
+    }
+    case 156: { /* getsid */
+      pid_t r = getsid((pid_t)a0);
+      return r < 0 ? -XlatErrnoToLinux(errno) : (int64_t)r;
+    }
+    case 157: { /* setsid */
+      pid_t r = setsid();
+      return r < 0 ? -XlatErrnoToLinux(errno) : (int64_t)r;
+    }
+    case 158: { /* getgroups */
+      gid_t g = getgid();
+      if ((int)a0 > 0 && a1) {
+        uint32_t g32 = (uint32_t)g;
+        CopyToGuest(a1, &g32, 4);
+      }
+      return 1;
+    }
     case 160: { /* uname */
       char u[6][65] = {0};
       strcpy(u[0], "Linux");
@@ -3386,6 +4135,40 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       *need_tlb_flush = true;
       return 0;
     }
+    case 216: { /* mremap(old_addr, old_size, new_size, flags, new_addr) */
+      uint64_t old_va = a0 & ~0xfffULL;
+      size_t old_sz = ((size_t)a1 + 0xfffULL) & ~0xfffULL;
+      size_t new_sz = ((size_t)a2 + 0xfffULL) & ~0xfffULL;
+      if (new_sz == 0) return -22 /* -EINVAL */;
+      if (new_sz <= old_sz && !(a3 & 2 /* MREMAP_FIXED */)) {
+        if (new_sz < old_sz) {
+          pthread_mutex_lock(&g_mmu_mu);
+          UnmapGuestRangeLocked(old_va + new_sz, old_sz - new_sz);
+          pthread_mutex_unlock(&g_mmu_mu);
+          *need_tlb_flush = true;
+        }
+        return (int64_t)old_va;
+      }
+      if (!(a3 & 1 /* MREMAP_MAYMOVE */)) return -12 /* -ENOMEM */;
+      pthread_mutex_lock(&g_mmu_mu);
+      uint64_t nva = (a3 & 2 /* MREMAP_FIXED */) ? (a4 & ~0xfffULL) : g_mmap_cur;
+      if (!(a3 & 2)) g_mmap_cur += new_sz + 0x1000ULL;
+      MapGuestRangeLocked(nva, new_sz, PROT_READ | PROT_WRITE);
+      pthread_mutex_unlock(&g_mmu_mu);
+      size_t copy_sz = old_sz < new_sz ? old_sz : new_sz;
+      void *tbuf = malloc(copy_sz ? copy_sz : 1);
+      if (tbuf) {
+        if (copy_sz > 0 && CopyFromGuest(tbuf, old_va, copy_sz) == 0) {
+          CopyToGuest(nva, tbuf, copy_sz);
+        }
+        free(tbuf);
+      }
+      pthread_mutex_lock(&g_mmu_mu);
+      UnmapGuestRangeLocked(old_va, old_sz);
+      pthread_mutex_unlock(&g_mmu_mu);
+      *need_tlb_flush = true;
+      return (int64_t)nva;
+    }
     case 220: { /* clone(flags, stack, ptid, tls, ctid) — note AArch64 order: tls=a3, ctid=a4! */
       /* Snapshot parent vCPU architectural state BEFORE spawning thread or fork()! */
       struct VcpuThreadArgs *nt = calloc(1, sizeof(*nt));
@@ -3407,6 +4190,8 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       nt->entry_pc = elr;
       nt->sp_el0 = a1 ? a1 : sp0;
       nt->tls_el0 = (a0 & 0x00080000 /* CLONE_SETTLS */) ? a3 : tpidr;
+      nt->sigmask = targ->sigmask;
+      atomic_store(&nt->pending_sigs, 0ULL);
 
       if (a0 & 0x00010000 /* CLONE_THREAD */) {
         nt->tid = atomic_fetch_add(&g_next_tid, 1);
@@ -3486,6 +4271,10 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       memcpy(hdr->cwd, g_cwd, sizeof(g_cwd));
       memcpy(hdr->self_bin, g_self_bin, sizeof(g_self_bin));
       memcpy(hdr->exe_guest_path, g_exe_guest_path, sizeof(g_exe_guest_path));
+      snprintf(hdr->proc_shm_path, sizeof(hdr->proc_shm_path), "%s", OrbiProcShmGetPath());
+      pthread_mutex_lock(&g_sig_mu);
+      memcpy(hdr->sigactions, g_sigactions, sizeof(g_sigactions));
+      pthread_mutex_unlock(&g_sig_mu);
       hdr->cmdline_len = g_cmdline_len;
       memcpy(hdr->cmdline_buf, g_cmdline_buf, g_cmdline_len);
       hdr->environ_len = g_environ_len;
@@ -3536,26 +4325,61 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       }
       free(nt);
       if (sp_rc != 0) return -XlatErrnoToLinux(sp_rc);
+      OrbiProcTablePreRegisterChild((int32_t)cpid, g_exe_guest_path,
+                                    g_cmdline_buf, g_cmdline_len,
+                                    g_environ_buf, g_environ_len);
       if (a0 & 0x00100000 /* CLONE_PARENT_SETTID */) CopyToGuest(a2, &cpid, 4);
       return cpid;
     }
-    case 221: { /* execve(filename, argv, envp) — 100% In-Place Stage-1 Reload (Zero Host execve!) */
-      char gprog[PATH_MAX], hprog[PATH_MAX];
-      if (ReadGuestStr(a0, gprog, sizeof(gprog)) < 0) return -EFAULT;
+    case 221:   /* execve(filename, argv, envp) */
+    case 281: { /* execveat(dirfd, pathname, argv, envp, flags) */
+      uint64_t path_va = (nr == 281) ? a1 : a0;
+      uint64_t argv_va = (nr == 281) ? a2 : a1;
+      uint64_t envp_va = (nr == 281) ? a3 : a2;
+      int dirfd_ex = (nr == 281) ? (int)a0 : -100;
+      char gprog[PATH_MAX], hprog[PATH_MAX], rew[PATH_MAX];
+      if ((nr == 281) && (a4 & 0x1000 /* AT_EMPTY_PATH */)) {
+        char fhp[PATH_MAX];
+        if (fcntl(dirfd_ex, F_GETPATH, fhp) < 0) return -9 /* -EBADF */;
+        size_t rl = strlen(g_rootfs);
+        snprintf(gprog, sizeof(gprog), "%s", (strncmp(fhp, g_rootfs, rl) == 0) ? (fhp + rl) : fhp);
+      } else {
+        if (ReadGuestStr(path_va, gprog, sizeof(gprog)) < 0) return -EFAULT;
+        if (RewriteGuestProcExe(gprog, rew)) snprintf(gprog, sizeof(gprog), "%s", rew);
+      }
       if (g_broker_sock >= 0) {
-        if (BrokerCall(BROKER_OP_ACCESS, -100, gprog, 0, X_OK, NULL, NULL, 0) < 0) {
+        if (BrokerCall(BROKER_OP_ACCESS, dirfd_ex, gprog, 0, X_OK, NULL, NULL, 0) < 0) {
           return -ENOENT;
         }
         snprintf(hprog, sizeof(hprog), "%s", gprog);
-      } else if (ResolvePath(-100, gprog, hprog, sizeof(hprog)) < 0 || CheckGuestFileAccess(hprog, X_OK) != 0) {
+      } else if (ResolvePath(dirfd_ex, gprog, hprog, sizeof(hprog)) < 0 || CheckGuestFileAccess(hprog, X_OK) != 0) {
         return -ENOENT;
+      }
+      /* Follow symlinks inside rootfs (e.g. /bin/sh -> dash/busybox!) */
+      if (g_broker_sock < 0) {
+        for (int hop = 0; hop < 8; ++hop) {
+          char lt[PATH_MAX];
+          ssize_t ln = readlink(hprog, lt, sizeof(lt) - 1);
+          if (ln <= 0) break;
+          lt[ln] = '\0';
+          if (lt[0] == '/') ResolvePath(-100, lt, hprog, sizeof(hprog));
+          else {
+            char *sl = strrchr(hprog, '/');
+            if (sl) {
+              *sl = '\0';
+              char rel[PATH_MAX];
+              snprintf(rel, sizeof(rel), "%s/%s", hprog + strlen(g_rootfs), lt);
+              ResolvePath(-100, rel, hprog, sizeof(hprog));
+            }
+          }
+        }
       }
 
       char *saved_argv[256];
       int na = 0;
-      for (int i = 0; i < 255 && a1; ++i) {
+      for (int i = 0; i < 255 && argv_va; ++i) {
         uint64_t ap = 0;
-        if (CopyFromGuest(&ap, a1 + (uint64_t)i * 8, 8) < 0 || ap == 0) break;
+        if (CopyFromGuest(&ap, argv_va + (uint64_t)i * 8, 8) < 0 || ap == 0) break;
         char abuf[1024];
         ReadGuestStr(ap, abuf, sizeof(abuf));
         saved_argv[na++] = strdup(abuf);
@@ -3565,9 +4389,9 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
 
       char *saved_envp[256];
       int ne = 0;
-      for (int i = 0; i < 255 && a2; ++i) {
+      for (int i = 0; i < 255 && envp_va; ++i) {
         uint64_t ep = 0;
-        if (CopyFromGuest(&ep, a2 + (uint64_t)i * 8, 8) < 0 || ep == 0) break;
+        if (CopyFromGuest(&ep, envp_va + (uint64_t)i * 8, 8) < 0 || ep == 0) break;
         char ebuf[2048];
         ReadGuestStr(ep, ebuf, sizeof(ebuf));
         saved_envp[ne++] = strdup(ebuf);
@@ -3647,7 +4471,20 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
 
       pthread_mutex_lock(&g_mmu_mu);
       MapGuestRangeLocked(GUEST_STACK_TOP - GUEST_STACK_INIT, GUEST_STACK_INIT, PROT_READ | PROT_WRITE);
+      MapVdsoTrampolineLocked();
       pthread_mutex_unlock(&g_mmu_mu);
+
+      /* POSIX execve signal semantics: caught handlers reset to SIG_DFL; SIG_IGN is preserved */
+      pthread_mutex_lock(&g_sig_mu);
+      for (int s = 1; s <= 64; ++s) {
+        if (g_sigactions[s].handler > 1ULL) {
+          memset(&g_sigactions[s], 0, sizeof(g_sigactions[s]));
+        }
+      }
+      pthread_mutex_unlock(&g_sig_mu);
+      OrbiProcTableUpdateSelf(g_exe_guest_path, g_cmdline_buf, g_cmdline_len,
+                              g_environ_buf, g_environ_len);
+      OrbiProcTableNoteExec();
 
       uint64_t str_cur = GUEST_STACK_TOP - 0x10000ULL;
       uint64_t rand_va = str_cur;
@@ -3850,6 +4687,25 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       }
       return (int64_t)va;
     }
+    case 223: return 0; /* fadvise64 */
+    case 227: /* msync */
+    case 228: /* mlock */
+    case 229: /* munlock */
+    case 230: /* mlockall */
+    case 231: /* munlockall */
+      return 0;
+    case 232: { /* mincore(addr, length, vec) */
+      size_t npg = ((size_t)a1 + 0xfffULL) >> 12;
+      if (npg > 0 && a2) {
+        uint8_t *vec = malloc(npg);
+        if (vec) {
+          memset(vec, 1, npg);
+          CopyToGuest(a2, vec, npg);
+          free(vec);
+        }
+      }
+      return 0;
+    }
     case 226: { /* mprotect */
       pthread_mutex_lock(&g_mmu_mu);
       size_t plen = ((size_t)a1 + 0xfffULL) & ~0xfffULL;
@@ -3886,6 +4742,16 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       free(tmp);
       return (int64_t)a1;
     }
+    case 279: { /* memfd_create(uname, flags) */
+      char tmpl[PATH_MAX];
+      snprintf(tmpl, sizeof(tmpl), "%s/tmp/.orbi_memfd_XXXXXX", g_rootfs);
+      int mfd = mkstemp(tmpl);
+      if (mfd < 0) return -XlatErrnoToLinux(errno);
+      unlink(tmpl);
+      if (a1 & 1U /* MFD_CLOEXEC */) fcntl(mfd, F_SETFD, FD_CLOEXEC);
+      return mfd;
+    }
+    case 283: return 0; /* membarrier */
     case 291: /* statx */
     case 293: /* rseq */
     case 435: /* clone3 */
@@ -3973,6 +4839,17 @@ static void *VcpuWorkerLoop(void *arg) {
       _Exit(1);
     }
     if (vexit->reason == HV_EXIT_REASON_CANCELED) {
+      if (PendingDeliverableMask(targ, targ->sigmask) != 0) {
+        uint64_t c_pc = 0, c_cpsr = 0;
+        hv_vcpu_get_reg(vcpu, HV_REG_PC, &c_pc);
+        hv_vcpu_get_reg(vcpu, HV_REG_CPSR, &c_cpsr);
+        if ((c_cpsr & 0xfULL) == 0ULL && c_pc < VBAR_VA) {
+          if (DeliverPendingSignalToVcpu(vcpu, targ, &c_pc, &c_cpsr, false, 0, false, 0)) {
+            hv_vcpu_set_reg(vcpu, HV_REG_CPSR, 0x3c5ULL);
+            hv_vcpu_set_reg(vcpu, HV_REG_PC, VBAR_VA + 0x404ULL);
+          }
+        }
+      }
       continue;
     }
     if (vexit->reason == HV_EXIT_REASON_EXCEPTION) {
@@ -4038,6 +4915,13 @@ static void *VcpuWorkerLoop(void *arg) {
           continue;
         }
         hv_vcpu_set_reg(vcpu, HV_REG_X0, (uint64_t)ret);
+        bool can_restart = (ret == -4 /* -EINTR */) &&
+                           (nr == 63 || nr == 64 || nr == 95 || nr == 202 ||
+                            nr == 207 || nr == 212 || nr == 242 || nr == 260);
+        if (PendingDeliverableMask(targ, targ->sigmask) != 0) {
+          (void)DeliverPendingSignalToVcpu(vcpu, targ, &elr_el1, &spsr_el1,
+                                           false, 0, can_restart, a0);
+        }
         if (flush_tlb) {
           FlushGuestTlbOnVcpu(vcpu, elr_el1, spsr_el1);
         } else {
@@ -4234,8 +5118,9 @@ static void EnterSeatbeltIfConfigured(void) {
 
   char rr_rules[4096] = "";
   size_t rr_pos = 0;
-  const char *rr_paths[3] = {getenv("ORBI_WARP_SHM"), getenv("ORBI_RECORD"), getenv("ORBI_REPLAY")};
-  for (int i = 0; i < 3; ++i) {
+  const char *rr_paths[4] = {getenv("ORBI_WARP_SHM"), OrbiProcShmGetPath(),
+                             getenv("ORBI_RECORD"), getenv("ORBI_REPLAY")};
+  for (int i = 0; i < 4; ++i) {
     if (!rr_paths[i] || !rr_paths[i][0]) continue;
     char rp[PATH_MAX];
     if (!realpath(rr_paths[i], rp)) {
@@ -4246,7 +5131,7 @@ static void EnterSeatbeltIfConfigured(void) {
       else snprintf(rp, sizeof(rp), "%s", rr_paths[i]);
     }
     rr_pos += (size_t)snprintf(rr_rules + rr_pos, sizeof(rr_rules) - rr_pos,
-                               i == 2 ? "(allow file-read* (literal \"%s\"))\n"
+                               i == 3 ? "(allow file-read* (literal \"%s\"))\n"
                                       : "(allow file-read* file-write* (literal \"%s\"))\n", rp);
   }
 
@@ -4312,6 +5197,7 @@ static void EnterSeatbeltIfConfigured(void) {
   unsetenv("ORBI_REPLAY");
   unsetenv("ORBI_WEAK_MEMORY");
   unsetenv("ORBI_POD_SHM");
+  unsetenv("ORBI_PROC_SHM");
   unsetenv("ORBI_CHAOS");
   unsetenv("ORBI_CHAOS_STATS");
   unsetenv("ORBI_STRACE");
@@ -4336,6 +5222,7 @@ static void EnterSeatbeltIfConfigured(void) {
 
 int main(int argc, char **argv) {
   signal(SIGPIPE, SIG_IGN);
+  InstallHostSignalBridges();
   if (getenv("ORBI_STRACE") && strcmp(getenv("ORBI_STRACE"), "1") == 0) g_hvf_strace = true;
   atomic_store(&g_next_tid, (int)getpid() + 100000);
   OrbiRrInit();
@@ -4383,10 +5270,14 @@ int main(int argc, char **argv) {
     memcpy(g_cwd, hdr->cwd, sizeof(g_cwd));
     memcpy(g_self_bin, hdr->self_bin, sizeof(g_self_bin));
     memcpy(g_exe_guest_path, hdr->exe_guest_path, sizeof(g_exe_guest_path));
+    if (hdr->proc_shm_path[0]) OrbiProcShmInitPath(hdr->proc_shm_path);
+    memcpy(g_sigactions, hdr->sigactions, sizeof(g_sigactions));
     g_cmdline_len = hdr->cmdline_len;
     memcpy(g_cmdline_buf, hdr->cmdline_buf, g_cmdline_len);
     g_environ_len = hdr->environ_len;
     memcpy(g_environ_buf, hdr->environ_buf, g_environ_len);
+    OrbiProcTableUpdateSelf(g_exe_guest_path, g_cmdline_buf, g_cmdline_len,
+                            g_environ_buf, g_environ_len);
     memcpy(g_vols, hdr->vols, sizeof(g_vols));
     g_nvols = hdr->nvols;
 
@@ -4455,10 +5346,14 @@ int main(int argc, char **argv) {
     memcpy(g_cwd, hdr->cwd, sizeof(g_cwd));
     memcpy(g_self_bin, hdr->self_bin, sizeof(g_self_bin));
     memcpy(g_exe_guest_path, hdr->exe_guest_path, sizeof(g_exe_guest_path));
+    if (hdr->proc_shm_path[0]) OrbiProcShmInitPath(hdr->proc_shm_path);
+    memcpy(g_sigactions, hdr->sigactions, sizeof(g_sigactions));
     g_cmdline_len = hdr->cmdline_len;
     memcpy(g_cmdline_buf, hdr->cmdline_buf, g_cmdline_len);
     g_environ_len = hdr->environ_len;
     memcpy(g_environ_buf, hdr->environ_buf, g_environ_len);
+    OrbiProcTableUpdateSelf(g_exe_guest_path, g_cmdline_buf, g_cmdline_len,
+                            g_environ_buf, g_environ_len);
     memcpy(g_vols, hdr->vols, sizeof(g_vols));
     g_nvols = hdr->nvols;
 
@@ -4735,9 +5630,10 @@ int main(int argc, char **argv) {
     start_pc = i_entry;
   }
 
-  /* 3. Allocate 256 KB Initial Stack (demand-paged up to 8 MB) + Linux AArch64 auxv */
+  /* 3. Allocate 256 KB Initial Stack (demand-paged up to 8 MB) + VDSO + Linux AArch64 auxv */
   pthread_mutex_lock(&g_mmu_mu);
   MapGuestRangeLocked(GUEST_STACK_TOP - GUEST_STACK_INIT, GUEST_STACK_INIT, PROT_READ | PROT_WRITE);
+  MapVdsoTrampolineLocked();
   pthread_mutex_unlock(&g_mmu_mu);
 
   /* Enter Seatbelt BEFORE building guest env (scrubs ORBI_* vars cleanly!) */
@@ -4782,6 +5678,8 @@ int main(int argc, char **argv) {
       g_environ_len += l;
     }
   }
+  OrbiProcTableUpdateSelf(g_exe_guest_path, g_cmdline_buf, g_cmdline_len,
+                          g_environ_buf, g_environ_len);
 
   uint64_t auxv[][2] = {
       {6 /* AT_PAGESZ */, 4096},

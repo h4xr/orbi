@@ -268,6 +268,7 @@ void OrbiEnterSandboxIfConfigured(const char *rootfs_prefix) {
   }
   size_t rr_pos = strlen(vol_rules);
   AppendResolvedFileRule(vol_rules, sizeof(vol_rules), &rr_pos, getenv("ORBI_WARP_SHM"), true);
+  AppendResolvedFileRule(vol_rules, sizeof(vol_rules), &rr_pos, getenv("ORBI_PROC_SHM"), true);
   AppendResolvedFileRule(vol_rules, sizeof(vol_rules), &rr_pos, getenv("ORBI_POD_SHM"), true);
   AppendResolvedFileRule(vol_rules, sizeof(vol_rules), &rr_pos, getenv("ORBI_RECORD"), true);
   AppendResolvedFileRule(vol_rules, sizeof(vol_rules), &rr_pos, getenv("ORBI_REPLAY"), false);
@@ -323,6 +324,7 @@ void OrbiEnterSandboxIfConfigured(const char *rootfs_prefix) {
   unsetenv("ORBI_RECORD");
   unsetenv("ORBI_REPLAY");
   unsetenv("ORBI_WEAK_MEMORY");
+  unsetenv("ORBI_PROC_SHM");
 
   char *err = NULL;
   if (sandbox_init(profile, 0, &err) != 0) {

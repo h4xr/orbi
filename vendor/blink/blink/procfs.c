@@ -1093,6 +1093,14 @@ static size_t g_procfs_cmdline_len = 0;
 static char *g_procfs_environ = NULL;
 static size_t g_procfs_environ_len = 0;
 
+static char *g_procfs_exe_guest = NULL;
+
+void ProcfsRefreshSelfInProcTable(void) {
+  const char *exe = g_procfs_exe_guest ? g_procfs_exe_guest : "/bin/exe";
+  OrbiProcTableUpdateSelf(exe, g_procfs_cmdline, g_procfs_cmdline_len,
+                          g_procfs_environ, g_procfs_environ_len);
+}
+
 void ProcfsSetCmdlineEnviron(char **args, char **vars) {
   size_t clen = 0, elen = 0;
   if (args) {
@@ -1133,6 +1141,8 @@ void ProcfsSetCmdlineEnviron(char **args, char **vars) {
       g_procfs_environ_len += l;
     }
   }
+  ProcfsRefreshSelfInProcTable();
+  OrbiProcTableNoteExec();
 }
 
 int ProcfsRegisterExe(i32 pid, const char *path) {
@@ -1142,6 +1152,14 @@ int ProcfsRegisterExe(i32 pid, const char *path) {
   tmp = g_selfexeinfo;
   g_selfexeinfo = newinfo;
   unassert(!VfsFreeInfo(tmp));
+  free(g_procfs_exe_guest);
+  g_procfs_exe_guest = NULL;
+  char *built = NULL;
+  if (VfsPathBuildFull(g_selfexeinfo, NULL, &built) != -1 && built) {
+    g_procfs_exe_guest = built;
+  } else if (path) {
+    g_procfs_exe_guest = strdup(path);
+  }
   return 0;
 }
 
@@ -1187,16 +1205,16 @@ static int ProcfsRootReaddir(struct VfsInfo *info, struct dirent *de) {
     strcpy(de->d_name, ".");
     ret = 0;
   } else if (dir->index >= PROCFS_FIRST_PID_INO) {
-    if (dir->index == PROCFS_FIRST_PID_INO) {
-      // In the limited version, there's only one PID visible here.
-      // For the complete implementation, we have to query the PID table.
-      de->d_ino = PROCFS_FIRST_PID_INO;
+    int32_t pids[64];
+    int npids = OrbiProcTableListPids(pids, 64);
+    size_t pid_idx = dir->index - PROCFS_FIRST_PID_INO;
+    if (pid_idx < (size_t)npids) {
+      de->d_ino = PROCFS_FIRST_PID_INO + (u64)pids[pid_idx] * 32ULL;
 #ifdef DT_DIR
       de->d_type = DT_DIR;
 #endif
-      sprintf(de->d_name, "%d", getpid());
+      sprintf(de->d_name, "%d", (int)pids[pid_idx]);
     } else {
-      // TODO(trungnt): PID-specific directories for other processes
       ret = enoent();
     }
   } else {
@@ -1269,7 +1287,16 @@ static ssize_t ProcfsPiddirExeReadlink(struct VfsInfo *info, char **buf) {
   ssize_t len;
   char *tmp;
   struct stat st;
+  struct ProcfsInfo *pinfo = (struct ProcfsInfo *)info->data;
   VFS_LOGF("ProcfsPiddirExeReadlink(%p (%s), %p)", info, info->name, buf);
+  if (pinfo && pinfo->pid > 0 && pinfo->pid != getpid()) {
+    char other_exe[256];
+    if (OrbiProcTableLookup(pinfo->pid, NULL, NULL, other_exe, NULL, NULL, NULL, NULL)) {
+      *buf = strdup(other_exe);
+      if (!*buf) return enomem();
+      return (ssize_t)strlen(*buf);
+    }
+  }
   if ((len = VfsPathBuildFull(g_selfexeinfo, NULL, buf)) == -1) {
     return -1;
   }
@@ -1378,6 +1405,13 @@ static void ProcfsQueryPidMetrics(i32 pid, i32 *out_pid, i32 *out_ppid,
            (g_selfexeinfo && g_selfexeinfo->name && g_selfexeinfo->name[0])
                ? g_selfexeinfo->name
                : "app");
+  int32_t shm_ppid = 0;
+  char shm_comm[32] = "";
+  bool has_shm = OrbiProcTableLookup(rpid, &shm_ppid, shm_comm, NULL, NULL, NULL, NULL, NULL);
+  if (has_shm && shm_comm[0]) {
+    snprintf(out_comm, 32, "%s", shm_comm);
+    if (shm_ppid > 0) *out_ppid = shm_ppid;
+  }
 
   if (rpid == getpid() && g_machine && g_machine->system) {
     struct System *s = g_machine->system;
@@ -1412,7 +1446,7 @@ static void ProcfsQueryPidMetrics(i32 pid, i32 *out_pid, i32 *out_ppid,
     *out_vss_kb = tai.ptinfo.pti_virtual_size / 1024ULL;
     *out_vss_peak_kb = *out_vss_kb;
     *out_threads = tai.ptinfo.pti_threadnum > 0 ? tai.ptinfo.pti_threadnum : 1;
-    if (tai.pbsd.pbi_comm[0]) {
+    if (!has_shm && tai.pbsd.pbi_comm[0]) {
       snprintf(out_comm, 32, "%s", tai.pbsd.pbi_comm);
     }
     return;
@@ -1624,7 +1658,25 @@ static int ProcfsPiddirTaskReaddir(struct VfsInfo *info, struct dirent *de) {
 
 static int ProcfsPiddirCmdlineRead(struct VfsInfo *info,
                                    struct ProcfsOpenFile *openfile) {
-  (void)info;
+  struct ProcfsInfo *pinfo = (struct ProcfsInfo *)info->data;
+  if (pinfo && pinfo->pid > 0 && pinfo->pid != getpid()) {
+    const char *ocmd = NULL;
+    size_t oclen = 0;
+    if (OrbiProcTableLookup(pinfo->pid, NULL, NULL, NULL, &ocmd, &oclen, NULL, NULL) && ocmd) {
+      size_t off = openfile->index;
+      if (off >= oclen) {
+        openfile->readbufstart = sizeof(openfile->readbuf) + 1;
+        openfile->readbufend = sizeof(openfile->readbuf) + 1;
+        return 0;
+      }
+      size_t chunk = MIN(oclen - off, sizeof(openfile->readbuf));
+      memcpy(openfile->readbuf, ocmd + off, chunk);
+      openfile->readbufstart = 0;
+      openfile->readbufend = chunk;
+      openfile->index = off + chunk;
+      return 0;
+    }
+  }
   if (g_procfs_cmdline && g_procfs_cmdline_len > 0) {
     size_t off = openfile->index;
     if (off >= g_procfs_cmdline_len) {
@@ -1656,7 +1708,25 @@ static int ProcfsPiddirCmdlineRead(struct VfsInfo *info,
 
 static int ProcfsPiddirEnvironRead(struct VfsInfo *info,
                                    struct ProcfsOpenFile *openfile) {
-  (void)info;
+  struct ProcfsInfo *pinfo = (struct ProcfsInfo *)info->data;
+  if (pinfo && pinfo->pid > 0 && pinfo->pid != getpid()) {
+    const char *oenv = NULL;
+    size_t oelen = 0;
+    if (OrbiProcTableLookup(pinfo->pid, NULL, NULL, NULL, NULL, NULL, &oenv, &oelen) && oenv) {
+      size_t off = openfile->index;
+      if (off >= oelen) {
+        openfile->readbufstart = sizeof(openfile->readbuf) + 1;
+        openfile->readbufend = sizeof(openfile->readbuf) + 1;
+        return 0;
+      }
+      size_t chunk = MIN(oelen - off, sizeof(openfile->readbuf));
+      memcpy(openfile->readbuf, oenv + off, chunk);
+      openfile->readbufstart = 0;
+      openfile->readbufend = chunk;
+      openfile->index = off + chunk;
+      return 0;
+    }
+  }
   size_t off = openfile->index;
   if (!g_procfs_environ || off >= g_procfs_environ_len) {
     openfile->readbufstart = sizeof(openfile->readbuf) + 1;

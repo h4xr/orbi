@@ -103,6 +103,22 @@ bool OrbiRrRandom(void *buf, size_t len);
 void OrbiRrRecordFutexTimeout(bool timed_out);
 int OrbiRrReplayFutexTimeout(void); /* -1 = run live, 0 = wait for wake (no ETIMEDOUT), 1 = return ETIMEDOUT */
 
+/* Shared Per-Container Process Metadata Table for Cross-PID /proc/<pid>/... */
+void OrbiProcShmInitPath(const char *shm_path);
+const char *OrbiProcShmGetPath(void);
+void OrbiProcTableUpdateSelf(const char *guest_exe,
+                             const char *cmdline, size_t cmdline_len,
+                             const char *envbuf, size_t env_len);
+void OrbiProcTableNoteExec(void);
+void OrbiProcTablePreRegisterChild(int32_t child_pid, const char *guest_exe,
+                                   const char *cmdline, size_t cmdline_len,
+                                   const char *envbuf, size_t env_len);
+bool OrbiProcTableLookup(int32_t pid, int32_t *out_ppid,
+                         char out_comm[32], char out_exe[256],
+                         const char **out_cmd, size_t *out_cmd_len,
+                         const char **out_env, size_t *out_env_len);
+int OrbiProcTableListPids(int32_t *out_pids, int max_pids);
+
 /* Deterministic RLE Thread-Turn Schedule Recording & Replay */
 uint32_t OrbiRrAllocTidSeq(void);
 void OrbiRrBindTidSeq(uint32_t seq);

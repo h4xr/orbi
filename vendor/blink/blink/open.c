@@ -330,7 +330,7 @@ int SysOpenat(struct Machine *m, i32 dirfildes, i64 pathaddr, i32 oflags,
 #endif
   if (fildes != -1) {
     if (fildes >= lim) {
-      close(fildes);
+      VfsClose(fildes);
       fildes = emfile();
     } else {
       LOCK(&m->system->fds.lock);

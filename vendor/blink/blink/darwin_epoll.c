@@ -224,8 +224,8 @@ i32 SysDarwinEpollCreate1(struct Machine *m, i32 flags) {
     close(kqfd);
     return -1;
   }
-  int hi_w = VfsFcntl(fds[1], F_DUPFD_CLOEXEC, 850);
-  if (hi_w >= 850) {
+  int hi_w = VfsFcntl(fds[1], F_DUPFD_CLOEXEC, 6000);
+  if (hi_w >= 6000) {
     VfsClose(fds[1]);
     fds[1] = hi_w;
   }
@@ -368,12 +368,17 @@ i32 SysDarwinEpollCtl(struct Machine *m, i32 epfd, i32 op, i32 fd, i64 eventaddr
     return einval();
   }
 
+  /* Hold fds.lock across VFS lookup + g_epoll_mu + kqueue programming so
+   * concurrent SysClose(fd) on another thread can never close/recycle host_fd
+   * mid-epoll_ctl (eliminates TOCTOU EBADF & recycled-host_fd kqueue aliasing). */
   LOCK(&m->system->fds.lock);
   struct Fd *tfd = GetFd(&m->system->fds, fd);
   bool target_exists = (tfd != NULL);
   i32 vsock_id = (tfd && tfd->orbi_kind == 4) ? tfd->orbi_vsock_id : -1;
-  UNLOCK(&m->system->fds.lock);
-  if (!target_exists) return ebadf();
+  if (!target_exists) {
+    UNLOCK(&m->system->fds.lock);
+    return ebadf();
+  }
 
   if (__builtin_expect(g_orbi_rr_enabled, 0) && OrbiRrIsReplay() && vsock_id >= 0) {
     int rc_vs = 0;
@@ -382,6 +387,7 @@ i32 SysDarwinEpollCtl(struct Machine *m, i32 epfd, i32 op, i32 fd, i64 eventaddr
     struct DarwinEpoll *ep = FindEpollLocked(epfd);
     if (!ep || !ep->entries) {
       pthread_mutex_unlock(&g_epoll_mu);
+      UNLOCK(&m->system->fds.lock);
       return ebadf();
     }
     struct DarwinEpollEntry *ent = &ep->entries[fd];
@@ -413,6 +419,7 @@ i32 SysDarwinEpollCtl(struct Machine *m, i32 epfd, i32 op, i32 fd, i64 eventaddr
       else memset(ent, 0, sizeof(*ent));
     }
     pthread_mutex_unlock(&g_epoll_mu);
+    UNLOCK(&m->system->fds.lock);
     if (wake_wfd >= 0) {
       uint8_t wb = 1;
       (void)VfsWrite(wake_wfd, &wb, 1);
@@ -422,14 +429,21 @@ i32 SysDarwinEpollCtl(struct Machine *m, i32 epfd, i32 op, i32 fd, i64 eventaddr
 
   uint64_t cur_gen = 0;
   int host_fd = VfsGetHostFdAndGen(fd, &cur_gen);
-  if (host_fd == -1) return ebadf();
-  if (host_fd == -2) return eperm();
+  if (host_fd == -1) {
+    UNLOCK(&m->system->fds.lock);
+    return ebadf();
+  }
+  if (host_fd == -2) {
+    UNLOCK(&m->system->fds.lock);
+    return eperm();
+  }
 
   int rc = 0;
   pthread_mutex_lock(&g_epoll_mu);
   struct DarwinEpoll *ep = FindEpollLocked(epfd);
   if (!ep || !ep->entries) {
     pthread_mutex_unlock(&g_epoll_mu);
+    UNLOCK(&m->system->fds.lock);
     return ebadf();
   }
 
@@ -460,6 +474,7 @@ i32 SysDarwinEpollCtl(struct Machine *m, i32 epfd, i32 op, i32 fd, i64 eventaddr
     }
   }
   pthread_mutex_unlock(&g_epoll_mu);
+  UNLOCK(&m->system->fds.lock);
   return rc;
 }
 
@@ -874,8 +889,8 @@ i32 SysDarwinEventfd2(struct Machine *m, u32 initval, i32 flags) {
 
   int fds[2];
   if (VfsPipe(fds) == -1) return -1;
-  int hi_ew = VfsFcntl(fds[1], F_DUPFD_CLOEXEC, 850);
-  if (hi_ew >= 850) {
+  int hi_ew = VfsFcntl(fds[1], F_DUPFD_CLOEXEC, 6000);
+  if (hi_ew >= 6000) {
     VfsClose(fds[1]);
     fds[1] = hi_ew;
   }
