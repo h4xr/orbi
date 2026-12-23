@@ -7551,35 +7551,13 @@ static int SysGetegid(struct Machine *m) {
 }
 
 static i32 SysGetgroups(struct Machine *m, i32 size, i64 addr) {
-  gid_t *group;
   u8 i32buf[4];
-  int i, ngroups;
-  long ngroups_max;
-  if (!size) {
-    return getgroups(0, 0);
-  } else {
-    // POSIX.1 recommends adding 1 to ngroups_max but the Linux manual
-    // says this can result in EINVAL. Apple M1 says NGROUPS_MAX is 16
-    // even though it usually returns 18 groups or more...
-#ifdef __APPLE__
-    ngroups_max = size;
-#else
-    ngroups_max = sysconf(_SC_NGROUPS_MAX);
-#endif
-    size = MIN(size, ngroups_max);
-    if (!IsValidMemory(m, addr, (size_t)size * 4, PROT_WRITE))
-      return -1;
-    if (!(group = (gid_t *)AddToFreeList(m, malloc(size * sizeof(gid_t))))) {
-      return -1;
-    }
-    if ((ngroups = getgroups(size, group)) != -1) {
-      for (i = 0; i < ngroups; ++i) {
-        Write32(i32buf, group[i]);
-        CopyToUserWrite(m, addr + (size_t)i * 4, i32buf, 4);
-      }
-    }
-    return ngroups;
-  }
+  if (size < 0) return einval();
+  if (!size) return 1;
+  if (!IsValidMemory(m, addr, 4, PROT_WRITE)) return -1;
+  Write32(i32buf, (u32)getegid());
+  if (CopyToUserWrite(m, addr, i32buf, 4) == -1) return -1;
+  return 1;
 }
 
 static i32 SysSetgroups(struct Machine *m, i32 size, i64 addr) {

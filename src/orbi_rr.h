@@ -113,6 +113,8 @@ void OrbiProcTableNoteExec(void);
 void OrbiProcTablePreRegisterChild(int32_t child_pid, const char *guest_exe,
                                    const char *cmdline, size_t cmdline_len,
                                    const char *envbuf, size_t env_len);
+void OrbiProcTableRecordTermSig(int32_t pid, int lsig);
+int OrbiProcTableConsumeTermSig(int32_t pid);
 bool OrbiProcTableLookup(int32_t pid, int32_t *out_ppid,
                          char out_comm[32], char out_exe[256],
                          const char **out_cmd, size_t *out_cmd_len,

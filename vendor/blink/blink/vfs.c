@@ -746,7 +746,7 @@ ssize_t VfsPathBuild(struct VfsInfo *info, struct VfsInfo *root, bool absolute,
 
 ////////////////////////////////////////////////////////////////////////////////
 
-#define VFS_FAST_FD_MAX 16384
+#define VFS_FAST_FD_MAX 65536
 static struct VfsFd *g_vfs_fast_fds[VFS_FAST_FD_MAX];
 static uint64_t g_vfs_fd_gen[VFS_FAST_FD_MAX];
 static uint64_t g_vfs_next_gen = 1;

@@ -1,3 +1,7 @@
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
+
 #include "orbi_sandbox.h"
 #include "machine.h"
 
@@ -9,6 +13,10 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 #include <unistd.h>
 
 #ifdef __APPLE__
@@ -136,9 +144,17 @@ static void AppendResolvedFileRule(char *dst, size_t cap, size_t *pos, const cha
 
 void OrbiInitLimitsFromEnv(void) {
   struct rlimit nofile_rl;
-  if (getrlimit(RLIMIT_NOFILE, &nofile_rl) == 0 && nofile_rl.rlim_cur < 8192) {
-    nofile_rl.rlim_cur = nofile_rl.rlim_max < 8192 ? nofile_rl.rlim_max : 8192;
-    (void)setrlimit(RLIMIT_NOFILE, &nofile_rl);
+  if (getrlimit(RLIMIT_NOFILE, &nofile_rl) == 0) {
+    int maxfiles = 61440;
+    size_t mlen = sizeof(maxfiles);
+    (void)sysctlbyname("kern.maxfilesperproc", &maxfiles, &mlen, NULL, 0);
+    rlim_t target = (maxfiles > 0 && (rlim_t)maxfiles < nofile_rl.rlim_max)
+                        ? (rlim_t)maxfiles
+                        : (nofile_rl.rlim_max < 61440 ? nofile_rl.rlim_max : 61440);
+    if (nofile_rl.rlim_cur < target) {
+      nofile_rl.rlim_cur = target;
+      (void)setrlimit(RLIMIT_NOFILE, &nofile_rl);
+    }
   }
   OrbiRrInit();
   const char *chaos_str = getenv("ORBI_CHAOS");
@@ -155,8 +171,9 @@ void OrbiInitLimitsFromEnv(void) {
   }
   const char *pod_str = getenv("ORBI_POD_SHM");
   if (pod_str && pod_str[0] && g_orbi_pod_shm_fd < 0) {
-    int pfd = open(pod_str, O_RDWR | O_CREAT, 0600);
+    int pfd = open(pod_str, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
     if (pfd >= 0) {
+      (void)fchmod(pfd, 0600);
       const size_t pod_bytes = 16ULL * 1024ULL * 1024ULL;
       (void)ftruncate(pfd, (off_t)pod_bytes);
       void *pm = mmap(ToHost(0x2d0000000LL), pod_bytes, PROT_READ | PROT_WRITE,

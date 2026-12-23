@@ -29,6 +29,30 @@ DAEMON_PY = os.path.join(ROOT, "src", "docker_sock_daemon.py")
 AOT_CACHE_DIR = os.path.join(ROOT, "aot-cache")
 IMAGES_DIR = os.path.join(ROOT, "images")
 CTRS_DIR = os.path.join(ROOT, "containers")
+IPC_DIR = os.path.join(ROOT, "run", "ipc")
+
+def ensure_private_ipc_dir() -> str:
+    os.makedirs(IPC_DIR, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(IPC_DIR, 0o700)
+    except OSError:
+        pass
+    return IPC_DIR
+
+def wipe_and_remove(path: str):
+    if not path or not os.path.exists(path):
+        return
+    try:
+        st = os.lstat(path)
+        if st.st_size > 0 and st.st_size <= 8 * 1024 * 1024:
+            with open(path, "r+b") as f:
+                f.write(b"\x00" * min(st.st_size, 65536))
+    except OSError:
+        pass
+    try:
+        os.remove(path)
+    except OSError:
+        pass
 
 libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
 
@@ -411,9 +435,11 @@ def build_env(os_kind="linux", port=None, mem_mb=None, allow_net=False,
     if weak_memory:
         env["ORBI_WEAK_MEMORY"] = "1"
     if time_warp or record_path or replay_path or weak_memory:
-        env["ORBI_WARP_SHM"] = f"/private/tmp/.orbi-warp-{os.getpid()}-{time.time_ns()}.shm"
+        ipc_d = ensure_private_ipc_dir()
+        env["ORBI_WARP_SHM"] = os.path.join(ipc_d, f"warp-{os.getpid()}-{time.time_ns()}.shm")
     if pod_shm:
-        pod_file = pod_shm if ("/" in pod_shm) else f"/tmp/orbi_pod_{pod_shm}.shm"
+        ipc_d = ensure_private_ipc_dir()
+        pod_file = os.path.abspath(pod_shm) if ("/" in pod_shm) else os.path.join(ipc_d, f"pod-{pod_shm}.shm")
         env["ORBI_POD_SHM"] = pod_file
     return env
 
@@ -687,7 +713,7 @@ def cmd_run(args):
         getattr(args, "pod_shm", None), getattr(args, "chaos_stats", False)
     )
 
-    env["ORBI_PROC_SHM"] = f"/private/tmp/.orbi-proc-{name}.shm"
+    env["ORBI_PROC_SHM"] = os.path.join(ensure_private_ipc_dir(), f"proc-{name}.shm")
 
     if args.detach:
         log_file = os.path.join(CTRS_DIR, f".{name}.log")
@@ -717,18 +743,12 @@ def cmd_run(args):
         if sec_proc:
             sec_proc.terminate()
         wshm = env.get("ORBI_WARP_SHM")
-        if wshm and os.path.exists(wshm):
-            try:
-                os.remove(wshm)
-            except OSError:
-                pass
+        if wshm:
+            wipe_and_remove(wshm)
+        pshm = env.get("ORBI_PROC_SHM")
+        if pshm:
+            wipe_and_remove(pshm)
         if args.rm:
-            pshm = env.get("ORBI_PROC_SHM")
-            if pshm and os.path.exists(pshm):
-                try:
-                    os.remove(pshm)
-                except OSError:
-                    pass
             for ext in (".json", ".log", ".pgids.json"):
                 p = os.path.join(CTRS_DIR, f".{name}{ext}")
                 if os.path.exists(p):
@@ -771,7 +791,7 @@ def cmd_exec(args):
         getattr(args, "replay", None), getattr(args, "weak_memory", False),
         None, getattr(args, "chaos_stats", False)
     )
-    env["ORBI_PROC_SHM"] = f"/private/tmp/.orbi-proc-{args.name}.shm"
+    env["ORBI_PROC_SHM"] = os.path.join(ensure_private_ipc_dir(), f"proc-{args.name}.shm")
     try:
         rc = run_supervised(args.name, [runtime, "-C", m["rootfs"]] + args.command, env)
     finally:
@@ -827,12 +847,7 @@ def cmd_rm(args):
     rfs = m["rootfs"] if m else rootfs_path(args.name)
     kill_all_for_container(args.name, rfs, m.get("pid") if m else None)
     shutil.rmtree(rfs, ignore_errors=True)
-    pshm = f"/private/tmp/.orbi-proc-{args.name}.shm"
-    if os.path.exists(pshm):
-        try:
-            os.remove(pshm)
-        except OSError:
-            pass
+    wipe_and_remove(os.path.join(IPC_DIR, f"proc-{args.name}.shm"))
     for ext in (".json", ".log", ".pgids.json"):
         p = os.path.join(CTRS_DIR, f".{args.name}{ext}")
         if os.path.exists(p):

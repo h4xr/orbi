@@ -138,7 +138,8 @@ enum {
   PROCFS_PIDDIR_MAPS_TYPE,
   PROCFS_PIDDIR_FDDIR_TYPE,
   PROCFS_PIDDIR_TASK_TYPE,
-  PROCFS_PIDDIR_LAST_TYPE = PROCFS_PIDDIR_TASK_TYPE
+  PROCFS_PIDDIR_LAST_TYPE = PROCFS_PIDDIR_TASK_TYPE,
+  PROCFS_PIDDIR_FDENTRY_TYPE
 };
 
 static int ProcfsRootReaddir(struct VfsInfo *, struct dirent *);
@@ -161,6 +162,8 @@ static int ProcfsPiddirStatmRead(struct VfsInfo *, struct ProcfsOpenFile *);
 static int ProcfsPiddirCmdlineRead(struct VfsInfo *, struct ProcfsOpenFile *);
 static int ProcfsPiddirEnvironRead(struct VfsInfo *, struct ProcfsOpenFile *);
 static int ProcfsPiddirMapsRead(struct VfsInfo *, struct ProcfsOpenFile *);
+static int ProcfsPiddirFddirReaddir(struct VfsInfo *, struct dirent *);
+static ssize_t ProcfsPiddirFdEntryReadlink(struct VfsInfo *, char **);
 static int ProcfsPiddirTaskReaddir(struct VfsInfo *, struct dirent *);
 
 static struct ProcfsInfo g_defaultinfos[] = {
@@ -232,9 +235,10 @@ static struct ProcfsInfo g_piddirinfos[] = {
         PROCFS_PIDDIR_TYPE] = {0, S_IFREG | 0444, 0, 0,
                                PROCFS_PIDDIR_MAPS_TYPE, 0, "maps",
                                .read = ProcfsPiddirMapsRead},
-    [PROCFS_PIDDIR_FDDIR_TYPE - PROCFS_PIDDIR_TYPE] = {0, S_IFDIR | 0555, 0, 0,
+    [PROCFS_PIDDIR_FDDIR_TYPE - PROCFS_PIDDIR_TYPE] = {0, S_IFDIR | 0500, 0, 0,
                                                        PROCFS_PIDDIR_FDDIR_TYPE,
-                                                       0, "fd"},
+                                                       0, "fd",
+                                                       .readdir = ProcfsPiddirFddirReaddir},
     [PROCFS_PIDDIR_TASK_TYPE - PROCFS_PIDDIR_TYPE] = {0, S_IFDIR | 0555, 0, 0,
                                                       PROCFS_PIDDIR_TASK_TYPE,
                                                       0, "task",
@@ -447,6 +451,30 @@ static int ProcfsFinddir(struct VfsInfo *parent, const char *raw_name,
         }
       }
       break;
+    case PROCFS_PIDDIR_FDDIR_TYPE: {
+      char endc = 0;
+      int gfd = -1;
+      if (sscanf(name, "%d%c", &gfd, &endc) == 1 && gfd >= 0 &&
+          g_machine && g_machine->system) {
+        bool exists = false;
+        LOCK(&g_machine->system->fds.lock);
+        exists = (GetFd(&g_machine->system->fds, gfd) != NULL);
+        UNLOCK(&g_machine->system->fds.lock);
+        if (exists) {
+          if (ProcfsCreateInfo(&procoutput) == -1) goto cleananddie;
+          procoutput->ino = procparent->ino + 1024ULL + (u64)gfd;
+          procoutput->mode = S_IFLNK | 0700;
+          procoutput->uid = procparent->uid;
+          procoutput->gid = procparent->gid;
+          procoutput->type = PROCFS_PIDDIR_FDENTRY_TYPE;
+          procoutput->pid = gfd;
+          snprintf(procoutput->name, sizeof(procoutput->name), "%d", gfd);
+          procoutput->time = GetTime();
+          procoutput->readlink = ProcfsPiddirFdEntryReadlink;
+        }
+      }
+      break;
+    }
   }
   if (procoutput == NULL) {
     enoent();
@@ -1604,6 +1632,78 @@ static int ProcfsPiddirStatRead(struct VfsInfo *info,
       (unsigned long long)(rss_kb / 4ULL));
   openfile->index = 1;
   return 0;
+}
+
+static ssize_t ProcfsPiddirFdEntryReadlink(struct VfsInfo *info, char **buf) {
+  struct ProcfsInfo *pinfo = (struct ProcfsInfo *)info->data;
+  int gfd = pinfo ? pinfo->pid : -1;
+  char *path = NULL;
+  if (gfd >= 0 && g_machine && g_machine->system) {
+    LOCK(&g_machine->system->fds.lock);
+    struct Fd *f = GetFd(&g_machine->system->fds, gfd);
+    if (f) {
+      if (f->path && f->path[0]) {
+        path = strdup(f->path);
+      } else {
+        char anon[64];
+        snprintf(anon, sizeof(anon), "anon_inode:[fd:%d]", gfd);
+        path = strdup(anon);
+      }
+    }
+    UNLOCK(&g_machine->system->fds.lock);
+  }
+  if (!path) return enoent();
+  *buf = path;
+  return (ssize_t)strlen(path);
+}
+
+static int ProcfsPiddirFddirReaddir(struct VfsInfo *info, struct dirent *de) {
+  struct ProcfsInfo *procinfo = (struct ProcfsInfo *)info->data;
+  struct ProcfsOpenDir *dir = procinfo->opendir;
+  int ret = 0;
+  LOCK(&dir->lock);
+  if (dir->index == 0) {
+    de->d_ino = info->parent ? info->parent->ino : 1;
+#ifdef DT_DIR
+    de->d_type = DT_DIR;
+#endif
+    strcpy(de->d_name, "..");
+  } else if (dir->index == 1) {
+    de->d_ino = info->ino;
+#ifdef DT_DIR
+    de->d_type = DT_DIR;
+#endif
+    strcpy(de->d_name, ".");
+  } else if (g_machine && g_machine->system) {
+    size_t target_idx = dir->index - 2;
+    size_t cur_idx = 0;
+    int found_fd = -1;
+    LOCK(&g_machine->system->fds.lock);
+    for (struct Dll *e = dll_first(g_machine->system->fds.list); e;
+         e = dll_next(g_machine->system->fds.list, e)) {
+      struct Fd *f = FD_CONTAINER(e);
+      if (cur_idx == target_idx) {
+        found_fd = f->fildes;
+        break;
+      }
+      ++cur_idx;
+    }
+    UNLOCK(&g_machine->system->fds.lock);
+    if (found_fd >= 0) {
+      de->d_ino = info->ino + 1024ULL + (u64)found_fd;
+#ifdef DT_LNK
+      de->d_type = DT_LNK;
+#endif
+      snprintf(de->d_name, sizeof(de->d_name), "%d", found_fd);
+    } else {
+      ret = enoent();
+    }
+  } else {
+    ret = enoent();
+  }
+  if (ret == 0) ++dir->index;
+  UNLOCK(&dir->lock);
+  return ret;
 }
 
 static int ProcfsPiddirTaskReaddir(struct VfsInfo *info, struct dirent *de) {

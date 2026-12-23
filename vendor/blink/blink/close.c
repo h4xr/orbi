@@ -68,16 +68,20 @@ static int FinishClose(struct Machine *m, int rc) {
 
 int SysClose(struct Machine *m, i32 fildes) {
   struct Fd *fd;
-  int rc;
   LOCK(&m->system->fds.lock);
   if ((fd = GetFd(&m->system->fds, fildes))) {
     dll_remove(&m->system->fds.list, &fd->elem);
-    rc = CloseFd(fd);
-    UNLOCK(&m->system->fds.lock);
-    return FinishClose(m, rc);
+#ifndef HAVE_EPOLL_PWAIT1
+    /* Evict from epoll while still holding fds.lock (non-blocking) so epoll_ctl
+       stays linearized with close, then perform host close() outside fds.lock
+       so blocking closes (e.g. SO_LINGER) never stall other threads! */
+    DarwinEpollNotifyClose(fd->fildes);
+#endif
   }
   UNLOCK(&m->system->fds.lock);
-  return -1;
+  if (!fd)
+    return -1;
+  return FinishClose(m, CloseFd(fd));
 }
 
 void SysCloseExec(struct System *s) {

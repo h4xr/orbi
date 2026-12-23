@@ -326,6 +326,74 @@ int main(int argc, char **argv) {
     print(f"  -> [arm64] Offline TCP+epoll client replay (peer destroyed): match={a_rec == a_rep1 == a_rep2} ({a_rec})")
     assert a_rec == a_rep1 == a_rep2
 
+    # Multi-process forked epoll server + concurrent client flood crash --record / --replay
+    mp_srv_py = os.path.join(td, "mp_srv.py")
+    open(mp_srv_py, "w").write(
+        "import ctypes, os, select, socket, threading, time\n"
+        "ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+        "ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+        "ls.setblocking(False); ls.bind(('127.0.0.1', 19451)); ls.listen(64)\n"
+        "open('/tmp/mp_ready', 'w').write('1')\n"
+        "ep = select.epoll(); ep.register(ls.fileno(), select.EPOLLIN)\n"
+        "conns = {}; cnt = [0]; lk = threading.Lock()\n"
+        "def worker():\n"
+        "  while True:\n"
+        "    for fd, _ in ep.poll(0.05):\n"
+        "      if fd == ls.fileno():\n"
+        "        while True:\n"
+        "          try:\n"
+        "            c, _ = ls.accept(); c.setblocking(False)\n"
+        "            with lk: conns[c.fileno()] = c\n"
+        "            ep.register(c.fileno(), select.EPOLLIN | select.EPOLLONESHOT)\n"
+        "          except BlockingIOError: break\n"
+        "      else:\n"
+        "        with lk: cobj = conns.pop(fd, None)\n"
+        "        if cobj is None: continue\n"
+        "        try: cobj.recv(64)\n"
+        "        except OSError: pass\n"
+        "        cobj.close()\n"
+        "        with lk:\n"
+        "          cnt[0] += 1\n"
+        "          if cnt[0] >= 12:\n"
+        "            print(f'CRASH_AT={cnt[0]}_RT={int(time.time())>0}', flush=True)\n"
+        "            ctypes.CDLL(None).abort()\n"
+        "ts = [threading.Thread(target=worker, daemon=True) for _ in range(4)]\n"
+        "[t.start() for t in ts]\n"
+        "for _ in range(60): time.sleep(0.2)\n"
+    )
+    mp_cli_py = os.path.join(td, "mp_cli.py")
+    open(mp_cli_py, "w").write(
+        "import socket, time\n"
+        "ok = 0; dl = time.monotonic() + 10\n"
+        "while ok < 20 and time.monotonic() < dl:\n"
+        "  try:\n"
+        "    s = socket.create_connection(('127.0.0.1', 19451), timeout=1)\n"
+        "    s.sendall(b'hello'); s.close(); ok += 1\n"
+        "  except OSError: time.sleep(0.01)\n"
+    )
+    mp_sh = (
+        "rm -f /tmp/mp_ready; python3 /t/mp_srv.py > /tmp/mp_srv.log 2>&1 & SP=$!; "
+        "for _ in $(seq 1 50); do [ -f /tmp/mp_ready ] && break; sleep 0.1; done; "
+        "python3 /t/mp_cli.py & FP=$!; "
+        "wait $SP; RC=$?; kill $FP 2>/dev/null; cat /tmp/mp_srv.log; echo MP_RC=$RC"
+    )
+    mp_trc = os.path.join(td, "mp_crash.trc")
+    mp_rec = subprocess.check_output(
+        [ORBI, "run", "--rm", "--chaos", "--record", mp_trc, "-v", f"{td}:/t:ro", "py312-grpc-amd64", "/bin/sh", "-c", mp_sh],
+        text=True
+    ).strip()
+    mp_rep1 = subprocess.check_output(
+        [ORBI, "run", "--rm", "--replay", mp_trc, "-v", f"{td}:/t:ro", "py312-grpc-amd64", "/bin/sh", "-c", mp_sh],
+        text=True
+    ).strip()
+    mp_rep2 = subprocess.check_output(
+        [ORBI, "run", "--rm", "--replay", mp_trc, "-v", f"{td}:/t:ro", "py312-grpc-amd64", "/bin/sh", "-c", mp_sh],
+        text=True
+    ).strip()
+    print(f"  -> [amd64] Multi-process epoll server+client crash replay: rec='{mp_rec.splitlines()[-1]}' rep1='{mp_rep1.splitlines()[-1]}' rep2='{mp_rep2.splitlines()[-1]}'")
+    assert "MP_RC=134" in mp_rec and "MP_RC=134" in mp_rep1 and "MP_RC=134" in mp_rep2
+    assert "_RT=True" in mp_rep1 and "_RT=True" in mp_rep2
+
 
 def test_3_trisilicon_cuda_mpsgraph(td: str):
     section("3. TRI-SILICON UNIFIED AI FABRIC: Drop-In Linux `libcuda.so.1` -> MPSGraph/Metal")

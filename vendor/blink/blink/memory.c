@@ -298,7 +298,7 @@ static u8 *LookupAddress2Impl(struct Machine *m, i64 virt, u64 mask, u64 need, b
     OrbiWeakFlushIfPending();
   }
   if (LIKELY(!m->insyscall && !m->metal && m->mode.omode == XED_MODE_LONG &&
-             !atomic_load_explicit(&m->invalidated, memory_order_relaxed))) {
+             !atomic_load_explicit(&m->invalidated, memory_order_acquire))) {
     i64 vpage = virt & -4096;
     struct MachineTlb *te = &m->tlb[OrbiTlbIndex((u64)vpage)];
     if (LIKELY(te->gen == m->tlb_gen && te->page == vpage && te->host != NULL)) {
@@ -496,7 +496,7 @@ static u8 *ReserveAddressImpl(struct Machine *m, i64 v, size_t n, bool writable,
   m->reserving = true;
   /* Ultra-fast inline L1 TLB hit path for 64-bit user-mode non-overlapping accesses */
   if (LIKELY(!m->insyscall && !m->metal && Cpl(m) == 3 && ((v & 4095) + n <= 4096) &&
-             !atomic_load_explicit(&m->invalidated, memory_order_relaxed))) {
+             !atomic_load_explicit(&m->invalidated, memory_order_acquire))) {
     i64 vpage = v & -4096;
     struct MachineTlb *te = &m->tlb[OrbiTlbIndex((u64)vpage)];
     if (LIKELY(te->gen == m->tlb_gen && te->page == vpage && te->host != NULL)) {
@@ -615,7 +615,7 @@ static u8 *AccessRam2(struct Machine *m, i64 v, size_t n, void *p[2], u8 *tmp,
 u8 *AccessRam(struct Machine *m, i64 v, size_t n, void *p[2], u8 *tmp, bool d) {
   if (LIKELY(!g_orbi_weak_memory && !m->insyscall && !m->metal &&
              m->mode.omode == XED_MODE_LONG && ((v & 4095) + n <= 4096) &&
-             !atomic_load_explicit(&m->invalidated, memory_order_relaxed))) {
+             !atomic_load_explicit(&m->invalidated, memory_order_acquire))) {
     i64 vpage = v & -4096;
     struct MachineTlb *te = &m->tlb[OrbiTlbIndex((u64)vpage)];
     if (LIKELY(te->gen == m->tlb_gen && te->page == vpage && te->host != NULL)) {

@@ -209,12 +209,12 @@ static void ProgramLimit(struct System *s, int hresource, int gresource) {
     // files open. telling the guest the truth matters, since programs do
     // things like close() every fd below the limit on startup.
     if (hresource == RLIMIT_NOFILE) {
-      /* Keep guest RLIMIT_NOFILE <= 4096 while host has 8192 so Orbi internal
-         descriptors (>=6000) never collide with guest FD space! */
-      if (rlim.rlim_cur > 4096)
-        rlim.rlim_cur = 4096;
-      if (rlim.rlim_max > 4096)
-        rlim.rlim_max = 4096;
+      /* Give guest up to 57,344 FDs (host has 61,440 via kern.maxfilesperproc)
+         while keeping Orbi internal descriptors (>=58000) disjoint! */
+      if (rlim.rlim_cur > 57344)
+        rlim.rlim_cur = 57344;
+      if (rlim.rlim_max > 57344)
+        rlim.rlim_max = 57344;
     }
 #endif
     XlatRlimitToLinux(s->rlim + gresource, &rlim);
