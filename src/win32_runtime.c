@@ -43,9 +43,7 @@ extern void (*g_int80_hook)(struct Machine *m, int trapno);
 void TerminateSignal(struct Machine *m, int sig, int code) {
   (void)m; (void)code;
   int syssig = (sig > 0 && sig < 32) ? sig : SIGABRT;
-  signal(syssig, SIG_DFL);
-  raise(syssig);
-  _exit(128 + syssig);
+  _Exit(128 + syssig);
 }
 
 #define W32_STUB_BASE   0x70000000U

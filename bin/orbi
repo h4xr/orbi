@@ -656,9 +656,10 @@ def cmd_run(args):
     runtime = select_runtime(m["os"], arch, m["rootfs"], args.command)
     aot_dylib = lookup_aot_dylib(m["rootfs"], args.command, getattr(args, "no_aot", False), m.get("volumes")) if runtime == BIN_LINUX else None
 
-    # Auto-inject drop-in guest CUDA driver (`libcuda.so.1`) when `--gpu` is enabled!
+    # Auto-inject architecture-matched guest CUDA driver (`libcuda.so.1`) when `--gpu` is enabled!
     vols_list = list(m.get("volumes") or [])
-    cuda_so = os.path.join(ROOT, "build", "libcuda.so.1")
+    cuda_so_name = "libcuda-amd64.so.1" if arch in ("amd64", "x86_64") else "libcuda.so.1"
+    cuda_so = os.path.join(ROOT, "build", cuda_so_name)
     if getattr(args, "gpu", False) and m["os"] == "linux" and os.path.isfile(cuda_so):
         vols_list.append(f"{cuda_so}:/usr/lib/libcuda.so.1:ro")
     vols_str = prepare_volumes(m["rootfs"], vols_list)

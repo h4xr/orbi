@@ -323,8 +323,10 @@ int SysIoctl(struct Machine *m, int fildes, u64 request, i64 addr) {
   int (*tcsetattr_impl)(int, int, const struct termios *);
   int (*tcgetwinsize_impl)(int, struct winsize *);
   int (*tcsetwinsize_impl)(int, const struct winsize *);
+  u8 orbi_kind = 0;
   LOCK(&m->system->fds.lock);
   if ((fd = GetFd(&m->system->fds, fildes))) {
+    orbi_kind = fd->orbi_kind;
     unassert(fd->cb);
     unassert(tcgetattr_impl = fd->cb->tcgetattr);
     unassert(tcsetattr_impl = fd->cb->tcsetattr);
@@ -339,6 +341,12 @@ int SysIoctl(struct Machine *m, int fildes, u64 request, i64 addr) {
   UNLOCK(&m->system->fds.lock);
   if (!fd)
     return -1;
+  if (orbi_kind == 1) {
+    return OrbiForkiverseAmd64(m, request, addr);
+  }
+  if (orbi_kind == 2) {
+    return OrbiMetalIoctlAmd64(m, request, addr);
+  }
   switch (request) {
     case TIOCGWINSZ_LINUX:
       return IoctlTiocgwinsz(m, fildes, addr, tcgetwinsize_impl);

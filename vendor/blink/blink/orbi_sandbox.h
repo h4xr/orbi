@@ -13,6 +13,11 @@ extern uint64_t g_orbi_mem_limit_bytes;
 extern long g_orbi_mem_limit_pages;
 extern atomic_long g_orbi_rss_hwm_pages;
 extern bool g_orbi_chaos;
+extern bool g_orbi_gpu_enabled;
+extern int g_orbi_pod_shm_fd;
+extern void *g_orbi_pod_shm_ptr;
+extern atomic_int g_orbi_fv_quiesce;
+int64_t OrbiMapHostShared(struct System *s, int64_t virt, void *host_base, uint64_t size);
 
 void OrbiInitLimitsFromEnv(void);
 void OrbiEnterSandboxIfConfigured(const char *rootfs_prefix);

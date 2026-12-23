@@ -594,6 +594,298 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
   return pid;
 }
 
+static void *OnSpawn(void *arg);
+
+#define ORBI_IOC_FORKIVERSE_U64    0x4F5201ULL
+#define ORBI_IOC_FORKIVERSE_EX_U64 0x4F5202ULL
+
+struct OrbiFvReqAmd64 {
+  u32 num_branches;
+  i32 winning_branch;
+  u64 out_branch_id;
+  u64 out_elapsed_ns;
+};
+
+static int OrbiForkBranchUniverse(struct Machine *m, int num_extra) {
+  int pid;
+  if (IsMakingPath(m)) AbandonPath(m);
+  if (m->threaded) {
+    LOCK(&m->system->exec_lock);
+    LOCK(&m->system->sig_lock);
+    LOCK(&m->system->mmap_lock);
+    LOCK(&m->system->pagelocks_lock);
+    LOCK(&m->system->fds.lock);
+    LOCK(&m->system->machines_lock);
+#ifndef HAVE_PTHREAD_PROCESS_SHARED
+    LOCK(&g_bus->futexes.lock);
+#endif
+#ifdef HAVE_JIT
+    LOCK(&m->system->jit.lock);
+    LockJitGlobals();
+#endif
+    LockHostPages();
+    LockRdrand();
+    LockPte32();
+  }
+  pid = fork();
+  if (m->threaded) {
+    UnlockPte32();
+    UnlockRdrand();
+    UnlockHostPages();
+#ifdef HAVE_JIT
+    UnlockJitGlobals();
+    UNLOCK(&m->system->jit.lock);
+#endif
+#ifndef HAVE_PTHREAD_PROCESS_SHARED
+    UNLOCK(&g_bus->futexes.lock);
+#endif
+    UNLOCK(&m->system->machines_lock);
+    UNLOCK(&m->system->fds.lock);
+    UNLOCK(&m->system->pagelocks_lock);
+    UNLOCK(&m->system->mmap_lock);
+    UNLOCK(&m->system->sig_lock);
+    UNLOCK(&m->system->exec_lock);
+  }
+  if (pid == 0) {
+    int newpid = getpid();
+    atomic_store_explicit(&g_orbi_fv_quiesce, 0, memory_order_relaxed);
+#ifndef HAVE_PTHREAD_PROCESS_SHARED
+    InitBus();
+#endif
+    m->system->pid = newpid;
+    if (!num_extra) m->tid = newpid;
+    m->system->isfork = true;
+    {
+      long init_rss = atomic_load_explicit(&m->system->rss, memory_order_relaxed);
+      atomic_store_explicit(&g_orbi_rss_hwm_pages, init_rss, memory_order_relaxed);
+      if (g_bus && newpid > 0) {
+        struct ChildRssSlot *slot = &g_bus->child_rss[newpid & (kChildRssSlots - 1)];
+        atomic_store_explicit(&slot->pid, newpid, memory_order_relaxed);
+        atomic_store_explicit(&slot->termsig, 0, memory_order_relaxed);
+        atomic_store_explicit(&slot->hwm_pages, init_rss, memory_order_release);
+      }
+    }
+#ifdef HAVE_JIT
+    FixJitWriteProtection();
+#endif
+#ifdef HAVE_THREADS
+    if (num_extra > 0) {
+      struct Dll *e;
+      LOCK(&m->system->machines_lock);
+      for (e = dll_first(m->system->machines); e; e = dll_next(m->system->machines, e)) {
+        struct Machine *om = MACHINE_CONTAINER(e);
+        if (om == m) continue;
+        if (om->insyscall && !om->orbi_syscall_done) {
+          Put64(om->ax, 0);
+        }
+        om->insyscall = false;
+        om->orbi_syscall_done = false;
+        om->sysdepth = 0;
+        om->sigdepth = 0;
+        om->canhalt = false;
+        om->nofault = false;
+        om->reserving = false;
+        om->pagelocks.i = 0;
+        om->freelist.n = 0;
+        if (IsMakingPath(om)) AbandonPath(om);
+        atomic_store_explicit(&om->orbi_fv_paused, false, memory_order_relaxed);
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&om->thread, &attr, OnSpawn, om) == 0) {
+          om->hasthread = true;
+        }
+        pthread_attr_destroy(&attr);
+      }
+      UNLOCK(&m->system->machines_lock);
+    }
+#endif
+    atomic_store_explicit(&m->invalidated, true, memory_order_relaxed);
+  }
+  return pid;
+}
+
+int OrbiForkiverseAmd64(struct Machine *m, u64 request, i64 addr) {
+  if (request != ORBI_IOC_FORKIVERSE_U64 && request != ORBI_IOC_FORKIVERSE_EX_U64) {
+    return einval();
+  }
+  struct OrbiFvReqAmd64 freq;
+  if (CopyFromUserRead(m, &freq, addr, sizeof(freq)) == -1) return -1;
+  u32 nb = freq.num_branches;
+  if (nb == 0 || nb > 128) return einval();
+
+  u64 t_start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+  int num_extra = 0;
+#ifdef HAVE_THREADS
+  if (m->threaded) {
+    atomic_store_explicit(&g_orbi_fv_quiesce, 1, memory_order_release);
+    LOCK(&m->system->machines_lock);
+    for (struct Dll *e = dll_first(m->system->machines); e;
+         e = dll_next(m->system->machines, e)) {
+      struct Machine *om = MACHINE_CONTAINER(e);
+      if (om != m) {
+        num_extra++;
+        atomic_store_explicit(&om->attention, true, memory_order_release);
+      }
+    }
+    UNLOCK(&m->system->machines_lock);
+    for (int w = 0; w < 500 && num_extra > 0; ++w) {
+      bool all_quiet = true;
+      LOCK(&m->system->machines_lock);
+      for (struct Dll *e = dll_first(m->system->machines); e;
+           e = dll_next(m->system->machines, e)) {
+        struct Machine *om = MACHINE_CONTAINER(e);
+        if (om != m && !om->insyscall &&
+            !atomic_load_explicit(&om->orbi_fv_paused, memory_order_acquire)) {
+          all_quiet = false;
+          break;
+        }
+      }
+      UNLOCK(&m->system->machines_lock);
+      if (all_quiet) break;
+      usleep(10);
+    }
+  }
+#endif
+
+  const u32 kMaxInflight = 64;
+  pid_t pids[128] = {0};
+  i32 exit_codes[128];
+  for (int i = 0; i < 128; ++i) exit_codes[i] = -1;
+  u32 next_b = 0, inflight = 0;
+  int winner = -1;
+
+  while (next_b < nb || inflight > 0) {
+    while (next_b < nb && inflight < kMaxInflight) {
+      int pid = OrbiForkBranchUniverse(m, num_extra);
+      if (pid == 0) {
+        /* Inside hardware-CoW x86-64 speculative branch universe! */
+        freq.out_branch_id = (u64)next_b;
+        freq.winning_branch = -1;
+        CopyToUserWrite(m, addr, &freq, sizeof(freq));
+        return 0;
+      }
+      if (pid > 0) {
+        pids[next_b] = pid;
+        inflight++;
+      }
+      next_b++;
+    }
+    if (inflight > 0) {
+      int st = 0;
+      pid_t done = waitpid(-1, &st, 0);
+      if (done > 0) {
+        for (u32 k = 0; k < next_b; ++k) {
+          if (pids[k] == done) {
+            pids[k] = 0;
+            inflight--;
+            int tsig = 0;
+            if (g_bus && done > 0) {
+              struct ChildRssSlot *cslot = &g_bus->child_rss[done & (kChildRssSlots - 1)];
+              if (atomic_load_explicit(&cslot->pid, memory_order_acquire) == done) {
+                tsig = (int)atomic_exchange_explicit(&cslot->termsig, 0, memory_order_relaxed);
+              }
+            }
+            if (tsig > 0) {
+              exit_codes[k] = 128 + tsig;
+            } else if (WIFEXITED(st)) {
+              exit_codes[k] = WEXITSTATUS(st);
+              if (exit_codes[k] == 0 && (winner < 0 || (int)k < winner)) winner = (int)k;
+            } else if (WIFSIGNALED(st)) {
+              exit_codes[k] = 128 + WTERMSIG(st);
+            }
+            break;
+          }
+        }
+      } else if (errno != EINTR) {
+        break;
+      }
+    }
+  }
+
+  if (num_extra > 0) {
+    atomic_store_explicit(&g_orbi_fv_quiesce, 0, memory_order_release);
+    usleep(300);
+  }
+  freq.winning_branch = winner;
+  freq.out_branch_id = UINT64_MAX;
+  freq.out_elapsed_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t_start;
+  if (CopyToUserWrite(m, addr, &freq, sizeof(freq)) == -1) return -1;
+  if (request == ORBI_IOC_FORKIVERSE_EX_U64) {
+    if (CopyToUserWrite(m, addr + (i64)sizeof(freq), exit_codes, sizeof(exit_codes)) == -1) return -1;
+  }
+  return 0;
+}
+
+#include "../../../src/orbi_metal_bridge.h"
+__attribute__((weak)) int OrbiMetalGetInfo(struct OrbiMetalInfo *out_info);
+__attribute__((weak)) int OrbiMetalExecuteSlab(
+    void *slab_base, size_t slab_size, size_t off_a, size_t len_a, size_t off_b,
+    size_t len_b, size_t off_c, size_t len_c, uint32_t op, uint32_t M,
+    uint32_t N, uint32_t K, float alpha, const char *msl_src,
+    const char *entry_name, uint64_t *out_gpu_ns, uint32_t *out_zero_copy);
+
+int OrbiMetalIoctlAmd64(struct Machine *m, u64 request, i64 addr) {
+  if (!g_orbi_gpu_enabled || !OrbiMetalGetInfo || !OrbiMetalExecuteSlab) return eacces();
+  if (request == ORBI_METAL_IOC_INFO) {
+    struct OrbiMetalInfo info;
+    if (OrbiMetalGetInfo(&info) != 0) { errno = EIO; return -1; }
+    return CopyToUserWrite(m, addr, &info, sizeof(info));
+  }
+  if (request == ORBI_METAL_IOC_DISPATCH) {
+    struct OrbiMetalDispatchReq req;
+    if (CopyFromUserRead(m, &req, addr, sizeof(req)) == -1) return -1;
+    size_t len_a = 0, len_b = 0, len_c = 0;
+    if (req.op == ORBI_METAL_OP_SGEMM_FP32 || req.op == ORBI_METAL_OP_TRISILICON_GEMM) {
+      len_a = (size_t)req.M * req.K * sizeof(float);
+      len_b = (size_t)req.K * req.N * sizeof(float);
+      len_c = (size_t)req.M * req.N * sizeof(float);
+    } else {
+      len_a = (size_t)req.M * sizeof(float);
+      len_b = (size_t)req.M * sizeof(float);
+      len_c = (size_t)req.M * sizeof(float);
+    }
+    size_t off_a = 0;
+    size_t off_b = (off_a + len_a + 16383ULL) & ~16383ULL;
+    size_t off_c = (off_b + len_b + 16383ULL) & ~16383ULL;
+    size_t slab_sz = (off_c + len_c + 16383ULL) & ~16383ULL;
+    if (slab_sz == 0) return einval();
+    uint8_t *slab = (uint8_t *)mmap(NULL, slab_sz, PROT_READ | PROT_WRITE,
+                                    MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (slab == MAP_FAILED) return enomem();
+    if (len_a && req.va_a && CopyFromUserRead(m, slab + off_a, (i64)req.va_a, len_a) == -1) {
+      munmap(slab, slab_sz);
+      return -1;
+    }
+    if (len_b && req.va_b && CopyFromUserRead(m, slab + off_b, (i64)req.va_b, len_b) == -1) {
+      munmap(slab, slab_sz);
+      return -1;
+    }
+    char msl_buf[8192] = {0}, entry_buf[128] = {0};
+    if (req.op == ORBI_METAL_OP_CUSTOM_MSL && req.va_msl_src && req.va_entry_name) {
+      const char *ms = LoadStr(m, (i64)req.va_msl_src);
+      const char *es = LoadStr(m, (i64)req.va_entry_name);
+      if (ms) snprintf(msl_buf, sizeof(msl_buf), "%s", ms);
+      if (es) snprintf(entry_buf, sizeof(entry_buf), "%s", es);
+    }
+    req.out_status = OrbiMetalExecuteSlab(
+        slab, slab_sz, off_a, len_a, off_b, len_b, off_c, len_c,
+        req.op, req.M, req.N, req.K, req.alpha,
+        msl_buf[0] ? msl_buf : NULL, entry_buf[0] ? entry_buf : NULL,
+        &req.out_gpu_ns, &req.out_zero_copy);
+    int rc = 0;
+    if (req.out_status == 0 && len_c && req.va_c) {
+      rc = CopyToUserWrite(m, (i64)req.va_c, slab + off_c, len_c);
+    }
+    munmap(slab, slab_sz);
+    if (rc == -1) return -1;
+    if (CopyToUserWrite(m, addr, &req, sizeof(req)) == -1) return -1;
+    if (req.out_status != 0) { errno = EIO; return -1; }
+    return 0;
+  }
+  return einval();
+}
+
 static int SysFork(struct Machine *m) {
   return Fork(m, 0, 0, 0);
 }
@@ -897,7 +1189,8 @@ static int SysFutexWait(struct Machine *m,  //
   atomic_store_explicit(&m->waiting_futex, f, memory_order_release);
   UNLOCK(&g_bus->futexes.lock);
 
-  if (__builtin_expect(g_orbi_warp_enabled, 0)) {
+  bool track_blk = __builtin_expect(g_orbi_warp_enabled || g_orbi_sched_rr_enabled, 0);
+  if (track_blk) {
     OrbiRrEnterBlocking(warp_target_virt);
   }
   for (;;) {
@@ -962,7 +1255,7 @@ static int SysFutexWait(struct Machine *m,  //
       break;
     }
   }
-  if (__builtin_expect(g_orbi_warp_enabled, 0)) {
+  if (track_blk) {
     OrbiRrLeaveBlocking();
   }
   if (__builtin_expect(g_orbi_weak_memory, 0)) OrbiWeakFlushIfPending();
@@ -1734,6 +2027,23 @@ Finished:
 static i64 SysMmap(struct Machine *m, i64 virt, u64 size, int prot, int flags,
                    int fildes, i64 offset) {
   i64 res;
+  if (fildes >= 0 && g_orbi_pod_shm_ptr && !(flags & MAP_ANONYMOUS_LINUX)) {
+    u8 okind = 0;
+    LOCK(&m->system->fds.lock);
+    struct Fd *pfd = GetFd(&m->system->fds, fildes);
+    if (pfd) okind = pfd->orbi_kind;
+    UNLOCK(&m->system->fds.lock);
+    if (okind == 3) {
+      if (offset < 0 || (u64)offset + size > 16ULL * 1024ULL * 1024ULL) return einval();
+      LOCK(&m->system->mmap_lock);
+      if (!virt) {
+        virt = ToGuest((u8 *)g_orbi_pod_shm_ptr + offset);
+      }
+      res = OrbiMapHostShared(m->system, virt, (u8 *)g_orbi_pod_shm_ptr + offset, size);
+      UNLOCK(&m->system->mmap_lock);
+      return res;
+    }
+  }
   BEGIN_NO_PAGE_FAULTS;
   LOCK(&m->system->mmap_lock);
   res = SysMmapImpl(m, virt, size, prot, flags, fildes, offset);
@@ -6875,6 +7185,7 @@ void OpSyscall(P) {
   // adding locking logic to the tranlation lookaside buffer, we need to
   // ensure any memory references the system call performs will tlb miss
   m->insyscall = true;
+  m->orbi_syscall_done = false;
   if (!m->sysdepth++) {
     u64 snr = Get64(m->ax) & 0xfff;
     /* Only invalidate the 16 MB user-space TLB on VM-mutating syscalls (mmap/mprotect/munmap/brk/mremap/madvise/shmat/clone/fork/vfork)! */
@@ -6897,7 +7208,7 @@ void OpSyscall(P) {
   r8 = Get64(m->r8);
   r9 = Get64(m->r9);
   bool blk_io_sys = false;
-  if (__builtin_expect(g_orbi_warp_enabled, 0)) {
+  if (__builtin_expect(g_orbi_warp_enabled || g_orbi_sched_rr_enabled, 0)) {
     u64 nrx = ax & 0xfff;
     if (nrx == 0x000 /* read */ || nrx == 0x013 /* readv */ ||
         nrx == 0x02a /* connect */ || nrx == 0x02b /* accept */ ||
@@ -7172,9 +7483,13 @@ void OpSyscall(P) {
   if (!m->interrupted) {
     Put64(m->ax, ax != -1 ? ax : -(XlatErrno(errno) & 0xfff));
   }
+  m->orbi_syscall_done = true;
   unassert(--m->sysdepth >= 0);
   CollectPageLocks(m);
   unassert(!m->pagelocks.i || m->sysdepth);
   CollectGarbage(m, mark);
+  while (__builtin_expect(atomic_load_explicit(&g_orbi_fv_quiesce, memory_order_acquire), 0)) {
+    usleep(20);
+  }
   m->insyscall = false;
 }

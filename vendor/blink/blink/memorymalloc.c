@@ -883,6 +883,30 @@ static int DetermineHostProtection(int prot) {
 
 static bool IsAnyAccessible(struct System *, i64, i64);
 
+int64_t OrbiMapHostShared(struct System *s, int64_t virt, void *host_base, uint64_t size) {
+  u8 *mi;
+  u8 *hp = (u8 *)host_base;
+  i64 pt, ti, level, cur = virt, end = virt + (i64)ROUNDUP(size, 4096);
+  for (; cur < end; cur += 4096, hp += 4096) {
+    for (pt = s->cr3, level = 39; level >= 12; level -= 9) {
+      ti = (cur >> level) & 511;
+      mi = GetPageAddress(s, pt, level == 39) + ti * 8;
+      if (level > 12) {
+        pt = LoadPte(mi);
+        if (!(pt & PAGE_V)) {
+          if ((pt = AllocatePageTable(s)) == -1) return -1;
+          StorePte(mi, pt);
+        }
+      } else {
+        u64 entry = TrackHostPage(hp) | PAGE_HOST | PAGE_U | PAGE_RW | PAGE_XD | PAGE_V;
+        StorePte(mi, entry);
+      }
+    }
+  }
+  InvalidateSystem(s, true, false);
+  return virt;
+}
+
 i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
                    i64 offset, bool shared, bool fixedmap) {
   u8 *mi;

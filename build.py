@@ -192,10 +192,20 @@ def main():
         os.remove(lib_archive)
     subprocess.run(["/usr/bin/ar", "rcs", lib_archive] + lib_objs, check=True)
 
+    metal_src = os.path.join(ROOT, "src", "orbi_metal_bridge.m")
+    metal_obj = os.path.join(OBJ_DIR, "orbi_metal_bridge.o")
+    r_m = subprocess.run([
+        "/usr/bin/clang", "-arch", "arm64", "-O3", "-fobjc-arc",
+        "-c", metal_src, "-o", metal_obj
+    ], capture_output=True, text=True)
+    if r_m.returncode != 0:
+        raise RuntimeError(f"Failed compiling orbi_metal_bridge.m:\n{r_m.stderr}")
+
+    MTL_FRAMEWORKS = ["-framework", "Metal", "-framework", "MetalPerformanceShaders", "-framework", "Foundation"]
     linux_bin = os.path.join(BIN_DIR, "orbi-linux-x86_64")
     subprocess.run([
         "/usr/bin/clang", "-arch", "arm64", "-pthread", "-pie",
-        main_obj, lib_archive, "-lz", "-lm", "-o", linux_bin
+        main_obj, metal_obj, lib_archive, "-lz", "-lm", *MTL_FRAMEWORKS, "-o", linux_bin
     ], check=True)
 
     win_src = os.path.join(ROOT, "src", "win64_runtime.c")
@@ -210,22 +220,13 @@ def main():
         win_bin = os.path.join(BIN_DIR, "orbi-win64")
         subprocess.run([
             "/usr/bin/clang", "-arch", "arm64", "-pthread",
-            win_obj, lib_archive, "-lz", "-lm", "-o", win_bin
+            win_obj, metal_obj, lib_archive, "-lz", "-lm", *MTL_FRAMEWORKS, "-o", win_bin
         ], check=True)
         print(f"[build] Linked {win_bin}")
 
     hvf_src = os.path.join(ROOT, "src", "hvf_arm64_runtime.c")
-    metal_src = os.path.join(ROOT, "src", "orbi_metal_bridge.m")
     hvf_ent = os.path.join(ROOT, "src", "hvf.entitlements")
     if os.path.exists(hvf_src):
-        metal_obj = os.path.join(OBJ_DIR, "orbi_metal_bridge.o")
-        r_m = subprocess.run([
-            "/usr/bin/clang", "-arch", "arm64", "-O3", "-fobjc-arc",
-            "-c", metal_src, "-o", metal_obj
-        ], capture_output=True, text=True)
-        if r_m.returncode != 0:
-            raise RuntimeError(f"Failed compiling orbi_metal_bridge.m:\n{r_m.stderr}")
-
         hvf_bin = os.path.join(BIN_DIR, "orbi-linux-arm64")
         rr_obj = os.path.join(OBJ_DIR, "orbi_rr.o")
         res = subprocess.run([
@@ -243,16 +244,18 @@ def main():
         ], check=True, stderr=subprocess.DEVNULL)
         print(f"[build] Linked & HVF-signed {hvf_bin} (+ Tri-Silicon Metal & MPSGraph/ANE)")
 
-    # Build drop-in guest Linux arm64 CUDA driver (`libcuda.so.1`) if `zig` is available
+    # Build drop-in freestanding guest Linux arm64 + amd64 CUDA drivers (`libcuda.so.1`)
     import shutil as _sh
     cuda_src = os.path.join(ROOT, "src", "guest_libcuda.c")
     if os.path.exists(cuda_src) and _sh.which("zig"):
-        cuda_so = os.path.join(ROOT, "build", "libcuda.so.1")
-        subprocess.run([
-            "zig", "cc", "-target", "aarch64-linux-musl", "-O2",
-            "-shared", "-fPIC", cuda_src, "-o", cuda_so
-        ], check=True)
-        print(f"[build] Built guest CUDA->Metal/ANE driver {cuda_so}")
+        for tgt, out_name in (("aarch64-linux-musl", "libcuda.so.1"),
+                              ("x86_64-linux-musl", "libcuda-amd64.so.1")):
+            cuda_so = os.path.join(ROOT, "build", out_name)
+            subprocess.run([
+                "zig", "cc", "-target", tgt, "-O2", "-nostdlib",
+                "-shared", "-fPIC", cuda_src, "-o", cuda_so
+            ], check=True)
+            print(f"[build] Built guest CUDA->Metal/ANE driver {cuda_so} ({tgt})")
 
     i386_src = os.path.join(ROOT, "src", "linux_i386_runtime.c")
     if os.path.exists(i386_src):
@@ -264,7 +267,7 @@ def main():
         i386_bin = os.path.join(BIN_DIR, "orbi-linux-i386")
         subprocess.run([
             "/usr/bin/clang", "-arch", "arm64", "-pthread",
-            i386_obj, lib_archive, "-lz", "-lm", "-o", i386_bin
+            i386_obj, metal_obj, lib_archive, "-lz", "-lm", *MTL_FRAMEWORKS, "-o", i386_bin
         ], check=True)
         print(f"[build] Linked {i386_bin}")
 
@@ -293,7 +296,7 @@ def main():
         win32_bin = os.path.join(BIN_DIR, "orbi-win32")
         subprocess.run([
             "/usr/bin/clang", "-arch", "arm64", "-pthread",
-            w32_obj, lib_archive, "-lz", "-lm", "-o", win32_bin
+            w32_obj, metal_obj, lib_archive, "-lz", "-lm", *MTL_FRAMEWORKS, "-o", win32_bin
         ], check=True)
         print(f"[build] Linked {win32_bin}")
 

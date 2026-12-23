@@ -1,10 +1,13 @@
 #include "orbi_sandbox.h"
+#include "machine.h"
 
+#include <fcntl.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <unistd.h>
 
@@ -17,6 +20,10 @@ uint64_t g_orbi_mem_limit_bytes = 0;
 long g_orbi_mem_limit_pages = 0;
 atomic_long g_orbi_rss_hwm_pages = 0;
 bool g_orbi_chaos = false;
+bool g_orbi_gpu_enabled = false;
+int g_orbi_pod_shm_fd = -1;
+void *g_orbi_pod_shm_ptr = NULL;
+atomic_int g_orbi_fv_quiesce = 0;
 
 #include <libgen.h>
 #include <pthread.h>
@@ -119,6 +126,27 @@ void OrbiInitLimitsFromEnv(void) {
     g_orbi_chaos = true;
     unsetenv("ORBI_CHAOS");
   }
+  const char *gpu_str = getenv("ORBI_GPU");
+  if (gpu_str && strcmp(gpu_str, "1") == 0) {
+    g_orbi_gpu_enabled = true;
+  }
+  const char *pod_str = getenv("ORBI_POD_SHM");
+  if (pod_str && pod_str[0] && g_orbi_pod_shm_fd < 0) {
+    int pfd = open(pod_str, O_RDWR | O_CREAT, 0600);
+    if (pfd >= 0) {
+      const size_t pod_bytes = 16ULL * 1024ULL * 1024ULL;
+      (void)ftruncate(pfd, (off_t)pod_bytes);
+      void *pm = mmap(ToHost(0x2d0000000LL), pod_bytes, PROT_READ | PROT_WRITE,
+                      MAP_SHARED | MAP_FIXED, pfd, 0);
+      if (pm == MAP_FAILED) {
+        pm = mmap(NULL, pod_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, pfd, 0);
+      }
+      if (pm != MAP_FAILED) {
+        g_orbi_pod_shm_ptr = pm;
+      }
+      g_orbi_pod_shm_fd = pfd;
+    }
+  }
   const char *mem_mb_str = getenv("ORBI_MEM_MB");
   if (mem_mb_str && mem_mb_str[0]) {
     double mb = strtod(mem_mb_str, NULL);
@@ -217,8 +245,24 @@ void OrbiEnterSandboxIfConfigured(const char *rootfs_prefix) {
   }
   size_t rr_pos = strlen(vol_rules);
   AppendResolvedFileRule(vol_rules, sizeof(vol_rules), &rr_pos, getenv("ORBI_WARP_SHM"), true);
+  AppendResolvedFileRule(vol_rules, sizeof(vol_rules), &rr_pos, getenv("ORBI_POD_SHM"), true);
   AppendResolvedFileRule(vol_rules, sizeof(vol_rules), &rr_pos, getenv("ORBI_RECORD"), true);
   AppendResolvedFileRule(vol_rules, sizeof(vol_rules), &rr_pos, getenv("ORBI_REPLAY"), false);
+
+  char gpu_rules[1024] = "";
+  if (g_orbi_gpu_enabled) {
+    extern int OrbiMetalInit(void);
+    (void)OrbiMetalInit();
+    snprintf(gpu_rules, sizeof(gpu_rules),
+             "(allow iokit-open)\n"
+             "(allow iokit-get-properties)\n"
+             "(allow mach-lookup)\n"
+             "(allow file-read* file-map-executable\n"
+             "  (subpath \"/usr/lib\")\n"
+             "  (subpath \"/System/Library\")\n"
+             "  (subpath \"/System/Cryptexes\")\n"
+             "  (subpath \"/System/Volumes/Preboot\"))\n");
+  }
 
   char profile[12288];
   snprintf(profile, sizeof(profile),
@@ -230,6 +274,7 @@ void OrbiEnterSandboxIfConfigured(const char *rootfs_prefix) {
       "(allow sysctl-read)\n"
       "(allow signal (target self))\n"
       "(allow signal (target children))\n"
+      "%s"
       "(allow file-read-metadata (literal \"/\") (literal \"/private\"))\n"
       "(allow file-read* file-write* (subpath \"%s\"))\n"
       "%s"
@@ -240,7 +285,7 @@ void OrbiEnterSandboxIfConfigured(const char *rootfs_prefix) {
       "  (literal \"/dev/urandom\")\n"
       "  (literal \"/dev/tty\"))\n"
       "%s",
-      real_root, vol_rules, net_rules);
+      gpu_rules, real_root, vol_rules, net_rules);
 
   // Scrub ORBI_* control vars before handing off to guest environment
   unsetenv("ORBI_SANDBOX");
@@ -249,6 +294,8 @@ void OrbiEnterSandboxIfConfigured(const char *rootfs_prefix) {
   unsetenv("ORBI_MEM_MB");
   unsetenv("ORBI_VOLUMES");
   unsetenv("ORBI_WORKDIR");
+  unsetenv("ORBI_GPU");
+  unsetenv("ORBI_POD_SHM");
   unsetenv("ORBI_TIME_WARP");
   unsetenv("ORBI_RECORD");
   unsetenv("ORBI_REPLAY");

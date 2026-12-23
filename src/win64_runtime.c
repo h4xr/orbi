@@ -55,20 +55,8 @@ void TerminateSignal(struct Machine *m, int sig, int code) {
   (void)m;
   (void)code;
   int syssig = (sig > 0 && sig < 32) ? sig : SIGABRT;
-  struct sigaction sa;
-  memset(&sa, 0, sizeof(sa));
-  sa.sa_handler = SIG_DFL;
-  sigemptyset(&sa.sa_mask);
-  if (syssig != SIGKILL && syssig != SIGSTOP) {
-    (void)sigaction(syssig, &sa, 0);
-  }
-  sigset_t unblock;
-  sigemptyset(&unblock);
-  sigaddset(&unblock, syssig);
-  (void)pthread_sigmask(SIG_UNBLOCK, &unblock, 0);
-  (void)kill(getpid(), syssig);
-  (void)raise(syssig);
-  _exit(128 + syssig);
+  OrbiRrFlush();
+  _Exit(128 + syssig);
 }
 
 /* ==================== Guest Virtual Address Layout ==================== */
@@ -1507,13 +1495,23 @@ static void Win64DispatchThunk(struct Machine *m, u32 id) {
       CopyToUser(m, (i64)a1, info, 52);
       ret = 1;
     }
-  } else if (strcmp(fn, "CreateFileMappingW") == 0) {
-    int fd = HandleToFd(a0);
+  } else if (strcmp(fn, "CreateFileMappingW") == 0 ||
+             strcmp(fn, "CreateFileMappingA") == 0 ||
+             strcmp(fn, "OpenFileMappingA") == 0 ||
+             strcmp(fn, "OpenFileMappingW") == 0) {
+    bool is_open = (strncmp(fn, "OpenFileMapping", 15) == 0);
+    int fd = is_open ? -1 : HandleToFd(a0);
+    bool is_pod = false;
+    if ((is_open || a0 == (uint64_t)-1 || a0 == 0xFFFFFFFFULL) && g_orbi_pod_shm_fd >= 0) {
+      fd = g_orbi_pod_shm_fd;
+      is_pod = true;
+    }
     for (int i = 0; i < MAX_WIN_HANDLES; ++i) {
       if (g_handles[i].kind == HK_NONE) {
         g_handles[i].kind = HK_MAPPING;
         g_handles[i].fd = fd;
-        g_handles[i].map_size = (a3 << 32) | (uint32_t)GuestArgStack(m, 4);
+        g_handles[i].map_size = is_pod ? (16ULL * 1024ULL * 1024ULL)
+                                       : ((a3 << 32) | (uint32_t)GuestArgStack(m, 4));
         ret = 0x100 + (uint64_t)i;
         break;
       }
@@ -1530,15 +1528,25 @@ static void Win64DispatchThunk(struct Machine *m, u32 id) {
         else sz = g_handles[a0 - 0x100].map_size;
       }
       if (sz > 0) {
-        uint64_t map_sz = (sz + 4095ULL) & ~4095ULL;
-        uint64_t vaddr = g_mmap_cur;
-        g_mmap_cur += map_sz + 0x10000;
-        ReserveVirtual(m->system, (i64)vaddr, (i64)map_sz, PAGE_U | PAGE_RW | PAGE_XD, -1, 0, false, false);
-        if (fd >= 0) {
-          void *tmp = calloc(1, sz);
-          if (tmp) { pread(fd, tmp, sz, (off_t)off); CopyToUser(m, (i64)vaddr, tmp, sz); free(tmp); }
+        if (fd >= 0 && fd == g_orbi_pod_shm_fd && g_orbi_pod_shm_ptr) {
+          uint64_t map_sz = (sz + 4095ULL) & ~4095ULL;
+          uint64_t vaddr = (uint64_t)ToGuest((uint8_t *)g_orbi_pod_shm_ptr + off);
+          LOCK(&m->system->mmap_lock);
+          if (OrbiMapHostShared(m->system, (i64)vaddr, (uint8_t *)g_orbi_pod_shm_ptr + off, map_sz) != -1) {
+            ret = vaddr;
+          }
+          UNLOCK(&m->system->mmap_lock);
+        } else {
+          uint64_t map_sz = (sz + 4095ULL) & ~4095ULL;
+          uint64_t vaddr = g_mmap_cur;
+          g_mmap_cur += map_sz + 0x10000;
+          ReserveVirtual(m->system, (i64)vaddr, (i64)map_sz, PAGE_U | PAGE_RW | PAGE_XD, -1, 0, false, false);
+          if (fd >= 0) {
+            void *tmp = calloc(1, sz);
+            if (tmp) { pread(fd, tmp, sz, (off_t)off); CopyToUser(m, (i64)vaddr, tmp, sz); free(tmp); }
+          }
+          ret = vaddr;
         }
-        ret = vaddr;
       }
     }
   } else if (strcmp(fn, "UnmapViewOfFile") == 0 || strcmp(fn, "FlushViewOfFile") == 0) {

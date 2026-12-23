@@ -65,6 +65,8 @@ bool IsTmpfilePath(struct Machine *, const char *, int *);
 int LinkTmpfile(struct Machine *, int, int, const char *);
 int SysPipe2(struct Machine *, i64, i32);
 int SysIoctl(struct Machine *, int, u64, i64);
+int OrbiForkiverseAmd64(struct Machine *, u64, i64);
+int OrbiMetalIoctlAmd64(struct Machine *, u64, i64);
 _Noreturn void SysExitGroup(struct Machine *, int);
 _Noreturn void SysExit(struct Machine *, int);
 

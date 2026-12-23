@@ -32,6 +32,7 @@
 #include "fspath.h"
 #include "log.h"
 #include "overlays.h"
+#include "orbi_sandbox.h"
 #include "random.h"
 #include "syscall.h"
 #include "thread.h"
@@ -266,8 +267,32 @@ int SysOpenat(struct Machine *m, i32 dirfildes, i64 pathaddr, i32 oflags,
   int lim;
   int fildes;
   int sysflags;
+  u8 orbi_kind = 0;
   struct Fd *fd;
   const char *path;
+  if ((path = LoadStr(m, pathaddr))) {
+    if (strcmp(path, "/dev/orbi-ctl") == 0) {
+      orbi_kind = 1;
+    } else if (strcmp(path, "/dev/orbi-metal") == 0) {
+      if (!g_orbi_gpu_enabled) return eacces();
+      orbi_kind = 2;
+    } else if (strcmp(path, "/dev/orbi-pod-shm") == 0) {
+      if (g_orbi_pod_shm_fd < 0 || !g_orbi_pod_shm_ptr) return enoent();
+      orbi_kind = 3;
+    }
+    if (orbi_kind != 0) {
+      if (!(lim = GetFileDescriptorLimit(m->system))) return emfile();
+      fildes = open("/dev/null", O_RDWR);
+      if (fildes == -1) return -1;
+      if (fildes >= lim) { close(fildes); return emfile(); }
+      LOCK(&m->system->fds.lock);
+      unassert(fd = AddFd(&m->system->fds, fildes, O_RDWR));
+      fd->orbi_kind = orbi_kind;
+      fd->path = strdup(path);
+      UNLOCK(&m->system->fds.lock);
+      return fildes;
+    }
+  }
 #ifndef O_TMPFILE
 #ifndef DISABLE_NONPOSIX
   if ((oflags & O_TMPFILE_LINUX) == O_TMPFILE_LINUX) {

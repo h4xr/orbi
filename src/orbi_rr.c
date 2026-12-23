@@ -108,6 +108,8 @@ struct OrbiSharedPage {
 
   /* Process-wide thread activity table for discrete-event idle-gated time-warp */
   struct OrbiThreadSlot slots[MAX_THREAD_SLOTS];
+  _Atomic uint8_t tid_started[256];
+  _Atomic uint8_t tid_exited[256];
 
   char trace_path[PATH_MAX];
 };
@@ -210,6 +212,9 @@ static void FlushSchedRunLocked(void) {
 
 void OrbiRrRegisterThread(void) {
   if (!g_rr_shm) return;
+  if (tls_tid_seq < 256U) {
+    atomic_store_explicit(&g_rr_shm->tid_started[tls_tid_seq], 1U, memory_order_release);
+  }
   if (tls_slot_idx >= 0) {
     atomic_store_explicit(&g_rr_shm->slots[tls_slot_idx].tid_seq, tls_tid_seq, memory_order_relaxed);
     return;
@@ -232,7 +237,11 @@ void OrbiRrRegisterThread(void) {
 
 void OrbiRrUnregisterThread(void) {
   OrbiWeakFlushIfPending();
-  if (!g_rr_shm || tls_slot_idx < 0 || tls_slot_idx >= MAX_THREAD_SLOTS) return;
+  if (!g_rr_shm) return;
+  if (tls_tid_seq < 256U) {
+    atomic_store_explicit(&g_rr_shm->tid_exited[tls_tid_seq], 1U, memory_order_release);
+  }
+  if (tls_slot_idx < 0 || tls_slot_idx >= MAX_THREAD_SLOTS) return;
   int i = tls_slot_idx;
   tls_slot_idx = -1;
   tls_block_depth = 0;
@@ -777,12 +786,26 @@ uint32_t OrbiRrGetTidSeq(void) {
   return tls_tid_seq;
 }
 
+static bool IsWantTidNotStartedYet(uint32_t want_tid) {
+  if (!g_rr_shm) return false;
+  if (want_tid >= atomic_load_explicit(&g_rr_shm->next_tid_seq, memory_order_acquire)) {
+    return true;
+  }
+  if (want_tid < 256U &&
+      !atomic_load_explicit(&g_rr_shm->tid_started[want_tid], memory_order_acquire)) {
+    return true;
+  }
+  return false;
+}
+
 static bool IsWantTidBlockedOrExited(uint32_t want_tid) {
   if (!g_rr_shm) return false;
-  uint32_t max_tid = atomic_load_explicit(&g_rr_shm->next_tid_seq, memory_order_acquire);
-  if (want_tid >= max_tid) {
-    /* Thread hasn't even been spawned yet! Definitely NOT blocked/exited. */
+  if (IsWantTidNotStartedYet(want_tid)) {
     return false;
+  }
+  if (want_tid < 256U &&
+      atomic_load_explicit(&g_rr_shm->tid_exited[want_tid], memory_order_acquire)) {
+    return true;
   }
   for (int i = 0; i < MAX_THREAD_SLOTS; ++i) {
     if (!atomic_load_explicit(&g_rr_shm->slots[i].in_use, memory_order_acquire)) continue;
@@ -790,8 +813,7 @@ static bool IsWantTidBlockedOrExited(uint32_t want_tid) {
       return atomic_load_explicit(&g_rr_shm->slots[i].is_blocked, memory_order_acquire) != 0;
     }
   }
-  /* Allocated earlier (want_tid < max_tid) and no longer in slots -> already exited! */
-  return true;
+  return false;
 }
 
 void OrbiRrSchedBegin(void) {
@@ -841,10 +863,22 @@ void OrbiRrSchedBegin(void) {
     } else {
       if ((wait_iters & 31) == 0) {
         int64_t waited_ns = HostMonoNs() - stall_start_ns;
+        if (waited_ns > 180000000LL &&
+            want_tid >= atomic_load_explicit(&g_rr_shm->next_tid_seq, memory_order_acquire)) {
+          SpinLock(&g_rr_shm->sched_spin);
+          if (atomic_load_explicit(&g_rr_shm->rep_sched_idx, memory_order_relaxed) == idx &&
+              want_tid >= atomic_load_explicit(&g_rr_shm->next_tid_seq, memory_order_acquire)) {
+            uint32_t sk = atomic_fetch_add_explicit(&g_rr_shm->rep_skip_streak, 1U, memory_order_relaxed) + 1U;
+            if (sk <= 16U) {
+              return;
+            }
+          }
+          SpinUnlock(&g_rr_shm->sched_spin);
+        }
         /* NEVER skip a runnable thread! Only if want_tid is genuinely blocked in a syscall
          * (e.g. pthread_join FUTEX_WAIT that skipped a 1-op adaptive-spin waiter inc) or exited
          * for > 12ms do we allow bounded skips (<= 16), aborting immediately on real divergence. */
-        if (want_cnt <= 2U && waited_ns > 12000000LL && IsWantTidBlockedOrExited(want_tid)) {
+        if (want_cnt <= 2U && waited_ns > 80000000LL && IsWantTidBlockedOrExited(want_tid)) {
           SpinLock(&g_rr_shm->sched_spin);
           if (atomic_load_explicit(&g_rr_shm->rep_sched_idx, memory_order_relaxed) == idx &&
               IsWantTidBlockedOrExited(want_tid)) {

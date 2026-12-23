@@ -65,6 +65,7 @@ struct Fd *ForkFd(struct Fds *fds, struct Fd *fd, int fildes, int oflags) {
       fd2->socktype = fd->socktype;
       fd2->norestart = fd->norestart;
       fd2->linkable = fd->linkable;
+      fd2->orbi_kind = fd->orbi_kind;
       memcpy(&fd2->saddr, &fd->saddr, sizeof(fd->saddr));
     }
   }

@@ -457,6 +457,8 @@ struct Machine {               //
   int sigdepth;                          //
   int sysdepth;                          //
   u32 orbi_tid_seq;                      // deterministic creation-order thread seq
+  _Atomic(bool) orbi_fv_paused;          // parked at instruction boundary for Fork-iverse
+  bool orbi_syscall_done;                // syscall return value already written to ax
   _Atomic(bool) killed;                  // [attention] slay this thread
   _Atomic(bool) invalidated;             // the tlb must be flushed
   bool restored;                         // [attention] rt_sigreturn()'d

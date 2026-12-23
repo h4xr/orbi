@@ -26,6 +26,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ORBI = os.path.join(ROOT, "bin", "orbi")
 HVF_LINUX = os.path.join(ROOT, "bin", "orbi-linux-arm64")
 HVF_WIN = os.path.join(ROOT, "bin", "orbi-win-arm64")
+WIN64 = os.path.join(ROOT, "bin", "orbi-win64")
 
 
 def section(title: str):
@@ -82,11 +83,13 @@ int main(void) {
   return (req.winning_branch == 42) ? 0 : 4;
 }
 ''')
-    elf = os.path.join(td, "forkiverse_test")
-    subprocess.run(["zig", "cc", "-target", "aarch64-linux-musl", "-O2", src, "-o", elf], check=True)
-    out = subprocess.check_output([ORBI, "run", "--rm", "-v", f"{td}:/t:ro", "redis-arm64", "/t/forkiverse_test"], text=True).strip()
-    print("  ->", out)
-    assert "winning_branch=42" in out
+    for arch_l, tgt, img in (("arm64", "aarch64-linux-musl", "redis-arm64"),
+                             ("amd64", "x86_64-linux-musl", "ubuntu-amd64")):
+        elf = os.path.join(td, f"forkiverse_test_{arch_l}")
+        subprocess.run(["zig", "cc", "-target", tgt, "-O2", src, "-o", elf], check=True)
+        out = subprocess.check_output([ORBI, "run", "--rm", "-v", f"{td}:/t:ro", img, f"/t/forkiverse_test_{arch_l}"], text=True).strip()
+        print(f"  -> [{arch_l}] {out}")
+        assert "winning_branch=42" in out
 
 
 def test_2_timewarp_replay_tso(td: str):
@@ -303,15 +306,22 @@ int main(void) {
         src, alpine_libc, "-o", elf
     ], check=True)
     out = subprocess.check_output([ORBI, "run", "--rm", "--gpu", "-v", f"{td}:/t:ro", "redis-arm64", "/t/cuda_test"], text=True).strip()
-    print("  ->", out)
+    print("  -> [arm64]", out)
     assert "zero_copy=1" in out and "4025.5625" in out
+
+    # Also verify x86-64 (`linux/amd64`) dlopen("/usr/lib/libcuda.so.1") -> Metal/MPSGraph!
+    ubuntu_dl = os.path.join(ROOT, "images", "ubuntu-amd64", "lib", "x86_64-linux-gnu", "libc.so.6")
+    if os.path.exists(ubuntu_dl):
+        elf_x64 = os.path.join(td, "cuda_test_amd64")
+        subprocess.run(["zig", "cc", "-target", "x86_64-linux-gnu.2.35", "-O2", src, "-ldl", "-o", elf_x64], check=True)
+        out_x64 = subprocess.check_output([ORBI, "run", "--rm", "--gpu", "-v", f"{td}:/t:ro", "ubuntu-amd64", "/t/cuda_test_amd64"], text=True).strip()
+        print("  -> [amd64]", out_x64)
+        assert "zero_copy=1" in out_x64 and "4025.5625" in out_x64
 
 
 def test_4_polyglot_pod(td: str):
-    section("4. CROSS-OS SHARED-MEMORY POLYGLOT POD: Linux arm64 <-> Windows arm64 (Zero-Exit IPC)")
-    pod_file = os.path.join(td, "polyglot_pod.shm")
+    section("4. CROSS-OS SHARED-MEMORY POLYGLOT POD: Linux <-> Windows (arm64 + amd64)")
 
-    # Windows ARM64 PE32+ Coprocessor: maps Global\OrbiPod and answers 200,000 shared-RAM RPCs!
     win_c = os.path.join(td, "win_coproc.c")
     open(win_c, "w").write(r'''
 #include <stdint.h>
@@ -322,26 +332,36 @@ __declspec(dllimport) HANDLE __stdcall OpenFileMappingA(DWORD, int, const char*)
 __declspec(dllimport) void* __stdcall MapViewOfFile(HANDLE, DWORD, DWORD, DWORD, size_t);
 __declspec(dllimport) void __stdcall ExitProcess(unsigned int);
 
+#if defined(__aarch64__)
+#define SPIN_HINT() __asm__ volatile("yield")
+#else
+#define SPIN_HINT() __asm__ volatile("pause")
+#endif
+
 struct PodRing {
   volatile uint64_t seq_req;
   volatile uint64_t seq_resp;
   volatile uint64_t payload;
   volatile uint64_t win_ready;
+  volatile uint64_t max_iters;
 };
 
 void mainCRTStartup(void) {
   HANDLE h = OpenFileMappingA(0x0002, 0, "Global\\OrbiPod");
   struct PodRing *ring = (struct PodRing *)MapViewOfFile(h, 0x0002, 0, 0, 65536);
   if (!ring) ExitProcess(2);
+  while (__atomic_load_n(&ring->max_iters, __ATOMIC_ACQUIRE) == 0) {
+    SPIN_HINT();
+  }
+  uint64_t limit = ring->max_iters;
   __atomic_store_n(&ring->win_ready, 1ULL, __ATOMIC_RELEASE);
 
   uint64_t next = 1;
-  while (next <= 200000ULL) {
+  while (next <= limit) {
     while (__atomic_load_n(&ring->seq_req, __ATOMIC_ACQUIRE) < next) {
-      __asm__ volatile("yield");
+      SPIN_HINT();
     }
     uint64_t x = ring->payload;
-    /* Proprietary Windows pricing/math transform */
     ring->payload = (x * 6364136223846793005ULL) + 1442695040888963407ULL;
     __atomic_store_n(&ring->seq_resp, next, __ATOMIC_RELEASE);
     ++next;
@@ -349,31 +369,37 @@ void mainCRTStartup(void) {
   ExitProcess(0);
 }
 ''')
-    win_exe = os.path.join(td, "win_coproc.exe")
-    subprocess.run(["zig", "cc", "-target", "aarch64-windows-gnu", "-O2", "-nostdlib",
-                    "-Wl,-e,mainCRTStartup", win_c, "-lkernel32", "-o", win_exe], check=True)
 
-    # Linux ARM64 Client: maps /dev/orbi-pod-shm and benchmarks 200,000 round-trip calls to Windows!
     lin_c = os.path.join(td, "linux_pod_client.c")
     open(lin_c, "w").write(r'''
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
+
+#if defined(__aarch64__)
+#define SPIN_HINT() __asm__ volatile("yield")
+#else
+#define SPIN_HINT() __asm__ volatile("pause")
+#endif
 
 struct PodRing {
   volatile uint64_t seq_req;
   volatile uint64_t seq_resp;
   volatile uint64_t payload;
   volatile uint64_t win_ready;
+  volatile uint64_t max_iters;
 };
 
-int main(void) {
+int main(int argc, char **argv) {
+  uint64_t N = argc > 1 ? strtoull(argv[1], NULL, 10) : 200000ULL;
   int fd = open("/dev/orbi-pod-shm", O_RDWR);
   if (fd < 0) { perror("open pod shm"); return 2; }
   struct PodRing *ring = mmap(NULL, 65536, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  __atomic_store_n(&ring->max_iters, N, __ATOMIC_RELEASE);
   while (__atomic_load_n(&ring->win_ready, __ATOMIC_ACQUIRE) == 0) {
     struct timespec ts = {0, 100000};
     nanosleep(&ts, NULL);
@@ -381,13 +407,12 @@ int main(void) {
 
   struct timespec t0, t1;
   uint64_t acc = 42ULL;
-  const uint64_t N = 200000ULL;
   clock_gettime(CLOCK_MONOTONIC, &t0);
   for (uint64_t i = 1; i <= N; ++i) {
     ring->payload = acc ^ i;
     __atomic_store_n(&ring->seq_req, i, __ATOMIC_RELEASE);
     while (__atomic_load_n(&ring->seq_resp, __ATOMIC_ACQUIRE) < i) {
-      __asm__ volatile("yield");
+      SPIN_HINT();
     }
     acc = ring->payload;
   }
@@ -398,22 +423,31 @@ int main(void) {
   return 0;
 }
 ''')
-    lin_elf = os.path.join(td, "linux_pod_client")
-    subprocess.run(["zig", "cc", "-target", "aarch64-linux-musl", "-O2", lin_c, "-o", lin_elf], check=True)
 
-    open(pod_file, "wb").write(b"\x00" * 65536)
-    win_proc = subprocess.Popen([HVF_WIN, "-C", td, win_exe], env={"ORBI_POD_SHM": pod_file, "ORBI_SANDBOX": "1"})
-    try:
-        out = subprocess.check_output(
-            [ORBI, "run", "--rm", "--pod-shm", pod_file, "-v", f"{td}:/t:ro", "redis-arm64", "/t/linux_pod_client"],
-            text=True
-        ).strip()
-        win_rc = win_proc.wait(timeout=5)
-    finally:
-        if win_proc.poll() is None:
-            win_proc.kill()
-    print("  ->", out)
-    assert win_rc == 0 and "ns/RPC" in out
+    for label, win_tgt, lin_tgt, win_bin, img, iters in (
+        ("arm64", "aarch64-windows-gnu", "aarch64-linux-musl", HVF_WIN, "redis-arm64", "200000"),
+        ("amd64", "x86_64-windows-gnu", "x86_64-linux-musl", WIN64, "ubuntu-amd64", "50000"),
+    ):
+        pod_file = os.path.join(td, f"polyglot_pod_{label}.shm")
+        win_exe = os.path.join(td, f"win_coproc_{label}.exe")
+        lin_elf = os.path.join(td, f"linux_pod_client_{label}")
+        subprocess.run(["zig", "cc", "-target", win_tgt, "-O2", "-nostdlib",
+                        "-Wl,-e,mainCRTStartup", win_c, "-lkernel32", "-o", win_exe], check=True)
+        subprocess.run(["zig", "cc", "-target", lin_tgt, "-O2", lin_c, "-o", lin_elf], check=True)
+        open(pod_file, "wb").write(b"\x00" * 65536)
+        win_proc = subprocess.Popen([win_bin, "-C", td, f"win_coproc_{label}.exe"],
+                                    env={"ORBI_POD_SHM": pod_file, "ORBI_SANDBOX": "1"})
+        try:
+            out = subprocess.check_output(
+                [ORBI, "run", "--rm", "--pod-shm", pod_file, "-v", f"{td}:/t:ro", img, f"/t/linux_pod_client_{label}", iters],
+                text=True
+            ).strip()
+            win_rc = win_proc.wait(timeout=10)
+        finally:
+            if win_proc.poll() is None:
+                win_proc.kill()
+        print(f"  -> [{label}] {out}")
+        assert win_rc == 0 and "ns/RPC" in out
 
 
 def test_5_cross_isa_teleport(td: str):

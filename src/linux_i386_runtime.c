@@ -51,9 +51,7 @@ void TerminateSignal(struct Machine *m, int sig, int code) {
             Get32(m->sp), (unsigned long long)m->gs.base, g_last_nr);
   }
   int syssig = (sig > 0 && sig < 32) ? sig : SIGABRT;
-  signal(syssig, SIG_DFL);
-  raise(syssig);
-  _exit(128 + syssig);
+  _Exit(128 + syssig);
 }
 
 #define I386_PIE_BASE     0x56555000U
