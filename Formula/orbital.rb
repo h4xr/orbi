@@ -19,21 +19,16 @@ class Orbital < Formula
       libexec.install Dir["*"]
     end
 
+    ent = libexec/"src/hvf.entitlements"
+    if ent.exist?
+      ["orbi-linux-arm64", "orbi-win-arm64"].each do |hvf_bin|
+        target = libexec/"bin"/hvf_bin
+        system "/usr/bin/codesign", "-s", "-", "--entitlements", ent, "--force", target if target.exist?
+      end
+    end
+
     bin.install_symlink libexec/"bin/orbital"
     bin.install_symlink libexec/"bin/orbi"
-  end
-
-  def post_install
-    # Re-apply Apple Hypervisor.framework entitlement after Homebrew Mach-O relocation
-    ent = libexec/"src/hvf.entitlements"
-    return unless ent.exist?
-
-    ["orbi-linux-arm64", "orbi-win-arm64"].each do |hvf_bin|
-      target = libexec/"bin"/hvf_bin
-      next unless target.exist?
-
-      system "/usr/bin/codesign", "-s", "-", "--entitlements", ent, "--force", target
-    end
   end
 
   def caveats
