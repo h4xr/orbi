@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-macos-arm64:
+    name: Build & Smoke Test (Apple Silicon)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig (for freestanding guest libcuda.so.1)
+        run: brew install zig
+
+      - name: Compile Orbital runtimes & native CLI
+        run: python3 build.py
+
+      - name: Verify CLI version & subcommands
+        run: |
+          ./bin/orbital --version
+          ./bin/orbi --version
+          ./bin/orbital images

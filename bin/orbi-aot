@@ -19,8 +19,19 @@ import sys
 import tempfile
 import time
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-AOT_CACHE_DIR = os.path.join(ROOT, "aot-cache")
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+def _resolve_state_dir() -> str:
+    ov = os.environ.get("ORBITAL_HOME") or os.environ.get("ORBI_HOME")
+    if ov:
+        os.makedirs(ov, exist_ok=True)
+        return ov
+    if os.path.isdir(os.path.join(ROOT, "vendor")):
+        return ROOT
+    d = os.path.join(os.path.expanduser("~"), ".orbital")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+AOT_CACHE_DIR = os.path.join(_resolve_state_dir(), "aot-cache")
 
 GPR64 = {
     "rax": "rax", "rbx": "rbx", "rcx": "rcx", "rdx": "rdx",

@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 184" width="760" height="184" fill="none">
+  <rect width="760" height="184" rx="20" fill="#F7F6F2"/>
+  <rect x="0.75" y="0.75" width="758.5" height="182.5" rx="19.25" stroke="#DEDBD2" stroke-width="1.5"/>
+
+  <!-- Subtle technical drafting gridhair accents -->
+  <line x1="184" y1="26" x2="184" y2="158" stroke="#E2DFD6" stroke-width="1"/>
+  <line x1="214" y1="126" x2="718" y2="126" stroke="#E2DFD6" stroke-width="1"/>
+
+  <!-- Logomark centered at (96, 92) -->
+  <g transform="translate(32, 28)">
+    <rect x="4" y="4" width="120" height="120" rx="28" fill="#11141A"/>
+    <rect x="4.75" y="4.75" width="118.5" height="118.5" rx="27.25" stroke="#28303E" stroke-width="1.5"/>
+    <g transform="rotate(62 64 64)">
+      <ellipse cx="64" cy="64" rx="48" ry="18" stroke="#495469" stroke-width="2.25" stroke-dasharray="4 4"/>
+    </g>
+    <g transform="rotate(-28 64 64)">
+      <path d="M 14 64 A 50 20 0 0 1 114 64" stroke="#9AA4B8" stroke-width="4.5" stroke-linecap="round"/>
+    </g>
+    <rect x="45" y="45" width="38" height="38" rx="7" fill="#11141A" stroke="#F4F6FA" stroke-width="3.25"/>
+    <rect x="53" y="53" width="22" height="22" rx="3" fill="#191E27" stroke="#FF4F17" stroke-width="2"/>
+    <circle cx="50.5" cy="50.5" r="1.4" fill="#F4F6FA"/>
+    <circle cx="77.5" cy="50.5" r="1.4" fill="#F4F6FA"/>
+    <circle cx="50.5" cy="77.5" r="1.4" fill="#F4F6FA"/>
+    <circle cx="77.5" cy="77.5" r="1.4" fill="#F4F6FA"/>
+    <g transform="rotate(-28 64 64)">
+      <path d="M 96 79.3 A 50 20 0 0 1 32 79.3" stroke="#11141A" stroke-width="9.5" stroke-linecap="round"/>
+      <path d="M 114 64 A 50 20 0 0 1 14 64" stroke="#F4F6FA" stroke-width="4.5" stroke-linecap="round"/>
+      <circle cx="99.4" cy="49.9" r="8" fill="#11141A"/>
+      <circle cx="99.4" cy="49.9" r="5.5" fill="#FF4F17"/>
+    </g>
+  </g>
+
+  <!-- Custom-drafted geometric vector wordmark: O R B I T A L -->
+  <g transform="translate(214, 48)" stroke="#11141A" stroke-width="7.5" stroke-linecap="butt" stroke-linejoin="round" fill="none">
+    <!-- O -->
+    <rect x="4" y="4" width="42" height="50" rx="14"/>
+    <!-- R -->
+    <path d="M 72 56 V 4 H 97 C 106 4 112 10 112 18.5 C 112 27 106 32.5 97 32.5 H 72 M 96 32.5 L 114 55.5"/>
+    <!-- B -->
+    <path d="M 138 54 V 4 H 163 C 171.5 4 177 9 177 16.5 C 177 23.5 172 28 164 28.5 H 138 M 164 28.5 C 173.5 28.5 179 33.5 179 41.5 C 179 49 173 54 163.5 54 H 134.25"/>
+    <!-- I -->
+    <path d="M 206 0.5 V 57.5"/>
+    <!-- T -->
+    <path d="M 228 4 H 274 M 251 4 V 57.5"/>
+    <!-- A -->
+    <path d="M 288 56.5 L 308 4 H 312 L 332 56.5 M 295 39 H 325"/>
+    <!-- L -->
+    <path d="M 356 0.5 V 54 H 395"/>
+  </g>
+  <!-- Accent telemetry pip next to wordmark -->
+  <circle cx="626" cy="98" r="4.5" fill="#FF4F17"/>
+
+  <!-- Technical spec line -->
+  <text x="214" y="149" fill="#4A5262" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" letter-spacing="1.15" font-weight="600">LINUX &amp; WINDOWS CONTAINERS  &#183;  APPLE SILICON  &#183;  NO VM  &#183;  NO ROSETTA</text>
+</svg>

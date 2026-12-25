@@ -29,8 +29,30 @@
 #include <time.h>
 #include <unistd.h>
 
+#define ORBITAL_VERSION "0.1.0"
+
 extern char **environ;
 extern int clonefile(const char *src, const char *dst, int flags);
+
+static void ResolveStateDir(const char *root_dir, char out[PATH_MAX]) {
+  const char *ov = getenv("ORBITAL_HOME");
+  if (!ov || !ov[0]) ov = getenv("ORBI_HOME");
+  if (ov && ov[0]) {
+    snprintf(out, PATH_MAX, "%s", ov);
+    (void)mkdir(out, 0755);
+    return;
+  }
+  char vchk[PATH_MAX];
+  snprintf(vchk, sizeof(vchk), "%s/vendor", root_dir);
+  struct stat st;
+  if (stat(vchk, &st) == 0 && S_ISDIR(st.st_mode)) {
+    snprintf(out, PATH_MAX, "%s", root_dir);
+    return;
+  }
+  const char *hm = getenv("HOME");
+  snprintf(out, PATH_MAX, "%s/.orbital", (hm && hm[0]) ? hm : "/tmp");
+  (void)mkdir(out, 0755);
+}
 
 static volatile sig_atomic_t g_caught_sig = 0;
 
@@ -291,7 +313,16 @@ int main(int argc, char **argv) {
   if (s2) *s2 = '\0';
   snprintf(root_dir, sizeof(root_dir), "%s", exe_real);
 
-  /* Fast-path applies exclusively to synchronous `orbi run --rm ...` */
+  if (argc == 2 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0 ||
+                    strcmp(argv[1], "version") == 0)) {
+    printf("orbital %s (arm64-apple-darwin; HVF + Blink JIT; zero-VM)\n", ORBITAL_VERSION);
+    return 0;
+  }
+
+  char state_dir[PATH_MAX];
+  ResolveStateDir(root_dir, state_dir);
+
+  /* Fast-path applies exclusively to synchronous `orbital/orbi run --rm ...` */
   if (argc < 3 || strcmp(argv[1], "run") != 0) {
     ExecPythonFallback(root_dir, argc, argv);
   }
@@ -378,7 +409,7 @@ int main(int argc, char **argv) {
   int guest_argc = argc - (i + 1);
 
   char img_dir[PATH_MAX], real_img[PATH_MAX], cfg_check[PATH_MAX];
-  snprintf(img_dir, sizeof(img_dir), "%s/images/%s", root_dir, image);
+  snprintf(img_dir, sizeof(img_dir), "%s/images/%s", state_dir, image);
   struct stat ist;
   if (stat(img_dir, &ist) != 0 || !S_ISDIR(ist.st_mode) || !realpath(img_dir, real_img)) {
     ExecPythonFallback(root_dir, argc, argv);
@@ -393,7 +424,7 @@ int main(int argc, char **argv) {
   if (opt_name && opt_name[0]) {
     snprintf(name_buf, sizeof(name_buf), "%s", opt_name);
     char meta_p[PATH_MAX];
-    snprintf(meta_p, sizeof(meta_p), "%s/containers/.%s.json", root_dir, name_buf);
+    snprintf(meta_p, sizeof(meta_p), "%s/containers/.%s.json", state_dir, name_buf);
     if (access(meta_p, F_OK) == 0) {
       ExecPythonFallback(root_dir, argc, argv);
     }
@@ -442,7 +473,7 @@ int main(int argc, char **argv) {
   if (arch_kind != 1 && arch_kind != 2) {
     ExecPythonFallback(root_dir, argc, argv);
   }
-  if (arch_kind == 2 && !flag_no_aot && AotCacheHasAnyDylib(root_dir)) {
+  if (arch_kind == 2 && !flag_no_aot && AotCacheHasAnyDylib(state_dir)) {
     ExecPythonFallback(root_dir, argc, argv);
   }
 
@@ -454,7 +485,7 @@ int main(int argc, char **argv) {
 
   /* Create lightweight container scratch directory: 0 base-image files cloned! */
   char ctrs_dir[PATH_MAX], ctr_dir[PATH_MAX], upper_dir[PATH_MAX], upper_tmp[PATH_MAX], pgids_file[PATH_MAX];
-  snprintf(ctrs_dir, sizeof(ctrs_dir), "%s/containers", root_dir);
+  snprintf(ctrs_dir, sizeof(ctrs_dir), "%s/containers", state_dir);
   snprintf(ctr_dir, sizeof(ctr_dir), "%s/%s", ctrs_dir, name_buf);
   snprintf(upper_dir, sizeof(upper_dir), "%s/upper", ctr_dir);
   snprintf(upper_tmp, sizeof(upper_tmp), "%s/tmp", upper_dir);

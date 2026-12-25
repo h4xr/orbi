@@ -1,10 +1,10 @@
 # Third-Party Licenses & Notices
 
-Orbi is licensed under the [MIT License](LICENSE).
+Orbital is licensed under the [MIT License](LICENSE).
 
 ## Blink (`vendor/blink`) — ISC License
 
-Orbi's `x86_64` and `i386` dynamic binary translation runtimes (`orbi-linux-x86_64`, `orbi-linux-i386`, `orbi-win64`, `orbi-win32`) incorporate and extend [Blink](https://github.com/jart/blink):
+Orbital's `x86_64` and `i386` dynamic binary translation runtimes (`orbi-linux-x86_64`, `orbi-linux-i386`, `orbi-win64`, `orbi-win32`) incorporate and extend [Blink](https://github.com/jart/blink):
 
 ```text
 Copyright 2022-2023 Justin Alexander Roberts Tunney

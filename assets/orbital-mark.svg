@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <!-- Orbital Mark: Swiss-geometric Keplerian dual-orbit interlocking a bare-metal Silicon die -->
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="#0D0F12"/>
+  <rect x="4.75" y="4.75" width="118.5" height="118.5" rx="27.25" stroke="#232832" stroke-width="1.5"/>
+
+  <!-- Secondary orthogonal inclination orbit (back & front subtle titanium track) -->
+  <g transform="rotate(62 64 64)">
+    <ellipse cx="64" cy="64" rx="48" ry="18" stroke="#3A4252" stroke-width="2.25" stroke-dasharray="4 4"/>
+  </g>
+
+  <!-- Primary Keplerian orbit: back arc (behind the silicon die) -->
+  <g transform="rotate(-28 64 64)">
+    <path d="M 14 64 A 50 20 0 0 1 114 64" stroke="#9AA4B8" stroke-width="4.5" stroke-linecap="round"/>
+  </g>
+
+  <!-- Central Apple Silicon bare-metal Unified Memory die -->
+  <rect x="45" y="45" width="38" height="38" rx="7" fill="#0D0F12" stroke="#F4F6FA" stroke-width="3.25"/>
+  <rect x="53" y="53" width="22" height="22" rx="3" fill="#171B22" stroke="#FF4F17" stroke-width="2"/>
+  <!-- Corner silicon alignment fiducials -->
+  <circle cx="50.5" cy="50.5" r="1.4" fill="#F4F6FA"/>
+  <circle cx="77.5" cy="50.5" r="1.4" fill="#F4F6FA"/>
+  <circle cx="50.5" cy="77.5" r="1.4" fill="#F4F6FA"/>
+  <circle cx="77.5" cy="77.5" r="1.4" fill="#F4F6FA"/>
+
+  <!-- Primary Keplerian orbit: foreground arc crossing cleanly over the silicon die -->
+  <g transform="rotate(-28 64 64)">
+    <path d="M 96 79.3 A 50 20 0 0 1 32 79.3" stroke="#0D0F12" stroke-width="9.5" stroke-linecap="round"/>
+    <path d="M 114 64 A 50 20 0 0 1 14 64" stroke="#F4F6FA" stroke-width="4.5" stroke-linecap="round"/>
+    <!-- Periapsis satellite node seated on the exact ellipse locus (99.4, 49.9) -->
+    <circle cx="99.4" cy="49.9" r="8" fill="#0D0F12"/>
+    <circle cx="99.4" cy="49.9" r="5.5" fill="#FF4F17"/>
+  </g>
+</svg>

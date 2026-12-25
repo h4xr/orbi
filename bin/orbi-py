@@ -17,7 +17,20 @@ import tempfile
 import time
 import urllib.request
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+VERSION = "0.1.0"
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+def _resolve_state_dir() -> str:
+    ov = os.environ.get("ORBITAL_HOME") or os.environ.get("ORBI_HOME")
+    if ov:
+        os.makedirs(ov, exist_ok=True)
+        return ov
+    if os.path.isdir(os.path.join(ROOT, "vendor")):
+        return ROOT
+    d = os.path.join(os.path.expanduser("~"), ".orbital")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+STATE_DIR = _resolve_state_dir()
 BIN_LINUX = os.path.join(ROOT, "bin", "orbi-linux-x86_64")
 BIN_LINUX_ARM64 = os.path.join(ROOT, "bin", "orbi-linux-arm64")
 BIN_LINUX_I386 = os.path.join(ROOT, "bin", "orbi-linux-i386")
@@ -26,9 +39,9 @@ BIN_WIN_ARM64 = os.path.join(ROOT, "bin", "orbi-win-arm64")
 BIN_WIN32 = os.path.join(ROOT, "bin", "orbi-win32")
 BIN_AOT = os.path.join(ROOT, "bin", "orbi-aot")
 DAEMON_PY = os.path.join(ROOT, "src", "docker_sock_daemon.py")
-AOT_CACHE_DIR = os.path.join(ROOT, "aot-cache")
-IMAGES_DIR = os.path.join(ROOT, "images")
-CTRS_DIR = os.path.join(ROOT, "containers")
+AOT_CACHE_DIR = os.path.join(STATE_DIR, "aot-cache")
+IMAGES_DIR = os.path.join(STATE_DIR, "images")
+CTRS_DIR = os.path.join(STATE_DIR, "containers")
 libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
 
 def _resolve_ipc_dir() -> str:
@@ -986,7 +999,11 @@ def main():
     if len(sys.argv) > 2 and sys.argv[1] == "_detached-supervise":
         _run_detached_supervisor(sys.argv[2:])
         return
-    p = argparse.ArgumentParser(prog="orbi", description="Zero-VM, Zero-Rosetta Multi-Arch Container Runtime for Apple Silicon")
+    if len(sys.argv) == 2 and sys.argv[1] in ("--version", "-V", "version"):
+        print(f"orbital {VERSION} (arm64-apple-darwin; HVF + Blink JIT; zero-VM)")
+        return
+    p = argparse.ArgumentParser(prog="orbital", description="Orbital — Bare-Metal Linux & Windows Containers for Apple Silicon (Zero VM, Zero Rosetta)")
+    p.add_argument("-V", "--version", action="version", version=f"orbital {VERSION}")
     sub = p.add_subparsers(dest="subcmd", required=True)
 
     s_img = sub.add_parser("images", help="List available Linux & Windows base images")
@@ -1006,7 +1023,7 @@ def main():
     s_aot.set_defaults(func=cmd_aot)
 
     s_dm = sub.add_parser("daemon", help="Serve Drop-In Docker Engine REST API over Unix socket")
-    s_dm.add_argument("--socket", default=os.path.join(ROOT, "run", "docker.sock"))
+    s_dm.add_argument("--socket", default=os.path.join(STATE_DIR, "run", "docker.sock"))
     s_dm.set_defaults(func=cmd_daemon)
 
     s_bld = sub.add_parser("build", help="Build a container image from a Dockerfile using APFS CoW + Seatbelt")

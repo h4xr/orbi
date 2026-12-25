@@ -1,7 +1,9 @@
 # Build & compiled native Mach-O outputs
 /build/
+/dist/
 /aot-cache/
 /run/
+/bin/orbital
 /bin/orbi
 /bin/orbi-linux-*
 /bin/orbi-win*

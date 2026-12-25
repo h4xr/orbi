@@ -18,11 +18,23 @@ import subprocess
 import sys
 import time
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ORBI_CLI = os.path.join(ROOT, "bin", "orbi")
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+def _resolve_state_dir() -> str:
+    ov = os.environ.get("ORBITAL_HOME") or os.environ.get("ORBI_HOME")
+    if ov:
+        os.makedirs(ov, exist_ok=True)
+        return ov
+    if os.path.isdir(os.path.join(ROOT, "vendor")):
+        return ROOT
+    d = os.path.join(os.path.expanduser("~"), ".orbital")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+STATE_DIR = _resolve_state_dir()
+ORBI_CLI = os.path.join(ROOT, "bin", "orbital") if os.path.exists(os.path.join(ROOT, "bin", "orbital")) else os.path.join(ROOT, "bin", "orbi")
 SECRET_PROXY_PY = os.path.join(ROOT, "src", "secret_proxy.py")
-IMAGES_DIR = os.path.join(ROOT, "images")
-CTRS_DIR = os.path.join(ROOT, "containers")
+IMAGES_DIR = os.path.join(STATE_DIR, "images")
+CTRS_DIR = os.path.join(STATE_DIR, "containers")
 libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
 
 

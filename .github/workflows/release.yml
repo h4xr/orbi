@@ -1,0 +1,40 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release-darwin-arm64:
+    name: Package Apple Silicon Release
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig
+        run: brew install zig
+
+      - name: Package release archive
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          python3 scripts/package_release.py "$VERSION"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          TARBALL="dist/orbital-${VERSION}-darwin-arm64.tar.gz"
+          shasum -a 256 "$TARBALL" > "${TARBALL}.sha256"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "Release $GITHUB_REF_NAME already published."
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              "$TARBALL" "${TARBALL}.sha256" \
+              --title "Orbital ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi
