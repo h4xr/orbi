@@ -562,7 +562,7 @@ static int VfsTraverseStackBuild(struct VfsInfo **stack, const char *path,
     unassert(!VfsAcquireInfo(&g_initialrootinfo, stack));
   }
   if (root == NULL) {
-    root = &g_initialrootinfo;
+    root = g_rootinfo ? g_rootinfo : &g_initialrootinfo;
   }
   while (*path) {
     if (!S_ISDIR((*stack)->mode)) {
@@ -596,7 +596,9 @@ static int VfsTraverseStackBuild(struct VfsInfo **stack, const char *path,
         continue;
       }
       if (!strcmp(filename, "..")) {
-        if (*stack != root && (*stack)->parent != NULL) {
+        if (*stack != root &&
+            ((*stack)->dev != root->dev || (*stack)->ino != root->ino) &&
+            (*stack)->parent != NULL) {
           unassert(!VfsAcquireInfo((*stack)->parent, &next));
           unassert(!VfsFreeInfo(*stack));
           *stack = next;
@@ -649,7 +651,7 @@ int VfsTraverse(const char *path, struct VfsInfo **output, bool follow) {
     efault();
     return -1;
   }
-  root = NULL;
+  root = g_rootinfo;
   if (path[0] != '/') {
     unassert(!VfsAcquireInfo(g_cwdinfo, output));
   } else {
@@ -1054,10 +1056,16 @@ static int VfsHandleDirfdName(int dirfd, const char *name,
   if (VfsTraverseStackBuild(&dir, parentname, g_rootinfo, true, 0) == -1) {
     goto cleananddie;
   }
-  if (!strcmp(q, "..") && dir->parent) {
-    unassert(!VfsAcquireInfo(dir->parent, &tmp));
-    unassert(!VfsFreeInfo(dir));
-    dir = tmp;
+  if ((!strcmp(q, "..") || !strncmp(q, "../", 3))) {
+    if (dir != g_rootinfo &&
+        (!g_rootinfo || dir->dev != g_rootinfo->dev || dir->ino != g_rootinfo->ino) &&
+        dir->parent) {
+      unassert(!VfsAcquireInfo(dir->parent, &tmp));
+      unassert(!VfsFreeInfo(dir));
+      dir = tmp;
+    }
+    memcpy(leaf, ".", 2);
+  } else if (!strcmp(q, "./")) {
     memcpy(leaf, ".", 2);
   } else {
     memcpy(leaf, q, p - q + 1);
@@ -1123,7 +1131,7 @@ static int VfsHandleDirfdSymlink(struct VfsInfo **dir,
       memmove(name, s, buf + linklen - s + 1);
       *s = '\0';
       if (s != buf) {
-        if (VfsTraverseStackBuild(dir, buf, NULL, true, 0) == -1) {
+        if (VfsTraverseStackBuild(dir, buf, g_rootinfo, true, 0) == -1) {
           goto cleananddie;
         }
       }
@@ -1151,6 +1159,10 @@ int VfsUnlink(int dirfd, const char *name, int flags) {
   }
   if (VfsHandleDirfdName(dirfd, name, &dir, newname) == -1) {
     return -1;
+  }
+  {
+    size_t nl = strlen(newname);
+    while (nl > 1 && newname[nl - 1] == '/') newname[--nl] = '\0';
   }
   unassert(!VfsTraverseMount(&dir, newname));
   if (dir->device && (dir->device->flags & MS_RDONLY_LINUX)) {
@@ -1180,6 +1192,10 @@ int VfsMkdir(int dirfd, const char *name, mode_t mode) {
   }
   if (VfsHandleDirfdName(dirfd, name, &dir, newname) == -1) {
     return -1;
+  }
+  {
+    size_t nl = strlen(newname);
+    while (nl > 1 && newname[nl - 1] == '/') newname[--nl] = '\0';
   }
   unassert(!VfsTraverseMount(&dir, newname));
   if (dir->device && (dir->device->flags & MS_RDONLY_LINUX)) {
@@ -1234,7 +1250,15 @@ int VfsOpen(int dirfd, const char *name, int flags, int mode) {
   if (VfsHandleDirfdName(dirfd, name, &dir, newname) == -1) {
     return -1;
   }
-  if (!(flags & O_NOFOLLOW)) {
+  bool trailing_slash = false;
+  {
+    size_t nl = strlen(newname);
+    if (nl > 1 && newname[nl - 1] == '/') {
+      trailing_slash = true;
+      while (nl > 1 && newname[nl - 1] == '/') newname[--nl] = '\0';
+    }
+  }
+  if (trailing_slash || !(flags & O_NOFOLLOW)) {
     ret = VfsHandleDirfdSymlink(&dir, newname);
   }
   unassert(!VfsTraverseMount(&dir, newname));
@@ -1244,7 +1268,9 @@ int VfsOpen(int dirfd, const char *name, int flags, int mode) {
       errno = EROFS;
       ret = -1;
     } else if (dir->device->ops->Open) {
-      if (dir->device->ops->Open(dir, newname, flags, mode, &out) == -1) {
+      if (dir->device->ops->Open(dir, newname,
+                                 trailing_slash ? (flags | O_DIRECTORY) : flags,
+                                 mode, &out) == -1) {
         ret = -1;
       } else {
         ret = VfsAddFd(out);
@@ -1366,13 +1392,25 @@ int VfsStat(int dirfd, const char *name, struct stat *st, int flags) {
   if (VfsHandleDirfdName(dirfd, name, &dir, newname) == -1) {
     return -1;
   }
-  if (!(flags & AT_SYMLINK_NOFOLLOW)) {
+  bool trailing_slash = false;
+  {
+    size_t nl = strlen(newname);
+    if (nl > 1 && newname[nl - 1] == '/') {
+      trailing_slash = true;
+      while (nl > 1 && newname[nl - 1] == '/') newname[--nl] = '\0';
+    }
+  }
+  if (trailing_slash || !(flags & AT_SYMLINK_NOFOLLOW)) {
     ret = VfsHandleDirfdSymlink(&dir, newname);
   }
   unassert(!VfsTraverseMount(&dir, newname));
   if (ret != -1) {
     if (dir->device->ops->Stat) {
-      ret = dir->device->ops->Stat(dir, newname, st, flags);
+      ret = dir->device->ops->Stat(dir, newname, st,
+                                   trailing_slash ? (flags & ~AT_SYMLINK_NOFOLLOW) : flags);
+      if (ret == 0 && trailing_slash && !S_ISDIR(st->st_mode)) {
+        ret = enotdir();
+      }
     } else {
       ret = eperm();
     }
@@ -1442,6 +1480,11 @@ int VfsRename(int olddirfd, const char *oldname, int newdirfd,
   if (VfsHandleDirfdName(newdirfd, newname, &newdir, newnewname) == -1) {
     unassert(!VfsFreeInfo(olddir));
     return -1;
+  }
+  {
+    size_t l1 = strlen(newoldname), l2 = strlen(newnewname);
+    while (l1 > 1 && newoldname[l1 - 1] == '/') newoldname[--l1] = '\0';
+    while (l2 > 1 && newnewname[l2 - 1] == '/') newnewname[--l2] = '\0';
   }
   unassert(!VfsTraverseMount(&olddir, newoldname));
   unassert(!VfsTraverseMount(&newdir, newnewname));

@@ -395,7 +395,7 @@ void OrbiEnterSandboxIfConfigured(const char *rootfs_prefix) {
       "(allow signal (target self))\n"
       "(allow signal (target children))\n"
       "%s"
-      "(allow file-read-metadata (literal \"/\") (literal \"/private\"))\n"
+      "(allow file-read-metadata (literal \"/\") (literal \"/private\") (literal \"/dev\"))\n"
       "%s"
       "%s"
       "(allow file-read* file-write*\n"

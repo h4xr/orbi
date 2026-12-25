@@ -70,6 +70,93 @@ static bool HostfsOverlayWhiteoutPath(const char *upper, size_t upperlen,
   return n > 0 && n < VFS_PATH_MAX;
 }
 
+static bool HostfsIsLowerHidden(struct HostfsDevice *hd, const char *rel,
+                                bool check_self_opq) {
+  if (!hd->upper || !rel || !rel[0]) return false;
+  if (strcmp(rel, "/") == 0) {
+    if (!check_self_opq) return false;
+    char ropq[VFS_PATH_MAX];
+    struct stat st;
+    snprintf(ropq, VFS_PATH_MAX, "%.*s/.wh..wh..opq", (int)hd->upperlen, hd->upper);
+    return lstat(ropq, &st) == 0;
+  }
+  size_t len = strlen(rel);
+  char pref[VFS_PATH_MAX];
+  if (len >= sizeof(pref)) return false;
+  for (size_t i = 1; i <= len; ++i) {
+    if (rel[i] == '/' || rel[i] == '\0') {
+      bool is_self = (rel[i] == '\0');
+      memcpy(pref, rel, i);
+      pref[i] = '\0';
+      char up[VFS_PATH_MAX], wh[VFS_PATH_MAX], opq[VFS_PATH_MAX];
+      struct stat ust, whst, opqst;
+      snprintf(up, VFS_PATH_MAX, "%.*s%s", (int)hd->upperlen, hd->upper, pref);
+      bool up_exists = (lstat(up, &ust) == 0);
+      if (!up_exists && HostfsOverlayWhiteoutPath(hd->upper, hd->upperlen, pref, wh) &&
+          lstat(wh, &whst) == 0) {
+        return true;
+      }
+      if ((!is_self || check_self_opq) && up_exists && S_ISDIR(ust.st_mode)) {
+        snprintf(opq, VFS_PATH_MAX, "%s/.wh..wh..opq", up);
+        if (lstat(opq, &opqst) == 0) return true;
+      }
+    }
+  }
+  return false;
+}
+
+static bool HostfsIsMergedDirEmpty(struct HostfsDevice *hd, const char *rel) {
+  const char *rsub = (strcmp(rel, "/") == 0) ? "" : rel;
+  char upath[VFS_PATH_MAX], lpath[VFS_PATH_MAX];
+  snprintf(upath, VFS_PATH_MAX, "%.*s%s", (int)hd->upperlen, hd->upper, rsub);
+  snprintf(lpath, VFS_PATH_MAX, "%.*s%s", (int)hd->sourcelen, hd->source, rsub);
+
+  DIR *ud = opendir(upath);
+  if (ud) {
+    struct dirent *de;
+    while ((de = readdir(ud)) != NULL) {
+      if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+      if (strncmp(de->d_name, ".wh.", 4) == 0) continue;
+      closedir(ud);
+      return false;
+    }
+    closedir(ud);
+  }
+  if (!HostfsIsLowerHidden(hd, rel, true)) {
+    DIR *ld = opendir(lpath);
+    if (ld) {
+      struct dirent *de;
+      while ((de = readdir(ld)) != NULL) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        char whc[VFS_PATH_MAX];
+        struct stat st;
+        snprintf(whc, VFS_PATH_MAX, "%.*s%s/.wh.%s",
+                 (int)hd->upperlen, hd->upper, rsub, de->d_name);
+        if (lstat(whc, &st) != 0) {
+          closedir(ld);
+          return false;
+        }
+      }
+      closedir(ld);
+    }
+  }
+  return true;
+}
+
+static void HostfsCleanWhInUpperDir(const char *upath) {
+  DIR *ud = opendir(upath);
+  if (!ud) return;
+  struct dirent *de;
+  while ((de = readdir(ud)) != NULL) {
+    if (strncmp(de->d_name, ".wh.", 4) == 0) {
+      char fp[VFS_PATH_MAX];
+      snprintf(fp, VFS_PATH_MAX, "%s/%s", upath, de->d_name);
+      (void)unlink(fp);
+    }
+  }
+  closedir(ud);
+}
+
 static void HostfsOverlayCopyFile(const char *src, const char *dst, mode_t mode) {
 #ifdef __APPLE__
   if (clonefile(src, dst, 0) == 0) return;
@@ -132,6 +219,7 @@ static ssize_t HostfsResolveOverlay(struct VfsInfo *dir, const char *name,
   }
   bool has_wh = HostfsOverlayWhiteoutPath(hd->upper, hd->upperlen, rel, wh) &&
                 lstat(wh, &whst) == 0;
+  bool lower_hidden = HostfsIsLowerHidden(hd, rel, false);
   bool has_up = (lstat(upath, &ust) == 0);
 
   if (!for_write) {
@@ -140,7 +228,7 @@ static ssize_t HostfsResolveOverlay(struct VfsInfo *dir, const char *name,
       memcpy(hostname, upath, ulen + 1);
       return (ssize_t)ulen;
     }
-    if (rsub[0] != '\0' && has_wh) {
+    if (rsub[0] != '\0' && lower_hidden) {
       /* Return nonexistent upper path so openat/fstatat yields ENOENT cleanly */
       size_t ulen = strlen(upath);
       memcpy(hostname, upath, ulen + 1);
@@ -152,7 +240,7 @@ static ssize_t HostfsResolveOverlay(struct VfsInfo *dir, const char *name,
   }
 
   HostfsOverlayMkdirParents(upath, hd->upperlen);
-  if (!has_up && !has_wh && copy_up_existing && lstat(lpath, &lst) == 0) {
+  if (!has_up && !lower_hidden && copy_up_existing && lstat(lpath, &lst) == 0) {
     if (S_ISDIR(lst.st_mode)) {
       (void)mkdir(upath, lst.st_mode & 07777);
     } else {
@@ -165,6 +253,20 @@ static ssize_t HostfsResolveOverlay(struct VfsInfo *dir, const char *name,
   size_t ulen = strlen(upath);
   memcpy(hostname, upath, ulen + 1);
   return (ssize_t)ulen;
+}
+
+static u64 HostfsHash(u64 parent, const char *data, size_t size);
+
+static u64 HostfsComputeIno(struct VfsInfo *dir, const char *name,
+                            const struct stat *st) {
+  struct HostfsDevice *hd = (struct HostfsDevice *)dir->device->data;
+  if (hd->upper != NULL && S_ISDIR(st->st_mode)) {
+    char rel[VFS_PATH_MAX];
+    if (HostfsBuildRelPath(dir, name, rel) != -1) {
+      return HostfsHash(1, rel, strlen(rel));
+    }
+  }
+  return HostfsHash(st->st_dev, (const char *)&st->st_ino, sizeof(st->st_ino));
 }
 
 static u64 HostfsHash(u64 parent, const char *data, size_t size) {
@@ -241,8 +343,9 @@ int HostfsInit(const char *source, u64 flags, const void *data,
   (*mount)->root->data = hostfsrootinfo;
   hostfsrootinfo->mode = st.st_mode;
   (*mount)->root->mode = st.st_mode;
-  (*mount)->root->ino =
-      HostfsHash(st.st_dev, (const char *)&st.st_ino, sizeof(st.st_ino));
+  (*mount)->root->ino = hostdevice->upper
+      ? HostfsHash(1, "/", 1)
+      : HostfsHash(st.st_dev, (const char *)&st.st_ino, sizeof(st.st_ino));
   // Weak reference.
   (*device)->root = (*mount)->root;
   VFS_LOGF("Mounted a hostfs device for \"%s\"", source);
@@ -498,20 +601,32 @@ int HostfsFinddir(struct VfsInfo *parent, const char *name,
   if (VfsCreateInfo(output) == -1) {
     goto cleananddie;
   }
-  (*output)->name = strdup(name);
-  if ((*output)->name == NULL) {
-    enomem();
-    goto cleananddie;
+  bool self_dot = (!strcmp(name, ".") ||
+                   (!strcmp(name, "/") &&
+                    (parent == parent->device->root ||
+                     parent->ino == parent->device->root->ino)));
+  if (self_dot) {
+    (*output)->name = parent->name ? strdup(parent->name) : NULL;
+    (*output)->namelen = parent->namelen;
+  } else {
+    (*output)->name = strdup(name);
+    if ((*output)->name == NULL) {
+      enomem();
+      goto cleananddie;
+    }
+    (*output)->namelen = strlen(name);
   }
-  (*output)->namelen = strlen(name);
   (*output)->data = outputinfo;
   unassert(!VfsAcquireDevice(parent->device, &(*output)->device));
   (*output)->dev = parent->dev;
-  (*output)->ino =
-      HostfsHash(st.st_dev, (const char *)&st.st_ino, sizeof(st.st_ino));
+  (*output)->ino = self_dot ? parent->ino : HostfsComputeIno(parent, name, &st);
   (*output)->mode = st.st_mode;
   (*output)->refcount = 1;
-  unassert(!VfsAcquireInfo(parent, &(*output)->parent));
+  if (self_dot) {
+    if (parent->parent) unassert(!VfsAcquireInfo(parent->parent, &(*output)->parent));
+  } else {
+    unassert(!VfsAcquireInfo(parent, &(*output)->parent));
+  }
   return 0;
 cleananddie:
   if (*output) {
@@ -560,12 +675,16 @@ int HostfsTraverse(struct VfsInfo **dir, const char **path,
     if (nextpath == currentpath) {
       break;
     }
-    if (!strcmp(currentpath, ".")) {
+    currentnamelen = nextpath - currentpath;
+    if (currentnamelen == 1 && currentpath[0] == '.') {
       currentpath = nextpath;
       continue;
-    } else if (!strcmp(currentpath, "..")) {
+    } else if (currentnamelen == 2 && currentpath[0] == '.' &&
+               currentpath[1] == '.') {
       currentpath = nextpath;
-      if (*dir == root || (*dir)->parent == NULL) {
+      if (*dir == root ||
+          ((*dir)->dev == root->dev && (*dir)->ino == root->ino) ||
+          (*dir)->parent == NULL) {
         continue;
       }
       unassert(!VfsAcquireInfo((*dir)->parent, &next));
@@ -575,16 +694,17 @@ int HostfsTraverse(struct VfsInfo **dir, const char **path,
         *path = currentpath;
         return 0;
       }
-      if (hostpathlen > 0) {
-        --hostpathlen;
-        while (hostpathlen > 0 && hostpath[hostpathlen - 1] != '/') {
-          --hostpathlen;
+      if (((struct HostfsDevice *)(*dir)->device->data) == NULL ||
+          ((struct HostfsDevice *)(*dir)->device->data)->upper == NULL) {
+        hostpathlen = HostfsGetOptimalDirFdName(*dir, "", &hostfd, hostpath);
+        if (hostpathlen == -1) return -1;
+        if (hostpathlen > 0 && hostpath[hostpathlen - 1] != '/') {
+          hostpath[hostpathlen++] = '/';
+          hostpath[hostpathlen] = '\0';
         }
-        hostpath[hostpathlen] = '\0';
       }
       continue;
     }
-    currentnamelen = nextpath - currentpath;
     if (currentnamelen >= VFS_NAME_MAX) {
       enametoolong();
       goto cleananddie;
@@ -644,8 +764,7 @@ int HostfsTraverse(struct VfsInfo **dir, const char **path,
     next->data = nexthost;
     unassert(!VfsAcquireDevice((*dir)->device, &next->device));
     next->dev = currentdev;
-    next->ino =
-        HostfsHash(st.st_dev, (const char *)&st.st_ino, sizeof(st.st_ino));
+    next->ino = HostfsComputeIno(*dir, next->name, &st);
     next->mode = st.st_mode;
     next->refcount = 1;
     next->parent = *dir;
@@ -733,8 +852,8 @@ int HostfsMkdir(struct VfsInfo *parent, const char *name, mode_t mode) {
   struct HostfsDevice *hd = (struct HostfsDevice *)parent->device->data;
   VFS_LOGF("HostfsMkdir(%p, \"%s\", %d)", parent, name, mode);
   if (hd->upper != NULL) {
-    char existing[VFS_PATH_MAX];
-    struct stat est;
+    char existing[VFS_PATH_MAX], rel[VFS_PATH_MAX], lpath[VFS_PATH_MAX];
+    struct stat est, lst;
     if (HostfsResolveOverlay(parent, name, false, false, false, &hostfd, existing) != -1 &&
         lstat(existing, &est) == 0) {
       return eexist();
@@ -742,7 +861,20 @@ int HostfsMkdir(struct VfsInfo *parent, const char *name, mode_t mode) {
     if (HostfsResolveOverlay(parent, name, true, false, true, &hostfd, hostname) == -1) {
       return -1;
     }
-    return mkdirat(hostfd, hostname, mode);
+    if (mkdirat(hostfd, hostname, mode) == -1) {
+      return -1;
+    }
+    if (HostfsBuildRelPath(parent, name, rel) != -1) {
+      const char *rsub = (strcmp(rel, "/") == 0) ? "" : rel;
+      snprintf(lpath, VFS_PATH_MAX, "%.*s%s", (int)hd->sourcelen, hd->source, rsub);
+      if (lstat(lpath, &lst) == 0 && S_ISDIR(lst.st_mode)) {
+        char opq[VFS_PATH_MAX];
+        snprintf(opq, VFS_PATH_MAX, "%s/.wh..wh..opq", hostname);
+        int ofd = open(opq, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+        if (ofd >= 0) close(ofd);
+      }
+    }
+    return 0;
   }
   if (HostfsGetOptimalDirFdName(parent, name, &hostfd, hostname) == -1) {
     return -1;
@@ -787,6 +919,14 @@ int HostfsOpen(struct VfsInfo *parent, const char *name, int flags, int mode,
   hd = (struct HostfsDevice *)parent->device->data;
   if (hd->upper != NULL) {
     bool is_wr = (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
+    if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) {
+      char existing[VFS_PATH_MAX];
+      struct stat est;
+      if (HostfsResolveOverlay(parent, name, false, false, false, &hostfd, existing) != -1 &&
+          lstat(existing, &est) == 0) {
+        return eexist();
+      }
+    }
     if (HostfsResolveOverlay(parent, name, is_wr,
                              is_wr && !(flags & O_TRUNC),
                              (flags & O_CREAT) != 0,
@@ -811,19 +951,31 @@ int HostfsOpen(struct VfsInfo *parent, const char *name, int flags, int mode,
     goto cleananddie;
   }
   (*output)->data = outputinfo;
-  (*output)->name = strdup(name);
-  if ((*output)->name == NULL) {
-    enomem();
-    goto cleananddie;
+  bool self_dot = (!strcmp(name, ".") ||
+                   (!strcmp(name, "/") &&
+                    (parent == parent->device->root ||
+                     parent->ino == parent->device->root->ino)));
+  if (self_dot) {
+    (*output)->name = parent->name ? strdup(parent->name) : NULL;
+    (*output)->namelen = parent->namelen;
+  } else {
+    (*output)->name = strdup(name);
+    if ((*output)->name == NULL) {
+      enomem();
+      goto cleananddie;
+    }
+    (*output)->namelen = strlen(name);
   }
-  (*output)->namelen = strlen(name);
   unassert(!VfsAcquireDevice(parent->device, &(*output)->device));
   (*output)->dev = parent->dev;
-  (*output)->ino =
-      HostfsHash(st.st_dev, (const char *)&st.st_ino, sizeof(st.st_ino));
+  (*output)->ino = self_dot ? parent->ino : HostfsComputeIno(parent, name, &st);
   (*output)->mode = outputinfo->mode;
   (*output)->refcount = 1;
-  unassert(!VfsAcquireInfo(parent, &(*output)->parent));
+  if (self_dot) {
+    if (parent->parent) unassert(!VfsAcquireInfo(parent->parent, &(*output)->parent));
+  } else {
+    unassert(!VfsAcquireInfo(parent, &(*output)->parent));
+  }
   return 0;
 cleananddie:
   if (*output) {
@@ -837,12 +989,24 @@ cleananddie:
 int HostfsAccess(struct VfsInfo *parent, const char *name, mode_t mode,
                  int flags) {
   int hostfd;
+  struct stat st;
   char hostname[VFS_PATH_MAX];
   VFS_LOGF("HostfsAccess(%p, \"%s\", %d, %d)", parent, name, mode, flags);
   if (HostfsGetOptimalDirFdName(parent, name, &hostfd, hostname) == -1) {
     return -1;
   }
-  return faccessat(hostfd, hostname, mode, flags);
+  if (fstatat(hostfd, hostname, &st,
+              (flags & AT_SYMLINK_NOFOLLOW) ? AT_SYMLINK_NOFOLLOW : 0) == -1) {
+    return -1;
+  }
+  if ((mode & W_OK) && (parent->device->flags & MS_RDONLY_LINUX)) {
+    errno = EROFS;
+    return -1;
+  }
+  if ((mode & X_OK) && !S_ISDIR(st.st_mode) && !(st.st_mode & 0111)) {
+    return eacces();
+  }
+  return 0;
 }
 
 int HostfsStat(struct VfsInfo *parent, const char *name, struct stat *st,
@@ -855,8 +1019,7 @@ int HostfsStat(struct VfsInfo *parent, const char *name, struct stat *st,
   }
   ret = fstatat(hostfd, hostname, st, flags);
   if (ret != -1) {
-    st->st_ino =
-        HostfsHash(st->st_dev, (const char *)&st->st_ino, sizeof(st->st_ino));
+    st->st_ino = HostfsComputeIno(parent, name, st);
     st->st_dev = parent->dev;
   }
   return ret;
@@ -864,16 +1027,22 @@ int HostfsStat(struct VfsInfo *parent, const char *name, struct stat *st,
 
 int HostfsFstat(struct VfsInfo *info, struct stat *st) {
   struct HostfsInfo *hostinfo;
+  struct HostfsDevice *hd;
   int ret;
   VFS_LOGF("HostfsFstat(%p, %p)", info, st);
   if (info == NULL || st == NULL) {
     return efault();
   }
   hostinfo = (struct HostfsInfo *)info->data;
+  hd = info->device ? (struct HostfsDevice *)info->device->data : NULL;
   ret = fstat(hostinfo->filefd, st);
   if (ret != -1) {
-    st->st_ino =
-        HostfsHash(st->st_dev, (const char *)&st->st_ino, sizeof(st->st_ino));
+    if (hd && hd->upper != NULL && S_ISDIR(st->st_mode)) {
+      st->st_ino = info->ino;
+    } else {
+      st->st_ino =
+          HostfsHash(st->st_dev, (const char *)&st->st_ino, sizeof(st->st_ino));
+    }
     st->st_dev = info->dev;
   }
   return ret;
@@ -988,25 +1157,45 @@ int HostfsUnlink(struct VfsInfo *parent, const char *name, int flags) {
   VFS_LOGF("HostfsUnlink(%p, \"%s\")", parent, name);
   if (hd->upper != NULL) {
     char rel[VFS_PATH_MAX], upath[VFS_PATH_MAX], lpath[VFS_PATH_MAX], wh[VFS_PATH_MAX];
-    struct stat ust, lst, whst;
+    char merged[VFS_PATH_MAX];
+    struct stat mst, ust, lst;
     if (HostfsBuildRelPath(parent, name, rel) == -1) return -1;
+    if (HostfsResolveOverlay(parent, name, false, false, false, &hostfd, merged) == -1 ||
+        lstat(merged, &mst) == -1) {
+      return -1;
+    }
     const char *rsub = (strcmp(rel, "/") == 0) ? "" : rel;
     snprintf(upath, VFS_PATH_MAX, "%.*s%s", (int)hd->upperlen, hd->upper, rsub);
     snprintf(lpath, VFS_PATH_MAX, "%.*s%s", (int)hd->sourcelen, hd->source, rsub);
-    bool has_wh = HostfsOverlayWhiteoutPath(hd->upper, hd->upperlen, rel, wh) &&
-                  lstat(wh, &whst) == 0;
-    bool has_up = (lstat(upath, &ust) == 0);
-    bool has_lo = (!has_wh && lstat(lpath, &lst) == 0);
-    if (!has_up && !has_lo) return enoent();
-    if (has_up) {
-      if (unlinkat(AT_FDCWD, upath, flags) == -1) return -1;
+    bool rmdir_mode = (flags & AT_REMOVEDIR) != 0;
+    if (rmdir_mode) {
+      if (!S_ISDIR(mst.st_mode)) return enotdir();
+      if (strcmp(rel, "/") == 0) { errno = EBUSY; return -1; }
+      if (!HostfsIsMergedDirEmpty(hd, rel)) { errno = ENOTEMPTY; return -1; }
+      if (lstat(upath, &ust) == 0 && S_ISDIR(ust.st_mode)) {
+        HostfsCleanWhInUpperDir(upath);
+        if (rmdir(upath) == -1) return -1;
+      }
+      if (lstat(lpath, &lst) == 0 &&
+          HostfsOverlayWhiteoutPath(hd->upper, hd->upperlen, rel, wh)) {
+        HostfsOverlayMkdirParents(wh, hd->upperlen);
+        int wfd = open(wh, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+        if (wfd >= 0) close(wfd);
+      }
+      return 0;
+    } else {
+      if (S_ISDIR(mst.st_mode)) return eisdir();
+      if (lstat(upath, &ust) == 0) {
+        if (unlink(upath) == -1) return -1;
+      }
+      if (lstat(lpath, &lst) == 0 &&
+          HostfsOverlayWhiteoutPath(hd->upper, hd->upperlen, rel, wh)) {
+        HostfsOverlayMkdirParents(wh, hd->upperlen);
+        int wfd = open(wh, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+        if (wfd >= 0) close(wfd);
+      }
+      return 0;
     }
-    if (lstat(lpath, &lst) == 0 && HostfsOverlayWhiteoutPath(hd->upper, hd->upperlen, rel, wh)) {
-      HostfsOverlayMkdirParents(wh, hd->upperlen);
-      int wfd = open(wh, O_CREAT | O_WRONLY | O_TRUNC, 0600);
-      if (wfd >= 0) close(wfd);
-    }
-    return 0;
   }
   if (HostfsGetOptimalDirFdName(parent, name, &hostfd, hostname) == -1) {
     return -1;
@@ -1365,17 +1554,21 @@ int HostfsOpendir(struct VfsInfo *info, struct VfsInfo **output) {
       snprintf(lpath, VFS_PATH_MAX, "%.*s%s", (int)hd->sourcelen, hd->source, rsub);
       struct stat ust, lst;
       if (rsub[0] == '\0' && stat(upath, &ust) == 0 && S_ISDIR(ust.st_mode)) {
-        /* Root "/" opened lower (`source`); iterate upper in `lower_dirstream`?
-         * Swap so `dirstream` = upper (first) and `lower_dirstream` = existing lower! */
         DIR *ud = opendir(upath);
         if (ud) {
           hostinfo->overlay_rel = strdup("");
-          hostinfo->lower_dirstream = hostinfo->dirstream;
+          if (!HostfsIsLowerHidden(hd, "/", true)) {
+            hostinfo->lower_dirstream = hostinfo->dirstream;
+          } else {
+            closedir(hostinfo->dirstream);
+            hostinfo->lower_dirstream = NULL;
+          }
           hostinfo->dirstream = ud;
         }
       } else if (stat(upath, &ust) == 0 && S_ISDIR(ust.st_mode)) {
         hostinfo->overlay_rel = strdup(rsub);
-        if (stat(lpath, &lst) == 0 && S_ISDIR(lst.st_mode)) {
+        if (!HostfsIsLowerHidden(hd, rsub, true) &&
+            stat(lpath, &lst) == 0 && S_ISDIR(lst.st_mode)) {
           hostinfo->lower_dirstream = opendir(lpath);
         }
       }
@@ -1545,7 +1738,71 @@ int HostfsConnect(struct VfsInfo *info, const struct sockaddr *addr,
   }
   hostinfo = (struct HostfsInfo *)info->data;
   ret = connect(hostinfo->filefd, addr, addrlen);
-  if (ret == 0) {
+#ifdef __APPLE__
+  if (ret == -1 && errno == EADDRNOTAVAIL &&
+      (addr->sa_family == AF_INET || addr->sa_family == AF_INET6)) {
+    bool is_loop = false;
+    uint16_t dport_net = 0;
+    if (addr->sa_family == AF_INET) {
+      const struct sockaddr_in *d4 = (const struct sockaddr_in *)addr;
+      is_loop = ((ntohl(d4->sin_addr.s_addr) >> 24) == 127U);
+      dport_net = d4->sin_port;
+    } else {
+      const struct sockaddr_in6 *d6 = (const struct sockaddr_in6 *)addr;
+      const uint8_t *b = d6->sin6_addr.s6_addr;
+      static const uint8_t v4m[12] = {0,0,0,0,0,0,0,0,0,0,0xff,0xff};
+      static const uint8_t lo6[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
+      is_loop = (memcmp(b, v4m, 12) == 0 && b[12] == 127) || (memcmp(b, lo6, 16) == 0);
+      dport_net = d6->sin6_port;
+    }
+    struct sockaddr_storage loc_ss;
+    socklen_t llen = sizeof(loc_ss);
+    uint16_t lport = 1;
+    memset(&loc_ss, 0, sizeof(loc_ss));
+    if (getsockname(hostinfo->filefd, (struct sockaddr *)&loc_ss, &llen) == 0) {
+      lport = (loc_ss.ss_family == AF_INET6)
+                  ? ((struct sockaddr_in6 *)&loc_ss)->sin6_port
+                  : ((struct sockaddr_in *)&loc_ss)->sin_port;
+    }
+    if (is_loop && lport == 0) {
+      static _Atomic uint32_t s_eph_cur = 0;
+      uint32_t exp0 = 0;
+      uint32_t init_seed = (((uint32_t)getpid() * 2654435761U) % 38000U) + 1U;
+      atomic_compare_exchange_strong(&s_eph_cur, &exp0, init_seed);
+      int one = 1;
+      (void)setsockopt(hostinfo->filefd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+      (void)setsockopt(hostinfo->filefd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+      for (int tr = 0; tr < 4096; ++tr) {
+        uint32_t idx = atomic_fetch_add_explicit(&s_eph_cur, 1U, memory_order_relaxed) % 38000U;
+        uint16_t p = (uint16_t)(10240U + idx);
+        if (htons(p) == dport_net) continue;
+        int brc = -1;
+        if (addr->sa_family == AF_INET) {
+          struct sockaddr_in b4;
+          memset(&b4, 0, sizeof(b4));
+          b4.sin_len = sizeof(b4);
+          b4.sin_family = AF_INET;
+          b4.sin_addr.s_addr = ((const struct sockaddr_in *)addr)->sin_addr.s_addr;
+          b4.sin_port = htons(p);
+          brc = bind(hostinfo->filefd, (struct sockaddr *)&b4, sizeof(b4));
+        } else {
+          struct sockaddr_in6 b6;
+          memset(&b6, 0, sizeof(b6));
+          b6.sin6_len = sizeof(b6);
+          b6.sin6_family = AF_INET6;
+          b6.sin6_addr = ((const struct sockaddr_in6 *)addr)->sin6_addr;
+          b6.sin6_port = htons(p);
+          brc = bind(hostinfo->filefd, (struct sockaddr *)&b6, sizeof(b6));
+        }
+        if (brc == 0) {
+          ret = connect(hostinfo->filefd, addr, addrlen);
+          break;
+        }
+      }
+    }
+  }
+#endif
+  if (ret == 0 || (ret == -1 && errno == EINPROGRESS)) {
     hostinfo->socketfamily = addr->sa_family;
   }
   return ret;
@@ -1856,17 +2113,25 @@ int HostfsRename(struct VfsInfo *oldinfo, const char *oldname,
   struct HostfsDevice *hd = (struct HostfsDevice *)oldinfo->device->data;
   VFS_LOGF("HostfsRename(%p, %s, %p, %s)", oldinfo, oldname, newinfo, newname);
   if (hd->upper != NULL && oldinfo->device == newinfo->device) {
-    char orel[VFS_PATH_MAX], lpath[VFS_PATH_MAX], wh[VFS_PATH_MAX];
-    struct stat lst;
+    char orel[VFS_PATH_MAX], merged[VFS_PATH_MAX], lpath[VFS_PATH_MAX], wh[VFS_PATH_MAX];
+    struct stat mst, lst;
     if (HostfsBuildRelPath(oldinfo, oldname, orel) == -1) return -1;
+    if (HostfsResolveOverlay(oldinfo, oldname, false, false, false, &oldhostfd, merged) == -1 ||
+        lstat(merged, &mst) == -1) {
+      return -1;
+    }
+    const char *rsub = (strcmp(orel, "/") == 0) ? "" : orel;
+    snprintf(lpath, VFS_PATH_MAX, "%.*s%s", (int)hd->sourcelen, hd->source, rsub);
+    if (S_ISDIR(mst.st_mode) && !HostfsIsLowerHidden(hd, orel, true) &&
+        lstat(lpath, &lst) == 0 && S_ISDIR(lst.st_mode)) {
+      return exdev();
+    }
     if (HostfsResolveOverlay(oldinfo, oldname, true, true, false, &oldhostfd, oldhostname) == -1)
       return -1;
     if (HostfsResolveOverlay(newinfo, newname, true, false, true, &newhostfd, newhostname) == -1)
       return -1;
     if (renameat(oldhostfd, oldhostname, newhostfd, newhostname) == -1)
       return -1;
-    const char *rsub = (strcmp(orel, "/") == 0) ? "" : orel;
-    snprintf(lpath, VFS_PATH_MAX, "%.*s%s", (int)hd->sourcelen, hd->source, rsub);
     if (lstat(lpath, &lst) == 0 && HostfsOverlayWhiteoutPath(hd->upper, hd->upperlen, orel, wh)) {
       HostfsOverlayMkdirParents(wh, hd->upperlen);
       int wfd = open(wh, O_CREAT | O_WRONLY | O_TRUNC, 0600);
@@ -1922,6 +2187,12 @@ int HostfsSymlink(const char *target, struct VfsInfo *info, const char *name) {
   struct HostfsDevice *hd = (struct HostfsDevice *)info->device->data;
   VFS_LOGF("HostfsSymlink(%s, %p, %s)", target, info, name);
   if (hd->upper != NULL) {
+    char existing[VFS_PATH_MAX];
+    struct stat est;
+    if (HostfsResolveOverlay(info, name, false, false, false, &hostfd, existing) != -1 &&
+        lstat(existing, &est) == 0) {
+      return eexist();
+    }
     if (HostfsResolveOverlay(info, name, true, false, true, &hostfd, hostname) == -1)
       return -1;
     return symlinkat(target, hostfd, hostname);

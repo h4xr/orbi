@@ -538,19 +538,22 @@ static uint64_t *GetL3SlotLocked(uint64_t va, bool create) {
   uint64_t i2 = (va >> 21) & 0x1ff;
   uint64_t i3 = (va >> 12) & 0x1ff;
 
-  if (!(l0[i0] & 1)) {
+  if (!(atomic_load_explicit((_Atomic uint64_t *)&l0[i0], memory_order_acquire) & 1)) {
     if (!create) return NULL;
-    l0[i0] = AllocPtTableLocked() | 3ULL;
+    uint64_t npt = AllocPtTableLocked() | 3ULL;
+    atomic_store_explicit((_Atomic uint64_t *)&l0[i0], npt, memory_order_release);
   }
   uint64_t *l1 = (uint64_t *)(g_ram + ((l0[i0] & 0xfffffffff000ULL) - IPA_BASE));
-  if (!(l1[i1] & 1)) {
+  if (!(atomic_load_explicit((_Atomic uint64_t *)&l1[i1], memory_order_acquire) & 1)) {
     if (!create) return NULL;
-    l1[i1] = AllocPtTableLocked() | 3ULL;
+    uint64_t npt = AllocPtTableLocked() | 3ULL;
+    atomic_store_explicit((_Atomic uint64_t *)&l1[i1], npt, memory_order_release);
   }
   uint64_t *l2 = (uint64_t *)(g_ram + ((l1[i1] & 0xfffffffff000ULL) - IPA_BASE));
-  if (!(l2[i2] & 1)) {
+  if (!(atomic_load_explicit((_Atomic uint64_t *)&l2[i2], memory_order_acquire) & 1)) {
     if (!create) return NULL;
-    l2[i2] = AllocPtTableLocked() | 3ULL;
+    uint64_t npt = AllocPtTableLocked() | 3ULL;
+    atomic_store_explicit((_Atomic uint64_t *)&l2[i2], npt, memory_order_release);
   }
   uint64_t *l3 = (uint64_t *)(g_ram + ((l2[i2] & 0xfffffffff000ULL) - IPA_BASE));
   return &l3[i3];
@@ -599,7 +602,7 @@ static void MapGuestRangeLocked(uint64_t va_start, size_t len, int prot) {
       }
       ipa = AllocDataFrameLocked();
     }
-    *slot = MakePte(ipa, true, prot);
+    atomic_store_explicit((_Atomic uint64_t *)slot, MakePte(ipa, true, prot), memory_order_release);
   }
   if (want_contig && saved_free) {
     struct FreeFrame **tail = &g_free_frames;
@@ -802,30 +805,30 @@ static bool HvfFaultInLazyClusterLocked(uint64_t va_page, int max_pages) {
   if (c_end > v.end) c_end = v.end;
 
   for (uint64_t pva = va_page; pva < c_end; pva += 4096ULL) {
-    uint64_t *slot = GetL3SlotLocked(pva, false);
-    if (slot && ((*slot & 1) || (*slot & (1ULL << 55)))) {
+    uint64_t *slot = GetL3SlotLocked(pva, true);
+    uint64_t cur_pte = atomic_load_explicit((_Atomic uint64_t *)slot, memory_order_acquire);
+    if ((cur_pte & 1) || (cur_pte & (1ULL << 55))) {
       if (pva == va_page) return true;
       break;
     }
-    MapGuestRangeLocked(pva, 4096, v.prot | PROT_WRITE);
+    /* CRITICAL: Allocate & populate private frame + broadcast inner-shareable I-cache
+     * invalidation BEFORE publishing a valid L3 PTE, so sibling vCPU threads on other
+     * M-series cores can NEVER execute zero/partial bytes or stale I-cache lines! */
+    uint64_t ipa = AllocDataFrameLocked();
+    uint8_t *hp = g_ram + (ipa - IPA_BASE);
     if (fmap && pva < v.valid_end) {
       uint64_t foff = v.file_off + (pva - v.start);
       if (foff < fsz) {
         size_t avail_v = (size_t)(v.valid_end - pva);
         size_t copy_n = avail_v < 4096 ? avail_v : 4096;
         if (copy_n > fsz - foff) copy_n = (size_t)(fsz - foff);
-        uint64_t *mslot = GetL3SlotLocked(pva, false);
-        if (mslot && (*mslot & 1)) {
-          uint64_t ipa = *mslot & 0xfffffffff000ULL;
-          uint8_t *hp = g_ram + (ipa - IPA_BASE);
-          memcpy(hp, fmap + foff, copy_n);
-          if (v.prot & PROT_EXEC) sys_icache_invalidate(hp, 4096);
-        }
+        memcpy(hp, fmap + foff, copy_n);
       }
     }
-    if (!(v.prot & PROT_WRITE)) {
-      ProtectGuestRangeLocked(pva, 4096, v.prot);
+    if (v.prot & PROT_EXEC) {
+      sys_icache_invalidate(hp, 4096);
     }
+    atomic_store_explicit((_Atomic uint64_t *)slot, MakePte(ipa, true, v.prot), memory_order_release);
   }
   return true;
 }
@@ -900,10 +903,19 @@ static int ReadGuestStr(uint64_t va, char *out, size_t cap) {
 }
 
 static void FlushGuestTlbOnVcpu(hv_vcpu_t vcpu, uint64_t resume_el0_pc, uint64_t saved_spsr) {
-  /* Execute EL1 `dsb ishst; tlbi vmalle1is; dsb ish; isb; hvc #1` at VBAR_VA + 0x800 */
+  /* Execute EL1 `dsb ishst; tlbi vmalle1is; dsb ish; isb; hvc #0x44` at VBAR_VA + 0x800.
+   * Zero X0 before HVC so Apple HVF SMCCC fast-call handling never intercepts X0, and
+   * loop across any concurrent HV_EXIT_REASON_CANCELED signal wakeup! */
+  uint64_t saved_x0 = 0, cur_pc = 0;
+  hv_vcpu_get_reg(vcpu, HV_REG_X0, &saved_x0);
+  hv_vcpu_set_reg(vcpu, HV_REG_X0, 0ULL);
   hv_vcpu_set_reg(vcpu, HV_REG_CPSR, 0x3c5ULL); /* EL1h, DAIF masked */
   hv_vcpu_set_reg(vcpu, HV_REG_PC, VBAR_VA + 0x800ULL);
-  hv_vcpu_run(vcpu);
+  do {
+    hv_vcpu_run(vcpu);
+    hv_vcpu_get_reg(vcpu, HV_REG_PC, &cur_pc);
+  } while (cur_pc >= VBAR_VA + 0x800ULL && cur_pc <= VBAR_VA + 0x810ULL);
+  hv_vcpu_set_reg(vcpu, HV_REG_X0, saved_x0);
   /* Resume directly in EL0t at resume_el0_pc with preserved NZCV flags */
   hv_vcpu_set_reg(vcpu, HV_REG_CPSR, saved_spsr & 0xf0000000ULL);
   hv_vcpu_set_reg(vcpu, HV_REG_PC, resume_el0_pc);
@@ -949,6 +961,92 @@ static bool HvfOverlayWhiteoutPath(const char *norm_guest, char wh[PATH_MAX]) {
   return n > 0 && n < PATH_MAX;
 }
 
+/* Returns true if lower `g_rootfs` path `norm_guest` (or its directory contents when
+ * `check_self_opq` is true) is hidden by a `.wh.<seg>` whiteout or `.wh..wh..opq` opaque dir. */
+static bool HvfIsLowerHidden(const char *norm_guest, bool check_self_opq) {
+  if (!g_upper_dir[0] || !norm_guest || !norm_guest[0]) return false;
+  if (strcmp(norm_guest, "/") == 0) {
+    if (!check_self_opq) return false;
+    char ropq[PATH_MAX];
+    struct stat st;
+    snprintf(ropq, sizeof(ropq), "%s/.wh..wh..opq", g_upper_dir);
+    return lstat(ropq, &st) == 0;
+  }
+  size_t len = strlen(norm_guest);
+  char pref[PATH_MAX];
+  if (len >= sizeof(pref)) return false;
+  for (size_t i = 1; i <= len; ++i) {
+    if (norm_guest[i] == '/' || norm_guest[i] == '\0') {
+      bool is_self = (norm_guest[i] == '\0');
+      memcpy(pref, norm_guest, i);
+      pref[i] = '\0';
+      char up[PATH_MAX], wh[PATH_MAX], opq[PATH_MAX];
+      struct stat ust, whst, opqst;
+      snprintf(up, sizeof(up), "%s%s", g_upper_dir, pref);
+      bool up_exists = (lstat(up, &ust) == 0);
+      if (!up_exists && HvfOverlayWhiteoutPath(pref, wh) && lstat(wh, &whst) == 0) {
+        return true;
+      }
+      if ((!is_self || check_self_opq) && up_exists && S_ISDIR(ust.st_mode)) {
+        snprintf(opq, sizeof(opq), "%s/.wh..wh..opq", up);
+        if (lstat(opq, &opqst) == 0) return true;
+      }
+    }
+  }
+  return false;
+}
+
+static bool HvfIsMergedDirEmpty(const char *norm_guest) {
+  const char *rsub = (strcmp(norm_guest, "/") == 0) ? "" : norm_guest;
+  char upath[PATH_MAX], lpath[PATH_MAX];
+  snprintf(upath, sizeof(upath), "%s%s", g_upper_dir, rsub);
+  snprintf(lpath, sizeof(lpath), "%s%s", g_rootfs, rsub);
+
+  DIR *ud = opendir(upath);
+  if (ud) {
+    struct dirent *de;
+    while ((de = readdir(ud)) != NULL) {
+      if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+      if (strncmp(de->d_name, ".wh.", 4) == 0) continue;
+      closedir(ud);
+      return false;
+    }
+    closedir(ud);
+  }
+  if (!HvfIsLowerHidden(norm_guest, true)) {
+    DIR *ld = opendir(lpath);
+    if (ld) {
+      struct dirent *de;
+      while ((de = readdir(ld)) != NULL) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        char whc[PATH_MAX];
+        struct stat st;
+        snprintf(whc, sizeof(whc), "%s%s/.wh.%s", g_upper_dir, rsub, de->d_name);
+        if (lstat(whc, &st) != 0) {
+          closedir(ld);
+          return false;
+        }
+      }
+      closedir(ld);
+    }
+  }
+  return true;
+}
+
+static void HvfCleanWhInUpperDir(const char *upath) {
+  DIR *ud = opendir(upath);
+  if (!ud) return;
+  struct dirent *de;
+  while ((de = readdir(ud)) != NULL) {
+    if (strncmp(de->d_name, ".wh.", 4) == 0) {
+      char fp[PATH_MAX];
+      snprintf(fp, sizeof(fp), "%s/%s", upath, de->d_name);
+      (void)unlink(fp);
+    }
+  }
+  closedir(ud);
+}
+
 static void HvfOverlayCopyFile(const char *src, const char *dst, mode_t mode) {
   if (clonefile(src, dst, 0) == 0) return;
   struct stat st;
@@ -970,10 +1068,18 @@ static void HvfOverlayCopyFile(const char *src, const char *dst, mode_t mode) {
   close(sfd);
 }
 
+static int XlatErrnoToLinux(int err);
+
 /* mode: 0 = read-only, 1 = write/copy-up existing, 2 = create/overwrite (clear whiteout, no copy-up) */
 static int ResolvePathMode(int dirfd, const char *gpath, char *hout, size_t hcap,
                            bool follow_last, int mode, char *out_norm_guest) {
-  if (!gpath) return -EFAULT;
+  if (!gpath || !gpath[0]) return -ENOENT;
+  size_t raw_gplen = strlen(gpath);
+  bool trailing_slash = (raw_gplen > 1 && gpath[raw_gplen - 1] == '/');
+  if (trailing_slash && mode == 0) {
+    /* POSIX: trailing slash forces symlink dereference and requires directory! */
+    follow_last = true;
+  }
   if (strcmp(gpath, "/dev/null") == 0 || strcmp(gpath, "/dev/zero") == 0 ||
       strcmp(gpath, "/dev/urandom") == 0 || strcmp(gpath, "/dev/random") == 0) {
     snprintf(hout, hcap, "%s", gpath);
@@ -1039,14 +1145,14 @@ have_logical:
 
       if (i == nseg - 1 && !follow_last) break;
 
-      char hcand[PATH_MAX], ltarget[PATH_MAX], wh[PATH_MAX];
+      char hcand[PATH_MAX], ltarget[PATH_MAX];
       ssize_t ln = -1;
       if (g_upper_dir[0]) {
-        struct stat ust, whst;
+        struct stat ust;
         snprintf(hcand, sizeof(hcand), "%s%s", g_upper_dir, norm_guest);
         if (lstat(hcand, &ust) == 0) {
           ln = readlink(hcand, ltarget, sizeof(ltarget) - 1);
-        } else if (!(HvfOverlayWhiteoutPath(norm_guest, wh) && lstat(wh, &whst) == 0)) {
+        } else if (!HvfIsLowerHidden(norm_guest, false)) {
           snprintf(hcand, sizeof(hcand), "%s%s", g_rootfs, norm_guest);
           ln = readlink(hcand, ltarget, sizeof(ltarget) - 1);
         }
@@ -1086,6 +1192,11 @@ have_logical:
     const char *rsub = (strcmp(norm_guest, "/") == 0) ? "" : norm_guest;
     if (!g_upper_dir[0]) {
       snprintf(hout, hcap, "%s%s", g_rootfs, rsub);
+      if (trailing_slash && mode == 0) {
+        struct stat tst;
+        if (stat(hout, &tst) < 0) return -XlatErrnoToLinux(errno);
+        if (!S_ISDIR(tst.st_mode)) return -20 /* -ENOTDIR */;
+      }
       return 0;
     }
 
@@ -1094,19 +1205,25 @@ have_logical:
     snprintf(upath, sizeof(upath), "%s%s", g_upper_dir, rsub);
     snprintf(lpath, sizeof(lpath), "%s%s", g_rootfs, rsub);
     bool has_wh = HvfOverlayWhiteoutPath(norm_guest, wh) && lstat(wh, &whst) == 0;
+    bool lower_hidden = HvfIsLowerHidden(norm_guest, false);
     bool has_up = (lstat(upath, &ust) == 0);
 
     if (mode == 0) {
-      if (has_up || has_wh) {
+      if (has_up || lower_hidden) {
         snprintf(hout, hcap, "%s", upath);
       } else {
         snprintf(hout, hcap, "%s", lpath);
+      }
+      if (trailing_slash) {
+        struct stat tst;
+        if (stat(hout, &tst) < 0) return -XlatErrnoToLinux(errno);
+        if (!S_ISDIR(tst.st_mode)) return -20 /* -ENOTDIR */;
       }
       return 0;
     }
 
     HvfOverlayMkdirParents(upath, strlen(g_upper_dir));
-    if (!has_up && !has_wh && mode == 1 && lstat(lpath, &lst) == 0) {
+    if (!has_up && !lower_hidden && mode == 1 && lstat(lpath, &lst) == 0) {
       if (S_ISDIR(lst.st_mode)) (void)mkdir(upath, lst.st_mode & 07777);
       else HvfOverlayCopyFile(lpath, upath, lst.st_mode);
     }
@@ -2097,12 +2214,45 @@ static void ConfigureVcpuMmu(hv_vcpu_t vcpu) {
   }
 }
 
+struct HvfSharedFileMap {
+  bool in_use;
+  uint64_t va;
+  size_t len;
+  int fd;
+  off_t off;
+};
+static struct HvfSharedFileMap g_shared_fmaps[32];
+static pthread_mutex_t g_shfmap_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void HvfFlushSharedFileMaps(uint64_t va, size_t len, bool unmap_match) {
+  pthread_mutex_lock(&g_shfmap_mu);
+  for (int i = 0; i < 32; ++i) {
+    if (!g_shared_fmaps[i].in_use) continue;
+    uint64_t ms = g_shared_fmaps[i].va;
+    uint64_t me = ms + g_shared_fmaps[i].len;
+    if (len > 0 && (va + len <= ms || va >= me)) continue;
+    uint8_t *tmp = malloc(g_shared_fmaps[i].len ? g_shared_fmaps[i].len : 1);
+    if (tmp) {
+      if (CopyFromGuest(tmp, ms, g_shared_fmaps[i].len) == 0) {
+        (void)pwrite(g_shared_fmaps[i].fd, tmp, g_shared_fmaps[i].len, g_shared_fmaps[i].off);
+      }
+      free(tmp);
+    }
+    if (unmap_match && (len == 0 || (va <= ms && va + len >= me))) {
+      close(g_shared_fmaps[i].fd);
+      g_shared_fmaps[i].in_use = false;
+    }
+  }
+  pthread_mutex_unlock(&g_shfmap_mu);
+}
+
 static _Atomic int g_shutting_down = 0;
 
 static void ShutdownHvfProcess(hv_vcpu_t vcpu, bool has_vcpu) {
   (void)vcpu;
   (void)has_vcpu;
   if (atomic_exchange(&g_shutting_down, 1)) return;
+  HvfFlushSharedFileMaps(0, 0, true);
   OrbiRrFlush();
   /* Do NOT call hv_vm_unmap / hv_vm_destroy while sibling vCPU pthreads may still be
    * mid-hv_vcpu_create or hv_vcpu_run; XNU atomically halts all threads and reclaims
@@ -3224,70 +3374,151 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       return r < 0 ? -XlatErrnoToLinux(errno) : 0;
     }
     case 34: { /* mkdirat */
-      char gp[PATH_MAX], hp[PATH_MAX];
+      char gp[PATH_MAX], hp[PATH_MAX], ng[PATH_MAX];
       if (ReadGuestStr(a1, gp, sizeof(gp)) < 0) return -EFAULT;
+      size_t gpl = strlen(gp);
+      while (gpl > 1 && gp[gpl - 1] == '/') gp[--gpl] = '\0';
       if (g_broker_sock >= 0) {
         int r = BrokerCall(BROKER_OP_MKDIR, (int)a0, gp, 0, (int)a2, NULL, NULL, 0);
         return r < 0 ? -XlatErrnoToLinux(-r) : 0;
       }
       if (g_upper_dir[0]) {
         struct stat est;
-        if (ResolvePathMode((int)a0, gp, hp, sizeof(hp), false, 0, NULL) >= 0 && lstat(hp, &est) == 0)
+        if (ResolvePathMode((int)a0, gp, hp, sizeof(hp), false, 0, ng) >= 0 && lstat(hp, &est) == 0)
           return -17 /* -EEXIST */;
       }
-      int rres = ResolvePathMode((int)a0, gp, hp, sizeof(hp), true, 2, NULL);
+      int rres = ResolvePathMode((int)a0, gp, hp, sizeof(hp), false, 2, ng);
       if (rres < 0) return -EACCES;
       if (rres == 1) return -EROFS;
-      return mkdir(hp, (mode_t)a2) < 0 ? -XlatErrnoToLinux(errno) : 0;
+      if (mkdir(hp, (mode_t)a2) < 0) return -XlatErrnoToLinux(errno);
+      if (g_upper_dir[0]) {
+        /* If lower has a directory at `ng`, mark new upper dir opaque (.wh..wh..opq)
+         * so previously deleted lower children never reappear! */
+        char lcand[PATH_MAX];
+        struct stat lst;
+        snprintf(lcand, sizeof(lcand), "%s%s", g_rootfs, strcmp(ng, "/") == 0 ? "" : ng);
+        if (lstat(lcand, &lst) == 0 && S_ISDIR(lst.st_mode)) {
+          char opq[PATH_MAX];
+          snprintf(opq, sizeof(opq), "%s/.wh..wh..opq", hp);
+          int ofd = open(opq, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+          if (ofd >= 0) close(ofd);
+        }
+      }
+      return 0;
     }
     case 35: { /* unlinkat */
       char gp[PATH_MAX], hp[PATH_MAX], ng[PATH_MAX];
       if (ReadGuestStr(a1, gp, sizeof(gp)) < 0) return -EFAULT;
+      bool rmdir_mode = (a2 & 0x200 /* AT_REMOVEDIR */) != 0;
+      if (rmdir_mode) {
+        size_t gpl = strlen(gp);
+        while (gpl > 1 && gp[gpl - 1] == '/') gp[--gpl] = '\0';
+      }
       if (g_broker_sock >= 0) {
-        int r = BrokerCall((a2 & 0x200) ? BROKER_OP_RMDIR : BROKER_OP_UNLINK, (int)a0, gp, 0, 0, NULL, NULL, 0);
+        int r = BrokerCall(rmdir_mode ? BROKER_OP_RMDIR : BROKER_OP_UNLINK, (int)a0, gp, 0, 0, NULL, NULL, 0);
         return r < 0 ? -XlatErrnoToLinux(-r) : 0;
       }
       int rres = ResolvePathMode((int)a0, gp, hp, sizeof(hp), false, 0, ng);
-      if (rres < 0) return -EACCES;
+      if (rres < 0) return rres;
       if (rres == 1) return -EROFS;
-      if (g_upper_dir[0] && strncmp(hp, g_upper_dir, strlen(g_upper_dir)) != 0 &&
-          strncmp(hp, g_rootfs, strlen(g_rootfs)) == 0) {
-        /* Target exists only in read-only lower base image -> record whiteout! */
-        struct stat lst;
-        if (lstat(hp, &lst) < 0) return -XlatErrnoToLinux(errno);
-        char wh[PATH_MAX];
-        if (HvfOverlayWhiteoutPath(ng, wh)) {
-          HvfOverlayMkdirParents(wh, strlen(g_upper_dir));
-          int wfd = open(wh, O_CREAT | O_WRONLY | O_TRUNC, 0600);
-          if (wfd >= 0) close(wfd);
+      if (g_upper_dir[0] &&
+          (strncmp(hp, g_upper_dir, strlen(g_upper_dir)) == 0 ||
+           strncmp(hp, g_rootfs, strlen(g_rootfs)) == 0)) {
+        struct stat mst;
+        if (lstat(hp, &mst) < 0) return -XlatErrnoToLinux(errno);
+        if (rmdir_mode) {
+          if (!S_ISDIR(mst.st_mode)) return -20 /* -ENOTDIR */;
+          if (strcmp(ng, "/") == 0) return -16 /* -EBUSY */;
+          if (!HvfIsMergedDirEmpty(ng)) return -39 /* -ENOTEMPTY */;
+          char upath[PATH_MAX], lcand[PATH_MAX], wh[PATH_MAX];
+          struct stat ust, lst;
+          snprintf(upath, sizeof(upath), "%s%s", g_upper_dir, ng);
+          snprintf(lcand, sizeof(lcand), "%s%s", g_rootfs, ng);
+          if (lstat(upath, &ust) == 0 && S_ISDIR(ust.st_mode)) {
+            HvfCleanWhInUpperDir(upath);
+            if (rmdir(upath) < 0) return -XlatErrnoToLinux(errno);
+          }
+          if (lstat(lcand, &lst) == 0 && HvfOverlayWhiteoutPath(ng, wh)) {
+            HvfOverlayMkdirParents(wh, strlen(g_upper_dir));
+            int wfd = open(wh, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+            if (wfd >= 0) close(wfd);
+          }
+          return 0;
+        } else {
+          if (S_ISDIR(mst.st_mode)) return -21 /* -EISDIR */;
+          char upath[PATH_MAX], lcand[PATH_MAX], wh[PATH_MAX];
+          struct stat ust, lst;
+          snprintf(upath, sizeof(upath), "%s%s", g_upper_dir, ng);
+          snprintf(lcand, sizeof(lcand), "%s%s", g_rootfs, ng);
+          if (lstat(upath, &ust) == 0) {
+            if (unlink(upath) < 0) return -XlatErrnoToLinux(errno);
+          }
+          if (lstat(lcand, &lst) == 0 && HvfOverlayWhiteoutPath(ng, wh)) {
+            HvfOverlayMkdirParents(wh, strlen(g_upper_dir));
+            int wfd = open(wh, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+            if (wfd >= 0) close(wfd);
+          }
+          return 0;
         }
-        return 0;
       }
-      int r = (a2 & 0x200 /* AT_REMOVEDIR */) ? rmdir(hp) : unlink(hp);
-      if (r == 0 && g_upper_dir[0] && strncmp(hp, g_upper_dir, strlen(g_upper_dir)) == 0) {
-        char lcand[PATH_MAX], wh[PATH_MAX];
-        struct stat lst;
-        snprintf(lcand, sizeof(lcand), "%s%s", g_rootfs, strcmp(ng, "/") == 0 ? "" : ng);
-        if (lstat(lcand, &lst) == 0 && HvfOverlayWhiteoutPath(ng, wh)) {
-          HvfOverlayMkdirParents(wh, strlen(g_upper_dir));
-          int wfd = open(wh, O_CREAT | O_WRONLY | O_TRUNC, 0600);
-          if (wfd >= 0) close(wfd);
-        }
-      }
+      int r = rmdir_mode ? rmdir(hp) : unlink(hp);
       return r < 0 ? -XlatErrnoToLinux(errno) : 0;
     }
     case 36: { /* symlinkat */
       char target[PATH_MAX], gp[PATH_MAX], hp[PATH_MAX];
       if (ReadGuestStr(a0, target, sizeof(target)) < 0 || ReadGuestStr(a2, gp, sizeof(gp)) < 0) return -EFAULT;
+      if (g_upper_dir[0]) {
+        struct stat est;
+        if (ResolvePathMode((int)a1, gp, hp, sizeof(hp), false, 0, NULL) >= 0 && lstat(hp, &est) == 0)
+          return -17 /* -EEXIST */;
+      }
       int rres = ResolvePathMode((int)a1, gp, hp, sizeof(hp), false, 2, NULL);
       if (rres < 0) return -EACCES;
       if (rres == 1) return -EROFS;
       return symlink(target, hp) < 0 ? -XlatErrnoToLinux(errno) : 0;
     }
+    case 37: { /* linkat(olddirfd, oldpath, newdirfd, newpath, flags) */
+      char gp1[PATH_MAX], gp2[PATH_MAX], hp1[PATH_MAX], hp2[PATH_MAX];
+      if (ReadGuestStr(a1, gp1, sizeof(gp1)) < 0 || ReadGuestStr(a3, gp2, sizeof(gp2)) < 0) return -EFAULT;
+      bool follow = (a4 & 0x400 /* AT_SYMLINK_FOLLOW */) != 0;
+      if (g_upper_dir[0]) {
+        struct stat est;
+        if (ResolvePathMode((int)a0, gp1, hp1, sizeof(hp1), follow, 0, NULL) < 0 || lstat(hp1, &est) < 0)
+          return -XlatErrnoToLinux(errno);
+        if (ResolvePathMode((int)a2, gp2, hp2, sizeof(hp2), false, 0, NULL) >= 0 && lstat(hp2, &est) == 0)
+          return -17 /* -EEXIST */;
+      }
+      int r1 = ResolvePathMode((int)a0, gp1, hp1, sizeof(hp1), follow, 1, NULL);
+      int r2 = ResolvePathMode((int)a2, gp2, hp2, sizeof(hp2), false, 2, NULL);
+      if (r1 < 0 || r2 < 0) return -ENOENT;
+      if (r2 == 1) return -EROFS;
+      int lrc = linkat(AT_FDCWD, hp1, AT_FDCWD, hp2, follow ? AT_SYMLINK_FOLLOW : 0);
+      return lrc < 0 ? -XlatErrnoToLinux(errno) : 0;
+    }
     case 38:   /* renameat */
     case 276: { /* renameat2 */
       char gp1[PATH_MAX], gp2[PATH_MAX], hp1[PATH_MAX], hp2[PATH_MAX], ng1[PATH_MAX];
       if (ReadGuestStr(a1, gp1, sizeof(gp1)) < 0 || ReadGuestStr(a3, gp2, sizeof(gp2)) < 0) return -EFAULT;
+      size_t l1 = strlen(gp1), l2 = strlen(gp2);
+      while (l1 > 1 && gp1[l1 - 1] == '/') gp1[--l1] = '\0';
+      while (l2 > 1 && gp2[l2 - 1] == '/') gp2[--l2] = '\0';
+      if (g_upper_dir[0]) {
+        char ro_hp1[PATH_MAX];
+        struct stat st1, lst1;
+        if (ResolvePathMode((int)a0, gp1, ro_hp1, sizeof(ro_hp1), false, 0, ng1) < 0 ||
+            lstat(ro_hp1, &st1) < 0) {
+          return -2 /* -ENOENT */;
+        }
+        if (S_ISDIR(st1.st_mode) && !HvfIsLowerHidden(ng1, true)) {
+          char lcand[PATH_MAX];
+          snprintf(lcand, sizeof(lcand), "%s%s", g_rootfs, strcmp(ng1, "/") == 0 ? "" : ng1);
+          if (lstat(lcand, &lst1) == 0 && S_ISDIR(lst1.st_mode)) {
+            /* Match Linux overlayfs: refuse moving a non-opaque lower directory with EXDEV
+             * so `mv` falls back to recursive copy + remove without losing children! */
+            return -18 /* -EXDEV */;
+          }
+        }
+      }
       if (ResolvePathMode((int)a0, gp1, hp1, sizeof(hp1), false, 1, ng1) < 0 ||
           ResolvePathMode((int)a2, gp2, hp2, sizeof(hp2), false, 2, NULL) < 0) return -EACCES;
       if (rename(hp1, hp2) < 0) return -XlatErrnoToLinux(errno);
@@ -3311,6 +3542,17 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       sfs[5] = 1000000; sfs[6] = 900000; sfs[8] = 255; sfs[9] = 4096;
       CopyToGuest(nr == 43 ? a1 : a1, sfs, sizeof(sfs));
       return 0;
+    }
+    case 45: { /* truncate(path, length) */
+      char gp[PATH_MAX], hp[PATH_MAX];
+      if (ReadGuestStr(a0, gp, sizeof(gp)) < 0) return -EFAULT;
+      struct stat est;
+      if (ResolvePathMode(-100, gp, hp, sizeof(hp), true, 0, NULL) < 0 || stat(hp, &est) < 0)
+        return -XlatErrnoToLinux(errno);
+      int rres = ResolvePathMode(-100, gp, hp, sizeof(hp), true, 1, NULL);
+      if (rres < 0) return rres;
+      if (rres == 1) return -EROFS;
+      return truncate(hp, (off_t)a1) < 0 ? -XlatErrnoToLinux(errno) : 0;
     }
     case 46: return ftruncate((int)a0, (off_t)a1) < 0 ? -XlatErrnoToLinux(errno) : 0;
     case 47: { /* fallocate */
@@ -3396,6 +3638,12 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
         return fd < 0 ? -XlatErrnoToLinux(-fd) : fd;
       }
       bool is_wr = (hflags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
+      if ((hflags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL) && g_upper_dir[0]) {
+        struct stat est;
+        if (ResolvePathMode((int)a0, gp, hp, sizeof(hp), false, 0, NULL) >= 0 && lstat(hp, &est) == 0) {
+          return -17 /* -EEXIST */;
+        }
+      }
       if (is_wr && !(hflags & O_TRUNC)) {
         (void)ResolvePathMode((int)a0, gp, hp, sizeof(hp), true, 1, NULL);
       }
@@ -3551,12 +3799,14 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
               strncmp(dpath, g_upper_dir, ulen) == 0 &&
               (dpath[ulen] == '\0' || dpath[ulen] == '/')) {
             const char *rsub = dpath + ulen;
-            char ldir[PATH_MAX];
-            snprintf(ldir, sizeof(ldir), "%s%s", g_rootfs, rsub);
-            struct stat lst;
-            if (stat(ldir, &lst) == 0 && S_ISDIR(lst.st_mode)) {
-              g_dir_lower_cache[fd] = opendir(ldir);
-              g_dir_overlay_sub[fd] = strdup(rsub);
+            if (!HvfIsLowerHidden(rsub[0] ? rsub : "/", true)) {
+              char ldir[PATH_MAX];
+              snprintf(ldir, sizeof(ldir), "%s%s", g_rootfs, rsub);
+              struct stat lst;
+              if (stat(ldir, &lst) == 0 && S_ISDIR(lst.st_mode)) {
+                g_dir_lower_cache[fd] = opendir(ldir);
+                g_dir_overlay_sub[fd] = strdup(rsub);
+              }
             }
           }
         }
@@ -3983,7 +4233,8 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
         int br = BrokerCall(follow ? BROKER_OP_STAT : BROKER_OP_LSTAT, (int)a0, gp, 0, 0, &st, NULL, 0);
         if (br < 0) return -XlatErrnoToLinux(-br);
       } else {
-        if (ResolvePathEx((int)a0, gp, hp, sizeof(hp), follow) < 0) return -ENOENT;
+        int rres = ResolvePathEx((int)a0, gp, hp, sizeof(hp), follow);
+        if (rres < 0) return rres;
         r = follow ? stat(hp, &st) : lstat(hp, &st);
         if (r < 0) return -XlatErrnoToLinux(errno);
       }
@@ -4003,7 +4254,37 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
     }
     case 82:
     case 83: return fsync((int)a0) < 0 ? -XlatErrnoToLinux(errno) : 0;
-    case 88: return 0; /* utimensat */
+    case 88: { /* utimensat(dirfd, pathname, times, flags) */
+      struct timespec ts[2];
+      const struct timespec *tsp = NULL;
+      if (a2 != 0) {
+        int64_t gts[4] = {0};
+        if (CopyFromGuest(gts, a2, sizeof(gts)) < 0) return -14 /* -EFAULT */;
+        for (int k = 0; k < 2; ++k) {
+          ts[k].tv_sec = (time_t)gts[k * 2];
+          if (gts[k * 2 + 1] == 0x3fffffffLL) ts[k].tv_nsec = UTIME_NOW;
+          else if (gts[k * 2 + 1] == 0x3ffffffeLL) ts[k].tv_nsec = UTIME_OMIT;
+          else ts[k].tv_nsec = (long)gts[k * 2 + 1];
+        }
+        tsp = ts;
+      }
+      if (a1 == 0) {
+        return futimens((int)a0, tsp) < 0 ? -XlatErrnoToLinux(errno) : 0;
+      }
+      char gp[PATH_MAX], hp[PATH_MAX];
+      if (ReadGuestStr(a1, gp, sizeof(gp)) < 0) return -14 /* -EFAULT */;
+      bool follow = !(a3 & 0x100 /* AT_SYMLINK_NOFOLLOW */);
+      struct stat est;
+      if (ResolvePathMode((int)a0, gp, hp, sizeof(hp), follow, 0, NULL) < 0 ||
+          (follow ? stat(hp, &est) : lstat(hp, &est)) < 0) {
+        return -XlatErrnoToLinux(errno);
+      }
+      int rres = ResolvePathMode((int)a0, gp, hp, sizeof(hp), follow, 1, NULL);
+      if (rres < 0) return rres;
+      if (rres == 1) return -EROFS;
+      int urc = utimensat(AT_FDCWD, hp, tsp, follow ? 0 : AT_SYMLINK_NOFOLLOW);
+      return urc < 0 ? -XlatErrnoToLinux(errno) : 0;
+    }
     case 90: { /* capget(hdrp, datap) */
       if (a0) {
         uint32_t ver = 0x20080522U;
@@ -4889,7 +5170,68 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       struct sockaddr_storage hss; socklen_t hlen = 0;
       int rc = GuestToHostSockaddr(a1, (socklen_t)a2, &hss, &hlen);
       if (rc < 0) return rc;
-      int crc = connect((int)a0, (struct sockaddr *)&hss, hlen) < 0 ? -XlatErrnoToLinux(errno) : 0;
+      int raw_c = connect((int)a0, (struct sockaddr *)&hss, hlen);
+      if (raw_c < 0 && errno == EADDRNOTAVAIL &&
+          (hss.ss_family == AF_INET || hss.ss_family == AF_INET6)) {
+        bool is_v4_loop = false, is_v6_v4map_loop = false, is_v6_loop = false;
+        uint16_t dport_net = 0;
+        if (hss.ss_family == AF_INET) {
+          const struct sockaddr_in *d4 = (const struct sockaddr_in *)&hss;
+          is_v4_loop = ((ntohl(d4->sin_addr.s_addr) >> 24) == 127U);
+          dport_net = d4->sin_port;
+        } else {
+          const struct sockaddr_in6 *d6 = (const struct sockaddr_in6 *)&hss;
+          const uint8_t *b = d6->sin6_addr.s6_addr;
+          static const uint8_t v4m[12] = {0,0,0,0,0,0,0,0,0,0,0xff,0xff};
+          static const uint8_t lo6[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
+          if (memcmp(b, v4m, 12) == 0 && b[12] == 127) is_v6_v4map_loop = true;
+          else if (memcmp(b, lo6, 16) == 0) is_v6_loop = true;
+          dport_net = d6->sin6_port;
+        }
+        struct sockaddr_storage loc_ss = {0};
+        socklen_t llen = sizeof(loc_ss);
+        uint16_t lport = 1;
+        if (getsockname((int)a0, (struct sockaddr *)&loc_ss, &llen) == 0) {
+          lport = (loc_ss.ss_family == AF_INET6)
+                      ? ((struct sockaddr_in6 *)&loc_ss)->sin6_port
+                      : ((struct sockaddr_in *)&loc_ss)->sin_port;
+        }
+        if ((is_v4_loop || is_v6_v4map_loop || is_v6_loop) && lport == 0) {
+          static atomic_uint g_eph_cur = 0;
+          uint32_t exp0 = 0;
+          uint32_t init_seed = (((uint32_t)getpid() * 2654435761U) % 38000U) + 1U;
+          atomic_compare_exchange_strong(&g_eph_cur, &exp0, init_seed);
+          int one = 1;
+          (void)setsockopt((int)a0, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+          (void)setsockopt((int)a0, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+          for (int tr = 0; tr < 4096; ++tr) {
+            uint32_t idx = atomic_fetch_add_explicit(&g_eph_cur, 1U, memory_order_relaxed) % 38000U;
+            uint16_t p = (uint16_t)(10240U + idx);
+            if (htons(p) == dport_net) continue;
+            int brc = -1;
+            if (hss.ss_family == AF_INET) {
+              struct sockaddr_in b4 = {0};
+              b4.sin_len = sizeof(b4);
+              b4.sin_family = AF_INET;
+              b4.sin_addr.s_addr = ((const struct sockaddr_in *)&hss)->sin_addr.s_addr;
+              b4.sin_port = htons(p);
+              brc = bind((int)a0, (struct sockaddr *)&b4, sizeof(b4));
+            } else {
+              struct sockaddr_in6 b6 = {0};
+              b6.sin6_len = sizeof(b6);
+              b6.sin6_family = AF_INET6;
+              b6.sin6_addr = ((const struct sockaddr_in6 *)&hss)->sin6_addr;
+              b6.sin6_port = htons(p);
+              brc = bind((int)a0, (struct sockaddr *)&b6, sizeof(b6));
+            }
+            if (brc == 0) {
+              raw_c = connect((int)a0, (struct sockaddr *)&hss, hlen);
+              break;
+            }
+          }
+        }
+      }
+      int crc = raw_c < 0 ? -XlatErrnoToLinux(errno) : 0;
       if (vsid >= 0 && OrbiRrIsRecord()) OrbiVsockRecord(vsid, ORBI_IO_CONNECT, 0, crc < 0 ? -1 : 0, crc < 0 ? -crc : 0, NULL, 0);
       return crc;
     }
@@ -5132,6 +5474,7 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       return (int64_t)ret;
     }
     case 215: { /* munmap */
+      HvfFlushSharedFileMaps(a0 & ~0xfffULL, ((size_t)a1 + 0xfffULL) & ~0xfffULL, true);
       pthread_mutex_lock(&g_mmu_mu);
       HvfRecordLazyVmaLocked(a0 & ~0xfffULL, ((size_t)a1 + 0xfffULL) & ~0xfffULL, -1);
       UnmapGuestRangeLocked(a0, (size_t)a1);
@@ -5702,11 +6045,17 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
           pthread_mutex_unlock(&g_mmu_mu);
         }
       }
+      void *fbuf = NULL;
+      ssize_t fbuf_n = 0;
+      if (!(a3 & 0x20 /* MAP_ANONYMOUS */) && (int)a4 >= 0) {
+        fbuf = calloc(1, alen);
+        if (fbuf) fbuf_n = pread((int)a4, fbuf, (size_t)a1, (off_t)a5);
+      }
       pthread_mutex_lock(&g_mmu_mu);
       uint64_t va;
       if (a3 & 0x10 /* MAP_FIXED */) {
         va = req_va & ~0xfffULL;
-        if (va < 0x10000ULL) { pthread_mutex_unlock(&g_mmu_mu); return -22 /* -EINVAL */; }
+        if (va < 0x10000ULL) { pthread_mutex_unlock(&g_mmu_mu); free(fbuf); return -22 /* -EINVAL */; }
         HvfRecordLazyVmaLocked(va, alen, -1);
         UnmapGuestRangeLocked(va, alen);
         *need_tlb_flush = true;
@@ -5714,39 +6063,63 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
         va = req_va & ~0xfffULL;
         if (va < 0x10000ULL || FirstGuestConflictEndLocked(va, alen) != 0) {
           pthread_mutex_unlock(&g_mmu_mu);
+          free(fbuf);
           return -17 /* -EEXIST */;
         }
       } else {
         va = FindUnmappedAreaLocked(req_va, alen);
       }
-      MapGuestRangeLocked(va, alen, (int)a2 | PROT_WRITE);
+      /* Populate file bytes & invalidate I-cache BEFORE publishing valid PTEs! */
+      for (size_t off = 0; off < alen; off += 4096) {
+        uint64_t *slot = GetL3SlotLocked(va + off, true);
+        uint64_t old = *slot;
+        if ((old & 1) || (old & (1ULL << 55))) {
+          FreeDataFrameLocked(old & 0xfffffffff000ULL);
+        }
+        uint64_t ipa = AllocDataFrameLocked();
+        uint8_t *hp = g_ram + (ipa - IPA_BASE);
+        if (fbuf && fbuf_n > (ssize_t)off) {
+          size_t cn = (size_t)fbuf_n - off;
+          if (cn > 4096) cn = 4096;
+          memcpy(hp, (const uint8_t *)fbuf + off, cn);
+        }
+        if ((int)a2 & PROT_EXEC) sys_icache_invalidate(hp, 4096);
+        atomic_store_explicit((_Atomic uint64_t *)slot, MakePte(ipa, true, (int)a2), memory_order_release);
+      }
+      free(fbuf);
       if (!(a3 & 0x20 /* MAP_ANONYMOUS */) && (int)a4 >= 0) {
         char fhp[PATH_MAX];
         if (fcntl((int)a4, F_GETPATH, fhp) == 0) {
-          size_t rl = strlen(g_rootfs);
-          const char *gp_name = (strncmp(fhp, g_rootfs, rl) == 0) ? (fhp + rl) : fhp;
-          HvfRecordNamedVmaLocked(va, alen, gp_name);
+          const char *gp_name = HostPathToGuestSub(fhp);
+          HvfRecordNamedVmaLocked(va, alen, gp_name ? gp_name : fhp);
         }
       }
       pthread_mutex_unlock(&g_mmu_mu);
+      if (!(a3 & 0x20 /* MAP_ANONYMOUS */) && (a3 & 0x01 /* MAP_SHARED */) &&
+          ((int)a2 & PROT_WRITE) && (int)a4 >= 0) {
+        int dfd = dup((int)a4);
+        if (dfd >= 0) {
+          dfd = OrbiMoveToHighFd(dfd, 58500);
+          fcntl(dfd, F_SETFD, FD_CLOEXEC);
+          pthread_mutex_lock(&g_shfmap_mu);
+          for (int i = 0; i < 32; ++i) {
+            if (!g_shared_fmaps[i].in_use) {
+              g_shared_fmaps[i] = (struct HvfSharedFileMap){true, va, (size_t)a1, dfd, (off_t)a5};
+              dfd = -1;
+              break;
+            }
+          }
+          pthread_mutex_unlock(&g_shfmap_mu);
+          if (dfd >= 0) close(dfd);
+        }
+      }
       *need_tlb_flush = true;
-
-      if (!(a3 & 0x20 /* MAP_ANONYMOUS */) && (int)a4 >= 0) {
-        void *fbuf = calloc(1, alen);
-        ssize_t n = pread((int)a4, fbuf, (size_t)a1, (off_t)a5);
-        if (n > 0) CopyToGuest(va, fbuf, (size_t)n);
-        free(fbuf);
-      }
-      if (!((int)a2 & PROT_WRITE)) {
-        pthread_mutex_lock(&g_mmu_mu);
-        ProtectGuestRangeLocked(va, alen, (int)a2);
-        pthread_mutex_unlock(&g_mmu_mu);
-        *need_tlb_flush = true;
-      }
       return (int64_t)va;
     }
     case 223: return 0; /* fadvise64 */
     case 227: /* msync */
+      HvfFlushSharedFileMaps(a0 & ~0xfffULL, ((size_t)a1 + 0xfffULL) & ~0xfffULL, false);
+      return 0;
     case 228: /* mlock */
     case 229: /* munlock */
     case 230: /* mlockall */
@@ -5903,11 +6276,6 @@ static void *VcpuWorkerLoop(void *arg) {
           hv_vcpu_set_reg(vcpu, HV_REG_CPSR, 0x0ULL);
           hv_vcpu_set_reg(vcpu, HV_REG_PC, p_pc);
         }
-      } else if (p_pc == VBAR_VA + 0x404ULL) {
-        uint64_t e_pc = 0, e_spsr = 0;
-        hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ELR_EL1, &e_pc);
-        hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_SPSR_EL1, &e_spsr);
-        (void)DeliverPendingSignalToVcpu(vcpu, targ, &e_pc, &e_spsr, false, 0, false, 0);
       }
     }
     hv_return_t hr = hv_vcpu_run(vcpu);
@@ -5936,6 +6304,12 @@ static void *VcpuWorkerLoop(void *arg) {
       continue;
     }
     if (vexit->reason == HV_EXIT_REASON_EXCEPTION) {
+      uint32_t hyp_ec = (uint32_t)((vexit->exception.syndrome >> 26) & 0x3f);
+      if (hyp_ec == 0x16 /* HVC64 from EL1 vector */) {
+        uint64_t saved_el0_x0 = 0;
+        hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_TPIDR_EL1, &saved_el0_x0);
+        hv_vcpu_set_reg(vcpu, HV_REG_X0, saved_el0_x0);
+      }
       uint64_t esr_el1 = 0, elr_el1 = 0, far_el1 = 0, spsr_el1 = 0;
       hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ESR_EL1, &esr_el1);
       hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ELR_EL1, &elr_el1);
@@ -5998,15 +6372,15 @@ static void *VcpuWorkerLoop(void *arg) {
           continue;
         }
         hv_vcpu_set_reg(vcpu, HV_REG_X0, (uint64_t)ret);
+        if (flush_tlb) {
+          FlushGuestTlbOnVcpu(vcpu, elr_el1, spsr_el1);
+        }
         bool can_restart = (ret == -4 /* -EINTR */) &&
                            (nr == 63 || nr == 64 || nr == 95 || nr == 202 ||
                             nr == 207 || nr == 212 || nr == 242 || nr == 260);
         if (PendingDeliverableMask(targ, targ->sigmask) != 0) {
           (void)DeliverPendingSignalToVcpu(vcpu, targ, &elr_el1, &spsr_el1,
                                            false, 0, can_restart, a0);
-        }
-        if (flush_tlb) {
-          FlushGuestTlbOnVcpu(vcpu, elr_el1, spsr_el1);
         }
         hv_vcpu_set_reg(vcpu, HV_REG_CPSR, spsr_el1 & 0xf0000000ULL);
         hv_vcpu_set_reg(vcpu, HV_REG_PC, elr_el1);
@@ -6803,19 +7177,20 @@ int main(int argc, char **argv) {
   *vbar_pte = MakePte(IPA_BASE + 0x0000ULL, false, PROT_READ | PROT_EXEC);
   for (int vi = 0; vi < 16; ++vi) {
     uint32_t *ve = (uint32_t *)(g_ram + (size_t)vi * 0x80U);
-    ve[0] = 0xd4000042U; /* hvc #2 */
-    ve[1] = 0xd69f03e0U; /* eret   */
+    ve[0] = 0xd518d080U; /* msr tpidr_el1, x0 — preserve 64-bit guest X0 across HVC! */
+    ve[1] = 0xd2800000U; /* mov x0, #0        — prevent Apple HVF SMCCC fast-call eat */
+    ve[2] = (vi == 8) ? 0xd4000842U /* hvc #0x42 (EL0_64 sync) */
+                      : 0xd4000862U /* hvc #0x43 (other vecs)  */;
+    ve[3] = 0x14000000U; /* b . */
   }
-  uint32_t *vec_el0_sync = (uint32_t *)(g_ram + 0x400);
-  vec_el0_sync[0] = 0xd4000002; /* hvc #0 */
-  vec_el0_sync[1] = 0xd69f03e0; /* eret   */
 
   uint32_t *tlb_helper = (uint32_t *)(g_ram + 0x800);
-  tlb_helper[0] = 0xd5033a9f; /* dsb ishst       */
-  tlb_helper[1] = 0xd508831f; /* tlbi vmalle1is  */
-  tlb_helper[2] = 0xd5033b9f; /* dsb ish         */
-  tlb_helper[3] = 0xd5033fdf; /* isb             */
-  tlb_helper[4] = 0xd4000022; /* hvc #1          */
+  tlb_helper[0] = 0xd5033a9fU; /* dsb ishst       */
+  tlb_helper[1] = 0xd508831fU; /* tlbi vmalle1is  */
+  tlb_helper[2] = 0xd5033b9fU; /* dsb ish         */
+  tlb_helper[3] = 0xd5033fdfU; /* isb             */
+  tlb_helper[4] = 0xd4000882U; /* hvc #0x44       */
+  tlb_helper[5] = 0x14000000U; /* b .             */
 
   snprintf(g_exe_guest_path, sizeof(g_exe_guest_path), "%s",
            (strncmp(cmd_host, g_rootfs, strlen(g_rootfs)) == 0) ? (cmd_host + strlen(g_rootfs)) : cmd);

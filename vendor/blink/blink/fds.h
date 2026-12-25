@@ -36,6 +36,7 @@ struct Fd {
   u8 orbi_kind;        // 0=normal, 1=/dev/orbi-ctl, 2=/dev/orbi-metal, 3=pod-shm, 4=vsock
   i32 orbi_vsock_id;   // virtual socket stream ID (-1 if none)
   DIR *dirstream;      // for getdents() lazilly
+  i64 dir_idx;         // 1-based ordinal entry offset for portable getdents/lseek
   struct Dll elem;
   pthread_mutex_t_ lock;
   const struct FdCb *cb;

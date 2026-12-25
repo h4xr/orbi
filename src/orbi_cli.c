@@ -277,15 +277,19 @@ static void SetEnvKV(struct EnvKV *list, int *cnt, int cap, const char *k, const
 int main(int argc, char **argv) {
   char exe_raw[PATH_MAX], exe_real[PATH_MAX], root_dir[PATH_MAX];
   uint32_t esz = sizeof(exe_raw);
-  if (_NSGetExecutablePath(exe_raw, &esz) != 0 || !realpath(exe_raw, exe_real)) {
-    snprintf(root_dir, sizeof(root_dir), "/Users/saurabh/orbi");
-  } else {
-    char *s1 = strrchr(exe_real, '/');
-    if (s1) *s1 = '\0';
-    char *s2 = strrchr(exe_real, '/');
-    if (s2) *s2 = '\0';
-    snprintf(root_dir, sizeof(root_dir), "%s", exe_real);
+  bool resolved_exe = (_NSGetExecutablePath(exe_raw, &esz) == 0 && realpath(exe_raw, exe_real));
+  if (!resolved_exe && argc > 0 && argv[0] && realpath(argv[0], exe_real)) {
+    resolved_exe = true;
   }
+  if (!resolved_exe) {
+    fprintf(stderr, "[orbi] error: unable to determine installation root\n");
+    return 1;
+  }
+  char *s1 = strrchr(exe_real, '/');
+  if (s1) *s1 = '\0';
+  char *s2 = strrchr(exe_real, '/');
+  if (s2) *s2 = '\0';
+  snprintf(root_dir, sizeof(root_dir), "%s", exe_real);
 
   /* Fast-path applies exclusively to synchronous `orbi run --rm ...` */
   if (argc < 3 || strcmp(argv[1], "run") != 0) {
@@ -625,13 +629,26 @@ int main(int argc, char **argv) {
     return 127;
   }
 
-  /* Record PGID for `orbi stop` / `orbi rm` discoverability while running */
+  /* Record PGID + transient metadata for `orbi ps` / `orbi stop` while running */
+  char meta_file[PATH_MAX];
+  snprintf(meta_file, sizeof(meta_file), "%s/.%s.json", ctrs_dir, name_buf);
   int pfd = open(pgids_file, O_WRONLY | O_CREAT | O_TRUNC, 0600);
   if (pfd >= 0) {
     char pbuf[64];
     int pl = snprintf(pbuf, sizeof(pbuf), "[%d]\n", (int)cpid);
     if (pl > 0) (void)!write(pfd, pbuf, (size_t)pl);
     close(pfd);
+  }
+  int mfd = open(meta_file, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  if (mfd >= 0) {
+    char mbuf[2048];
+    int ml = snprintf(mbuf, sizeof(mbuf),
+        "{\"name\":\"%s\",\"image\":\"%s\",\"os\":\"linux\",\"arch\":\"%s\","
+        "\"rootfs\":\"%s\",\"pid\":%d,\"port\":%s}\n",
+        name_buf, image, arch_kind == 1 ? "arm64" : "x86_64",
+        ctr_dir, (int)cpid, opt_port ? opt_port : "null");
+    if (ml > 0) (void)!write(mfd, mbuf, (size_t)ml);
+    close(mfd);
   }
 
   int status = 0;
@@ -661,6 +678,7 @@ int main(int argc, char **argv) {
   WipeAndRemoveFile(proc_shm);
   if (warp_shm[0]) WipeAndRemoveFile(warp_shm);
   (void)unlink(pgids_file);
+  (void)unlink(meta_file);
   RemoveTreeFast(ctr_dir);
   return exit_rc;
 }

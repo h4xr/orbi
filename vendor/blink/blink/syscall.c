@@ -4502,7 +4502,7 @@ static i64 Getdents(struct Machine *m, i32 fildes, i64 addr, i64 size,
 #if defined(__APPLE__) && defined(HAVE_SEEKDIR)
   // apfs reports st_nlink=2 for deleted directories, but they'll read
   // as empty, without even the . and .. entries that real dirs have
-  if (!VfsTelldir(fd->dirstream)) {
+  if (fd->dir_idx == 0) {
     ent = VfsReaddir(fd->dirstream);
     VfsRewinddir(fd->dirstream);
     if (!ent)
@@ -4510,18 +4510,9 @@ static i64 Getdents(struct Machine *m, i32 fildes, i64 addr, i64 size,
   }
 #endif
   for (i = 0; i + sizeof(rec) <= size; i += reclen) {
-    // telldir() can actually return negative on ARM/MIPS/i386
-#ifdef HAVE_SEEKDIR
-    long tell;
-    errno = 0;
-    tell = VfsTelldir(fd->dirstream);
-    unassert(tell != -1 || errno == 0);
-    off = tell;
-#else
-    off = -1;
-#endif
     if (!(ent = VfsReaddir(fd->dirstream)))
       break;
+    off = ++fd->dir_idx;
     len = strlen(ent->d_name);
     if (len + 1 > sizeof(rec.name)) {
       LOGF("ignoring %zu byte d_name: %s", len, ent->d_name);
@@ -4598,21 +4589,24 @@ static i64 SysLseek(struct Machine *m, i32 fildes, i64 offset, int whence) {
     return eoverflow();
   if (!(fd = GetAndLockFd(m, fildes)))
     return -1;
+  if (!fd->dirstream && (fd->oflags & O_DIRECTORY)) {
+    fd->dirstream = VfsOpendir(fd->fildes);
+  }
   if (!fd->dirstream) {
     rc = VfsSeek(fd->fildes, offset, XlatWhence(whence));
   } else if (whence == SEEK_SET_LINUX) {
-    if (!offset) {
-      VfsRewinddir(fd->dirstream);
-      rc = 0;
+    if (offset < 0) {
+      rc = einval();
     } else {
-#ifdef HAVE_SEEKDIR
-      VfsSeekdir(fd->dirstream, offset);
-      rc = 0;
-#else
-      LOGF("host platform doesn't support seekdir()");
-      rc = enotsup();
-#endif
+      VfsRewinddir(fd->dirstream);
+      fd->dir_idx = 0;
+      while (fd->dir_idx < offset && VfsReaddir(fd->dirstream)) {
+        ++fd->dir_idx;
+      }
+      rc = offset;
     }
+  } else if (whence == SEEK_CUR_LINUX && offset == 0) {
+    rc = fd->dir_idx;
   } else {
     rc = einval();
   }
@@ -4735,9 +4729,11 @@ static int SysFstatat(struct Machine *m, i32 dirfd, i64 pathaddr, i64 staddr,
   if (flags & AT_EMPTY_PATH_LINUX) {
     flags &= ~AT_EMPTY_PATH_LINUX;
     if (!*path) {
+      flags &= ~(AT_SYMLINK_NOFOLLOW_LINUX | 0x800 /* AT_NO_AUTOMOUNT */ |
+                 0x6000 /* AT_STATX_SYNC_TYPE */);
       if (flags) {
         LOGF("%s() flags %d not supported", "fstatat(AT_EMPTY_PATH)", flags);
-        return -1;
+        return einval();
       }
       return SysFstat(m, dirfd, staddr);
     }
