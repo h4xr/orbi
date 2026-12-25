@@ -222,7 +222,9 @@ def select_runtime(os_kind: str, arch: str, rfs: str = "", cmd_args=None) -> str
     return BIN_LINUX
 
 def lookup_aot_dylib(rfs: str, cmd_args, disable_aot: bool = False, vol_specs=None):
-    if disable_aot:
+    if disable_aot or not os.path.isdir(AOT_CACHE_DIR):
+        return None
+    if not any(f.endswith(".dylib") for f in os.listdir(AOT_CACHE_DIR)):
         return None
     fp = resolve_guest_cmd_host_path(rfs, cmd_args, vol_specs)
     if not fp or not os.path.isfile(fp):
@@ -420,6 +422,7 @@ def build_env(os_kind="linux", port=None, mem_mb=None, allow_net=False,
         env.update(extra_env)
 
     env["ORBI_SANDBOX"] = "1"
+    env["MallocNanoZone"] = "0"
     if port:
         env["ORBI_PORT"] = str(port)
     if mem_mb:

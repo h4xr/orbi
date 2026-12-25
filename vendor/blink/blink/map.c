@@ -167,6 +167,14 @@ static void InitSkew(void) {
     g_skew = strtoll(s, 0, 0);
     return;
   }
+  if (getenv("ORBI_RECORD") || getenv("ORBI_REPLAY")) {
+#ifdef __APPLE__
+    g_skew = 0x101000000000ULL;
+#else
+    g_skew = kSkewMinimum;
+#endif
+    return;
+  }
   top = FLAG_vaspace + 1;
   if (top >= kSkewMinimum + kSkewGuestMax) {
     guest = kSkewGuestMax;
@@ -179,7 +187,25 @@ static void InitSkew(void) {
     g_skew = kSkewDefault;
     return;
   }
+#ifdef __APPLE__
+  /* Place skew in [0x101000000000, 0x110000000000] (~16.1-17 TiB) so that:
+   *  - ASan shadow [0..16 TiB] & automap [32..64 TiB] stay < 0x600000000000
+   *  - Stack (~80 TiB) & Clang/GCC ASan Allocator64 (80..100 TiB) land > 0x600020000000
+   *    (completely straddling macOS MALLOC_NANO at 0x600000000000..0x600020000000)
+   *  - Everything up to 111 TiB stays < 0x800000000000 (47-bit host VA limit). */
+  {
+    u64 lo = 0x101000000000ULL;
+    u64 hi = 0x110000000000ULL;
+    if (top >= hi + 0x680000000000ULL) {
+      GetRandom(&rand, sizeof(rand), 0);
+      g_skew = lo + (rand % ((hi - lo) / kSkewAlign + 1)) * kSkewAlign;
+      return;
+    }
+  }
+  max = MIN(top - guest, (u64)0x020000000000ULL);
+#else
   max = MIN(top - guest, kSkewMaximum);
+#endif
   GetRandom(&rand, sizeof(rand), 0);
   g_skew = kSkewMinimum +
            rand % ((max - kSkewMinimum) / kSkewAlign + 1) * kSkewAlign;

@@ -300,6 +300,18 @@ def main():
         ], check=True)
         print(f"[build] Linked {win32_bin}")
 
+    # Native sub-millisecond Mach-O CLI launcher (`bin/orbi` -> fast-path or `bin/orbi-py`)
+    cli_src = os.path.join(ROOT, "src", "orbi_cli.c")
+    if os.path.exists(cli_src):
+        cli_bin = os.path.join(BIN_DIR, "orbi")
+        rcli = subprocess.run([
+            "/usr/bin/clang", "-arch", "arm64", "-std=gnu11", "-O3",
+            cli_src, "-o", cli_bin
+        ], capture_output=True, text=True)
+        if rcli.returncode != 0:
+            raise RuntimeError(f"Failed compiling orbi_cli.c:\n{rcli.stderr}")
+        print(f"[build] Linked native Mach-O launcher {cli_bin}")
+
     # Ship Blink ISC license notice alongside compiled binaries (ISC license requirement)
     import shutil
     blink_lic = os.path.join(BLINK_ROOT, "LICENSE")

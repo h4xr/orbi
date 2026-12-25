@@ -1823,8 +1823,19 @@ static int SysMprotect(struct Machine *m, i64 addr, u64 size, int prot) {
   BEGIN_NO_PAGE_FAULTS;
   LOCK(&m->system->mmap_lock);
   u64 lkey = Prot2Page(prot);
-  if (lkey != (u64)-1 && size >= (256ULL << 20)) {
+  if (lkey != (u64)-1 && (size >= (64ULL << 20) || OrbiHasLazyVmaOverlap(addr, (i64)size))) {
+    if (HasLinearMapping()) {
+      long ps = FLAG_pagesize;
+      i64 ha = ROUNDDOWN(addr, ps);
+      i64 hb = ROUNDUP(addr + (i64)size, ps);
+      int sprot = (prot & PROT_WRITE) ? (PROT_READ | PROT_WRITE)
+                                      : ((prot & (PROT_READ | PROT_EXEC)) ? PROT_READ : PROT_NONE);
+      if (ha < hb) (void)Mprotect(ToHost(ha), (size_t)(hb - ha), sprot, "lazy-lin");
+    }
     OrbiRecordLazyVma(addr, (i64)size, lkey);
+    if (size < (64ULL << 20)) {
+      (void)ProtectVirtual(m->system, addr, size, prot, false);
+    }
     rc = 0;
   } else {
     rc = ProtectVirtual(m->system, addr, size, prot, false);
@@ -1867,8 +1878,20 @@ static int SysMadvise(struct Machine *m, i64 addr, u64 len, int advice) {
       if (IsFullyMapped(m->system, addr, alen)) {
         /* Reclaim physical pages (decrements VmRSS / s->rss) and reset to zero-on-demand */
         if (ReserveVirtual(m->system, addr, alen, PAGE_RW | PAGE_U | PAGE_XD,
-                           -1, 0, false, false) == -1) {
+                           -1, 0, false, true) == -1) {
           rc = -1;
+        }
+      } else if (HasLinearMapping() && OrbiHasLazyVmaOverlap(addr, alen)) {
+        long ps = FLAG_pagesize;
+        i64 ia = ROUNDUP(addr, ps);
+        i64 ib = ROUNDDOWN(addr + (i64)alen, ps);
+        if (ia < ib) {
+          (void)Mmap(ToHost(ia), (size_t)(ib - ia), PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS_, -1, 0, "madv-sparse");
+        }
+        if (addr < ia) memset(ToHost(addr), 0, (size_t)(MIN(addr + (i64)alen, ia) - addr));
+        if (ib < addr + (i64)alen && ib >= ia) {
+          memset(ToHost(ib), 0, (size_t)(addr + (i64)alen - ib));
         }
       } else {
         rc = enomem();
@@ -1959,8 +1982,14 @@ static int SysMunmap(struct Machine *m, i64 virt, u64 size) {
   if (__builtin_expect(g_orbi_weak_memory, 0)) OrbiWeakFenceFlush();
   BEGIN_NO_PAGE_FAULTS;
   LOCK(&m->system->mmap_lock);
+  bool had_lazy = OrbiHasLazyVmaOverlap(virt, (i64)size);
   OrbiRecordLazyVma(virt, (i64)size, UINT64_MAX);
   rc = FreeVirtual(m->system, virt, size);
+  if (had_lazy && HasLinearMapping() && size >= (u64)FLAG_pagesize) {
+    i64 ha = ROUNDUP(virt, FLAG_pagesize);
+    i64 hb = ROUNDDOWN(virt + (i64)size, FLAG_pagesize);
+    if (ha < hb) (void)Munmap(ToHost(ha), (size_t)(hb - ha));
+  }
   unassert(CheckMemoryInvariants(m->system));
   UNLOCK(&m->system->mmap_lock);
   END_NO_PAGE_FAULTS;
@@ -2058,19 +2087,45 @@ static i64 SysMmapImpl(struct Machine *m, i64 virt, i64 size, int prot,
       return -1;
     }
   }
-  if ((flags & MAP_ANONYMOUS_LINUX) && !HasLinearMapping() &&
+  if ((flags & MAP_ANONYMOUS_LINUX) &&
       ((flags & 0x4000 /* MAP_NORESERVE_LINUX */) || size >= (256LL << 20))) {
+    long lps = HasLinearMapping() ? FLAG_pagesize : 4096;
     i64 svirt = virt;
     if (!svirt && !(flags & (MAP_FIXED_LINUX | MAP_FIXED_NOREPLACE_LINUX))) {
       svirt = OrbiAllocSparseAddr(size);
-    } else if ((flags & MAP_FIXED_NOREPLACE_LINUX) && !IsFullyUnmapped(m->system, svirt, MIN(size, 65536))) {
-      errno = EEXIST;
-      return -1;
+    } else if (!(flags & (MAP_FIXED_LINUX | MAP_FIXED_NOREPLACE_LINUX))) {
+      i64 hlo = ROUNDDOWN(svirt, lps);
+      i64 hsz = ROUNDUP(svirt + size, lps) - hlo;
+      if ((svirt & (lps - 1)) || !IsFullyUnmapped(m->system, hlo, MIN(hsz, 65536)) ||
+          OrbiHasLazyVmaOverlap(hlo, hsz)) {
+        svirt = FindVirtual(m->system, ROUNDUP(svirt, lps), size);
+        if (svirt == -1) svirt = OrbiAllocSparseAddr(size);
+      }
+    } else if ((flags & MAP_FIXED_NOREPLACE_LINUX)) {
+      i64 hlo = ROUNDDOWN(svirt, lps);
+      i64 hsz = ROUNDUP(svirt + size, lps) - hlo;
+      if (!IsFullyUnmapped(m->system, hlo, MIN(hsz, 65536)) ||
+          OrbiHasLazyVmaOverlap(hlo, MIN(hsz, 65536))) {
+        errno = EEXIST;
+        return -1;
+      }
     }
     if (flags & MAP_FIXED_LINUX) {
-      /* Release any small already-materialized pages if small overlap; for multi-GB keep sparse */
       if (size <= (64LL << 20)) {
         (void)FreeVirtual(m->system, svirt, size);
+      }
+    }
+    if (HasLinearMapping()) {
+      long ps = FLAG_pagesize;
+      i64 ha = ROUNDDOWN(svirt, ps);
+      i64 hb = ROUNDUP(svirt + size, ps);
+      int sprot = (prot & PROT_WRITE) ? (PROT_READ | PROT_WRITE)
+                                      : ((prot & (PROT_READ | PROT_EXEC)) ? PROT_READ : PROT_NONE);
+      void *got = Mmap(ToHost(ha), (size_t)(hb - ha), sprot,
+                       MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS_, -1, 0, "sparse-lin");
+      if (got != ToHost(ha)) {
+        errno = ENOMEM;
+        return -1;
       }
     }
     OrbiRecordLazyVma(svirt, size, key);
@@ -2083,7 +2138,10 @@ static i64 SysMmapImpl(struct Machine *m, i64 virt, i64 size, int prot,
     goto CreateTheMap;
   }
   if (flags & MAP_FIXED_NOREPLACE_LINUX) {
-    if (IsFullyUnmapped(m->system, virt, size)) {
+    long lps = HasLinearMapping() ? FLAG_pagesize : 4096;
+    i64 hlo = ROUNDDOWN(virt, lps);
+    i64 hsz = ROUNDUP(virt + size, lps) - hlo;
+    if (IsFullyUnmapped(m->system, hlo, hsz) && !OrbiHasLazyVmaOverlap(hlo, hsz)) {
       goto CreateTheMap;
     } else {
       MEM_LOGF("memory already exists on the interval"
@@ -2098,13 +2156,25 @@ static i64 SysMmapImpl(struct Machine *m, i64 virt, i64 size, int prot,
   if (HasLinearMapping() && FLAG_vabits <= 47 && !kSkew && !virt) {
     goto CreateTheMap;
   }
-  if ((!virt || !IsFullyUnmapped(m->system, virt, size))) {
-    if ((virt = FindVirtual(m->system, m->system->automap, size)) == -1) {
-      goto Finished;
-    }
-    newautomap = ROUNDUP(virt + size, FLAG_pagesize);
-    if (newautomap >= FLAG_automapend) {
-      newautomap = FLAG_automapstart;
+  {
+    long lps = HasLinearMapping() ? FLAG_pagesize : 4096;
+    i64 hlo = ROUNDDOWN(virt, lps);
+    i64 hsz = ROUNDUP(virt + size, lps) - hlo;
+    if (!virt || (HasLinearMapping() && (virt & (lps - 1))) ||
+        !IsFullyUnmapped(m->system, hlo, hsz) ||
+        OrbiHasLazyVmaOverlap(hlo, hsz)) {
+      i64 search_from = virt ? ROUNDUP(virt, lps) : m->system->automap;
+      if ((virt = FindVirtual(m->system, search_from, size)) == -1) {
+        if ((virt = FindVirtual(m->system, m->system->automap, size)) == -1) {
+          goto Finished;
+        }
+      }
+      if (!search_from || search_from == m->system->automap) {
+        newautomap = ROUNDUP(virt + size, FLAG_pagesize);
+        if (newautomap >= FLAG_automapend) {
+          newautomap = FLAG_automapstart;
+        }
+      }
     }
   }
 CreateTheMap:

@@ -124,7 +124,9 @@ int VfsInit(const char *prefix) {
     }
   }
   if (bprefix) {
-    unassert(!VfsMount(bprefix, "/", "hostfs", 0, NULL));
+    const char *upper_env = getenv("ORBI_UPPER_DIR");
+    unassert(!VfsMount(bprefix, "/", "hostfs", 0,
+                       (upper_env && upper_env[0]) ? upper_env : NULL));
   } else {
     unassert(!VfsMount("/", "/", "hostfs", 0, NULL));
   }
@@ -156,6 +158,14 @@ int VfsInit(const char *prefix) {
     goto cleananddie;
   }
   unassert(!VfsMount("proc", "/proc", "proc", 0, NULL));
+  if (bprefix) {
+    const char *upper_env = getenv("ORBI_UPPER_DIR");
+    if (upper_env && upper_env[0]) {
+      char utmp[PATH_MAX];
+      snprintf(utmp, sizeof(utmp), "%s/tmp", upper_env);
+      (void)mkdir(utmp, 01777);
+    }
+  }
 
   // Mount any configured container volumes (ORBI_VOLUMES="host|guest|ro\n...")
   const char *vols_env = getenv("ORBI_VOLUMES");

@@ -59,11 +59,8 @@ static i64 PushString(struct Machine *m, char *s) {
 }
 
 static long GetGuestPageSize(struct Machine *m) {
-  if (HasLinearMapping()) {
-    return FLAG_pagesize;
-  } else {
-    return 4096;
-  }
+  (void)m;
+  return 4096;
 }
 
 void LoadArgv(struct Machine *m, char *execfn, char *prog, char **args,

@@ -883,6 +883,76 @@ static const store_f kStore[] = {
     (store_f)NativeStore128,  //
 };
 
+typedef i64 (*load_skew_f)(i64, i64);
+typedef void (*store_skew_f)(i64, i64, u64);
+
+MICRO_OP static i64 NativeLoad8Skew(i64 v, i64 skew) {
+  u8 z = *(const u8 *)(uintptr_t)(v + skew);
+  atomic_thread_fence(memory_order_acquire);
+  return z;
+}
+MICRO_OP static i64 NativeLoad16Skew(i64 v, i64 skew) {
+  i64 z = Read16((const u8 *)(uintptr_t)(v + skew));
+  atomic_thread_fence(memory_order_acquire);
+  return z;
+}
+MICRO_OP static i64 NativeLoad32Skew(i64 v, i64 skew) {
+  i64 z = Read32((const u8 *)(uintptr_t)(v + skew));
+  atomic_thread_fence(memory_order_acquire);
+  return z;
+}
+MICRO_OP static i64 NativeLoad64Skew(i64 v, i64 skew) {
+  u64 z = Read64((const u8 *)(uintptr_t)(v + skew));
+  atomic_thread_fence(memory_order_acquire);
+  return z;
+}
+MICRO_OP static XMM_TYPE NativeLoad128Skew(i64 v, i64 skew) {
+  const u8 *p = (const u8 *)(uintptr_t)(v + skew);
+  u64 x = Read64(p);
+  u64 y = Read64(p + 8);
+  atomic_thread_fence(memory_order_acquire);
+  RETURN_XMM(x, y);
+}
+
+MICRO_OP static void NativeStore8Skew(i64 v, i64 skew, u64 x) {
+  atomic_thread_fence(memory_order_release);
+  *(u8 *)(uintptr_t)(v + skew) = (u8)x;
+}
+MICRO_OP static void NativeStore16Skew(i64 v, i64 skew, u64 x) {
+  atomic_thread_fence(memory_order_release);
+  Write16((u8 *)(uintptr_t)(v + skew), x);
+}
+MICRO_OP static void NativeStore32Skew(i64 v, i64 skew, u64 x) {
+  atomic_thread_fence(memory_order_release);
+  Write32((u8 *)(uintptr_t)(v + skew), x);
+}
+MICRO_OP static void NativeStore64Skew(i64 v, i64 skew, u64 x) {
+  atomic_thread_fence(memory_order_release);
+  Write64((u8 *)(uintptr_t)(v + skew), x);
+}
+MICRO_OP static void NativeStore128Skew(i64 v, i64 skew, u64 x, u64 y) {
+  u8 *p = (u8 *)(uintptr_t)(v + skew);
+  atomic_thread_fence(memory_order_release);
+  Write64(p, x);
+  Write64(p + 8, y);
+}
+
+static const load_skew_f kLoadSkew[] = {
+    NativeLoad8Skew,
+    NativeLoad16Skew,
+    NativeLoad32Skew,
+    NativeLoad64Skew,
+    (load_skew_f)NativeLoad128Skew,
+};
+
+static const store_skew_f kStoreSkew[] = {
+    NativeStore8Skew,
+    NativeStore16Skew,
+    NativeStore32Skew,
+    NativeStore64Skew,
+    (store_skew_f)NativeStore128Skew,
+};
+
 static XMM_TYPE OrbiWeakLoad128(u8 *p) {
   OrbiWeakFenceFlush();
   return NativeLoad128(p);
@@ -1904,6 +1974,14 @@ static unsigned JitterImpl(P, const char *fmt, va_list va, unsigned k,
                    LOADSTORE,  // call function (read word shared memory)
                    kLoad[log2sz]);
           } else {
+#if (defined(__x86_64__) || defined(__aarch64__)) && defined(TRIVIALLY_RELOCATABLE)
+            Jitter(A,
+                   "L"         // load effective address
+                   "t"         // arg0 = virtual address
+                   "a1i"       // arg1 = skew
+                   LOADSTORE,  // fused [v + skew] hardware indexed load
+                   (u64)kSkew, kLoadSkew[log2sz]);
+#else
             Jitter(A,
                    "L"         // load effective address
                    "t"         // arg0 = virtual address
@@ -1912,6 +1990,7 @@ static unsigned JitterImpl(P, const char *fmt, va_list va, unsigned k,
                    "t"         // arg0 = pointer
                    LOADSTORE,  // call function (read word shared memory)
                    (u64)kSkew, ResolveHost, kLoad[log2sz]);
+#endif
           }
         } else {
           bool is_stk = (SibExists(rde) && RexbBase(rde) == 4) ||
@@ -1948,6 +2027,16 @@ static unsigned JitterImpl(P, const char *fmt, va_list va, unsigned k,
                      LOADSTORE,  // call micro-op (write word to shared memory)
                      kStore[log2sz]);
             } else {
+#if (defined(__x86_64__) || defined(__aarch64__)) && defined(TRIVIALLY_RELOCATABLE)
+              Jitter(A,
+                     "s3="       // sav3 = <pop>
+                     "L"         // load effective address
+                     "t"         // arg0 = virtual address
+                     "a1i"       // arg1 = skew
+                     "s3a2="     // arg2 = sav3
+                     LOADSTORE,  // fused [v + skew] hardware indexed store
+                     (u64)kSkew, kStoreSkew[log2sz]);
+#else
               Jitter(A,
                      "s3="       // sav3 = <pop>
                      "L"         // load effective address
@@ -1958,6 +2047,7 @@ static unsigned JitterImpl(P, const char *fmt, va_list va, unsigned k,
                      "t"         // arg0 = res0
                      LOADSTORE,  // call micro-op (write word to shared memory)
                      (u64)kSkew, ResolveHost, kStore[log2sz]);
+#endif
             }
           } else {
             bool is_stk = (SibExists(rde) && RexbBase(rde) == 4) ||
@@ -2005,6 +2095,19 @@ static unsigned JitterImpl(P, const char *fmt, va_list va, unsigned k,
                   LOADSTORE,  // call micro-op (store vector to shared memory)
                   kStore[log2sz]);
             } else {
+#if (defined(__x86_64__) || defined(__aarch64__)) && defined(TRIVIALLY_RELOCATABLE)
+              Jitter(
+                  A,
+                  "r1s4="     // sav4 = res1
+                  "r0s3="     // sav3 = res0
+                  "L"         // load effective address
+                  "t"         // arg0 = virtual address
+                  "a1i"       // arg1 = skew
+                  "s4a3="     // arg3 = sav4
+                  "s3a2="     // arg2 = sav3
+                  LOADSTORE,  // fused [v + skew] 128-bit store
+                  (u64)kSkew, kStoreSkew[log2sz]);
+#else
               Jitter(
                   A,
                   "r1s4="     // sav4 = res1
@@ -2018,6 +2121,7 @@ static unsigned JitterImpl(P, const char *fmt, va_list va, unsigned k,
                   "t"         // arg0 = res0
                   LOADSTORE,  // call micro-op (store vector to shared memory)
                   (u64)kSkew, ResolveHost, kStore[log2sz]);
+#endif
             }
           } else {
             Jitter(A,

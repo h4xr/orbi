@@ -115,6 +115,11 @@ i64 ProtectRwxMemory(struct System *s, i64 rc, i64 virt, i64 size,
   unassert(!IsJitDisabled(&s->jit));
   if (rc == -1)
     return -1;
+  /* On 16 KB Apple Silicon, do not arm read-only SMC page-traps when an ELF
+     .text (RX) and .data (RW) segment merely share a 16 KB host boundary page,
+     which otherwise triggers storming SIGBUS + JIT flushes on normal data writes. */
+  if (pagesize > 4096 && size <= pagesize)
+    return rc;
   if (prot == (PROT_READ | PROT_WRITE | PROT_EXEC)) {
     a = ROUNDDOWN(virt, 4096);
     b = ROUNDUP(virt + size, 4096);

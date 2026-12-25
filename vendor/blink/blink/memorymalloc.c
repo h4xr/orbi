@@ -42,6 +42,7 @@
 #include "timespec.h"
 #include "types.h"
 #include "util.h"
+#include "vfs.h"
 #include "x86.h"
 
 struct Allocator {
@@ -883,6 +884,79 @@ static int DetermineHostProtection(int prot) {
 
 static bool IsAnyAccessible(struct System *, i64, i64);
 
+int OrbiBindLinearPte(struct System *s, int64_t page, uint64_t lkey) {
+  u8 *mi;
+  i64 pt, ti, level, cur = page & -4096;
+  for (pt = s->cr3, level = 39; level >= 12; level -= 9) {
+    ti = (cur >> level) & 511;
+    mi = GetPageAddress(s, pt, level == 39) + ti * 8;
+    if (level > 12) {
+      pt = LoadPte(mi);
+      if (!(pt & PAGE_V)) {
+        if ((pt = AllocatePageTable(s)) == -1) return -1;
+        StorePte(mi, pt);
+      }
+    } else {
+      u64 real = (uintptr_t)ToHost(cur);
+      StorePte(mi, real | PAGE_HOST | PAGE_MAP | PAGE_V | (lkey & ~(u64)PAGE_RSRV));
+    }
+  }
+  return 0;
+}
+
+static u64 ProbeLinearGuestPte(struct System *s, i64 vpage) {
+  u8 *mi;
+  u64 pt = s->cr3;
+  for (long level = 39; level >= 12; level -= 9) {
+    mi = GetPageAddress(s, pt, level == 39) + ((vpage >> level) & 511) * 8;
+    pt = LoadPte(mi);
+    if (!(pt & PAGE_V)) return 0;
+  }
+  return pt;
+}
+
+static int ComputeHostProtFor16kPage(struct System *s, i64 hp16, long pagesize) {
+  int hprot = 0;
+  for (i64 off = 0; off < pagesize; off += 4096) {
+    u64 pte = ProbeLinearGuestPte(s, hp16 + off);
+    if (!(pte & PAGE_V)) continue;
+    if (pte & PAGE_U) hprot |= PROT_READ;
+    if (pte & PAGE_RW) hprot |= PROT_READ | PROT_WRITE;
+  }
+  return hprot;
+}
+
+static int UnmapLinearRangeSafe16k(struct System *s, i64 a, i64 b, long pagesize) {
+  if (pagesize <= 4096) {
+    return Munmap(ToHost(a), (size_t)(b - a));
+  }
+  int rc = 0;
+  i64 full_a = ROUNDUP(a, pagesize);
+  i64 full_b = ROUNDDOWN(b, pagesize);
+  if (full_a < full_b) {
+    if (Munmap(ToHost(full_a), (size_t)(full_b - full_a))) rc = -1;
+  }
+  i64 head_hp = ROUNDDOWN(a, pagesize);
+  if (a != full_a) {
+    if (IsFullyUnmapped(s, head_hp, pagesize)) {
+      if (Munmap(ToHost(head_hp), (size_t)pagesize)) rc = -1;
+    } else {
+      int hp = ComputeHostProtFor16kPage(s, head_hp, pagesize);
+      (void)Mprotect(ToHost(head_hp), (size_t)pagesize, hp, "unmap-head16k");
+    }
+  }
+  i64 tail_hp = full_b;
+  if (b != full_b && (a == full_a || tail_hp != head_hp)) {
+    if (IsFullyUnmapped(s, tail_hp, pagesize)) {
+      if (Munmap(ToHost(tail_hp), (size_t)pagesize)) rc = -1;
+    } else {
+      int hp = ComputeHostProtFor16kPage(s, tail_hp, pagesize);
+      (void)Mprotect(ToHost(tail_hp), (size_t)pagesize, hp, "unmap-tail16k");
+    }
+  }
+  return rc;
+}
+
 int64_t OrbiMapHostShared(struct System *s, int64_t virt, void *host_base, uint64_t size) {
   u8 *mi;
   u8 *hp = (u8 *)host_base;
@@ -949,6 +1023,109 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
 
   pagesize = FLAG_pagesize;
 
+  if (HasLinearMapping() && pagesize > 4096 && !shared &&
+      ((virt & (pagesize - 1)) || (offset & (pagesize - 1)) ||
+       ((size & (pagesize - 1)) && (fixedmap || virt != 0)))) {
+    i64 g_size = ROUNDUP(size, 4096);
+    if (!virt) {
+      virt = FindVirtual(s, s->automap, ROUNDUP(g_size, pagesize));
+      if (virt == -1) return -1;
+    }
+    vss_delta = 0;
+    rss_delta = 0;
+    mutated = false;
+    executable_code_was_made_non_executable = false;
+    memset(&ranges, 0, sizeof(ranges));
+    RemoveVirtual(s, virt, g_size, &ranges,
+                  &executable_code_was_made_non_executable, &mutated,
+                  &vss_delta, &rss_delta);
+    for (i = 0; i < ranges.i; ++i) {
+      UnmapLinearRangeSafe16k(s, ranges.p[i].a, ranges.p[i].b, pagesize);
+    }
+    free(ranges.p);
+
+    i64 h_lo = ROUNDDOWN(virt, pagesize);
+    i64 h_hi = ROUNDUP(virt + g_size, pagesize);
+    for (i64 hp = h_lo; hp < h_hi; hp += pagesize) {
+      if (IsFullyUnmapped(s, hp, pagesize)) {
+        if (Mmap(ToHost(hp), (size_t)pagesize, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS_, -1, 0,
+                 "sub16k") != ToHost(hp)) {
+          return enomem();
+        }
+      } else {
+        (void)Mprotect(ToHost(hp), (size_t)pagesize, PROT_READ | PROT_WRITE, "sub16k-rw");
+      }
+    }
+    memset(ToHost(virt), 0, (size_t)g_size);
+    if (fd != -1) {
+      off_t roff = offset;
+      size_t rem = (size_t)size;
+      u8 *dst = ToHost(virt);
+      while (rem > 0) {
+        ssize_t nr = VfsPread(fd, dst, rem, roff);
+        if (nr <= 0) break;
+        dst += nr;
+        roff += nr;
+        rem -= (size_t)nr;
+      }
+      flags |= PAGE_FILE;
+      AddFileMapViaMap(s, virt, size, fd, offset);
+    }
+    pages = g_size / 4096;
+    s->memstat.committed += pages;
+    flags |= PAGE_HOST | PAGE_MAP;
+    vss_delta += pages;
+    rss_delta += pages;
+    i64 orig_v = virt;
+    for (result = virt, end = virt + g_size;;) {
+      for (pt = s->cr3, level = 39; level >= 12; level -= 9) {
+        ti = (virt >> level) & 511;
+        mi = GetPageAddress(s, pt, level == 39) + ti * 8;
+        if (level > 12) {
+          pt = LoadPte(mi);
+          if (!(pt & PAGE_V)) {
+            if ((pt = AllocatePageTable(s)) == -1) exit(EXIT_FAILURE_MMAP_PANIC);
+            StorePte(mi, pt);
+          }
+          continue;
+        }
+        for (;;) {
+          u64 real = (uintptr_t)ToHost(virt);
+          entry = real | flags | PAGE_V;
+          StorePte(mi, entry);
+          if ((virt += 4096) >= end) {
+            s->rss += rss_delta;
+            s->vss += vss_delta;
+            i64 int_lo = ROUNDUP(orig_v, pagesize);
+            i64 int_hi = ROUNDDOWN(orig_v + g_size, pagesize);
+            if (int_lo < int_hi) {
+              (void)Mprotect(ToHost(int_lo), (size_t)(int_hi - int_lo), sysprot, "sub16k-int");
+            }
+            if (h_lo < int_lo) {
+              (void)Mprotect(ToHost(h_lo), (size_t)pagesize,
+                             ComputeHostProtFor16kPage(s, h_lo, pagesize), "sub16k-h");
+            }
+            if (h_hi > int_hi && (h_hi - pagesize != h_lo || int_lo >= int_hi)) {
+              i64 thp = h_hi - pagesize;
+              (void)Mprotect(ToHost(thp), (size_t)pagesize,
+                             ComputeHostProtFor16kPage(s, thp, pagesize), "sub16k-t");
+            }
+#ifdef HAVE_JIT
+            if (!IsJitDisabled(&s->jit)) {
+              result = ProtectRwxMemory(s, result, result, g_size, pagesize, prot);
+            }
+#endif
+            InvalidateSystem(s, true, executable_code_was_made_non_executable);
+            return result;
+          }
+          if (++ti == 512) break;
+          mi += 8;
+        }
+      }
+    }
+  }
+
   if (HasLinearMapping()) {
     if (virt & (pagesize - 1)) {
       return FailDueToHostAlignment(virt, pagesize, "address");
@@ -956,12 +1133,6 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
     if (offset & (pagesize - 1)) {
       return FailDueToHostAlignment(offset, pagesize, "file offset");
     }
-    // the host kernel rounds the size up to its page size, which may be
-    // larger than 4096, e.g. 16kb on apple silicon. if that'd overwrite
-    // guest pages that might hold data, then we must refuse. for example
-    // musl mallocng puts a guard page at the start of the heap, but it'll
-    // tolerate failure, whereas clobbering makes the next write SIGBUS.
-    // it's fine to clobber PROT_NONE pages, e.g. qemu's reserved memory
     if (virt && (size & (pagesize - 1)) &&
         IsAnyAccessible(s, virt + size, ROUNDUP(size, pagesize) - size)) {
       LOGF("mmap(%#" PRIx64 ", %#" PRIx64 ") would clobber neighboring "
@@ -1005,7 +1176,7 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
       } else {
         // holes exist; try to create a greenfield
         for (i = 0; i < ranges.i; ++i) {
-          Munmap(ToHost(ranges.p[i].a), ranges.p[i].b - ranges.p[i].a);
+          UnmapLinearRangeSafe16k(s, ranges.p[i].a, ranges.p[i].b, pagesize);
           mutated = true;
         }
         // errors in Munmap() should propagate to Mmap() below
@@ -1014,8 +1185,9 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
       free(ranges.p);
     } else {
       // requested interval should be a greenfield
-      method = demand;
+      method = fixedmap ? MAP_FIXED : demand;
     }
+    if (fixedmap) method = MAP_FIXED;
   }
 
   if (HasLinearMapping()) {
@@ -1027,27 +1199,50 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
     // please note we need to take off the seatbelt after an execve().
     errno = 0;
     want = virt ? ToHost(virt) : 0;
-    if ((got = Mmap(want, size, sysprot,                    //
-                    (method |                               //
-                     (fd == -1 ? MAP_ANONYMOUS_ : 0) |      //
-                     (shared ? MAP_SHARED : MAP_PRIVATE)),  //
-                    fd, offset, "linear")) != want) {
+    while ((got = Mmap(want, size, sysprot,                    //
+                       (method |                               //
+                        (fd == -1 ? MAP_ANONYMOUS_ : 0) |      //
+                        (shared ? MAP_SHARED : MAP_PRIVATE)),  //
+                       fd, offset, "linear")) != want) {
+      if (!fixedmap && !mutated && got != MAP_FAILED && got != want) {
+        /* On macOS, MAP_DEMAND is 0: kernel returns an alternate free host address
+           `got` when `want` overlapped an existing host/sparse mapping! */
+        i64 gcand = ToGuest(got);
+        if ((uintptr_t)got >= (uintptr_t)kSkew + 0x10000ULL &&
+            IsValidAddrSize(gcand, size) &&
+            IsFullyUnmapped(s, gcand, size) &&
+            !OrbiHasLazyVmaOverlap(gcand, size)) {
+          virt = gcand;
+          break;
+        }
+        (void)Munmap(got, size);
+        i64 next_base = (virt >= FLAG_automapstart && virt < FLAG_automapend)
+                            ? ROUNDUP(virt + MAX(size, pagesize), pagesize)
+                            : s->automap;
+        virt = FindVirtual(s, next_base, size);
+        if (virt == -1) return -1;
+        want = ToHost(virt);
+        errno = 0;
+        continue;
+      }
+      if (!fixedmap && method == MAP_DEMAND && got == MAP_FAILED && !mutated &&
+          (errno == MAP_DENIED || errno == EEXIST || errno == EINVAL)) {
+        virt = FindVirtual(s, ROUNDUP(virt + MAX(size, pagesize), pagesize), size);
+        if (virt == -1) return -1;
+        want = ToHost(virt);
+        errno = 0;
+        continue;
+      }
       if (got == MAP_FAILED && errno == ENOMEM && !mutated) {
         LOGF("host system returned ENOMEM");
         return -1;
       } else if (got != MAP_FAILED && !want) {
         virt = ToGuest(got);
         unassert(IsValidAddrSize(virt, size));
+        break;
       } else {
-        ERRF("mmap(%#" PRIx64 "[%p], %#" PRIx64 ")"
-             " -> %#" PRIx64 "[%p] crisis: %s",
-             virt, want, size, ToGuest(got), got,
-             (method == MAP_DEMAND && errno == MAP_DENIED)
-                 ? "requested memory overlapped blink image or system memory. "
-                   "try using `blink -m` to disable memory optimizations, or "
-                   "try compiling blink using -Wl,--image-base=0x23000000 or "
-                   "possibly -Wl,-Ttext-segment=0x23000000 in LDFLAGS"
-                 : DescribeHostErrno(errno));
+        fprintf(stderr, "[orbi-mmap] virt=%#" PRIx64 " host=%p got=%p sz=%#" PRIx64 " method=%#x fixed=%d errno=%d (%s)\n",
+                virt, want, got, size, method, (int)fixedmap, errno, strerror(errno));
         PanicDueToMmap();
       }
     }
@@ -1164,14 +1359,31 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
 
 i64 FindVirtual(struct System *s, i64 virt, i64 size) {
   u64 i, pt, got, orig_virt = virt;
+  long ps = HasLinearMapping() ? FLAG_pagesize : 4096;
+  i64 need_sz = HasLinearMapping() ? ROUNDUP(size, ps) : size;
   (void)orig_virt;
 StartOver:
-  if (!IsValidAddrSize(virt, size)) {
+  if (HasLinearMapping()) virt = ROUNDUP(virt, ps);
+  if (!IsValidAddrSize(virt, need_sz)) {
     LOGF("FindVirtual [%#" PRIx64 ",%#" PRIx64 ") -> "
          "[%#" PRIx64 ",%#" PRIx64 ") not possible",
          orig_virt, orig_virt + size, virt, virt + size);
     return enomem();
   }
+  if (OrbiHasLazyVmaOverlap(virt, need_sz)) {
+    virt = ROUNDUP(virt + ps, ps);
+    goto StartOver;
+  }
+#ifdef __APPLE__
+  if (HasLinearMapping()) {
+    u64 ha = (u64)(uintptr_t)ToHost(virt);
+    u64 hb = ha + (u64)need_sz;
+    if (ha < 0x600040000000ULL && hb > 0x5ffff0000000ULL) {
+      virt = ROUNDUP((i64)(0x600040000000ULL - (u64)kSkew), ps);
+      goto StartOver;
+    }
+  }
+#endif
   got = 0;
   do {
     for (i = 39, pt = s->cr3;; i -= 9) {
@@ -1185,7 +1397,7 @@ StartOver:
       virt += got;
       goto StartOver;
     }
-  } while (got < size);
+  } while (got < (u64)need_sz);
   return virt;
 }
 
@@ -1210,7 +1422,7 @@ int FreeVirtual(struct System *s, i64 virt, i64 size) {
                 &executable_code_was_made_non_executable, &mutated, &vss_delta,
                 &rss_delta);
   for (rc = i = 0; i < ranges.i; ++i) {
-    if (Munmap(ToHost(ranges.p[i].a), ranges.p[i].b - ranges.p[i].a)) {
+    if (UnmapLinearRangeSafe16k(s, ranges.p[i].a, ranges.p[i].b, FLAG_pagesize)) {
       LOGF("failed to %s subrange"
            " [%" PRIx64 ",%" PRIx64 ") within requested range"
            " [%" PRIx64 ",%" PRIx64 "): %s",
@@ -1421,15 +1633,33 @@ int ProtectVirtual(struct System *s, i64 virt, i64 size, int prot,
 FinishedCrawling:
   if (HasLinearMapping()) {
     for (i = 0; i < ranges.i; ++i) {
-      a = ROUNDDOWN(ranges.p[i].a, pagesize);
-      b = ranges.p[i].b;
-      if (Mprotect(ToHost(a), b - a, sysprot, "linear")) {
-        LOGF("failed to %s subrange"
-             " [%" PRIx64 ",%" PRIx64 ") within requested range"
-             " [%" PRIx64 ",%" PRIx64 "): %s",
-             "mprotect", a, b, orig_virt, orig_virt + size,
-             DescribeHostErrno(errno));
-        rc = -1;
+      if (pagesize > 4096) {
+        i64 ra = ranges.p[i].a;
+        i64 rb = ranges.p[i].b;
+        i64 int_a = ROUNDUP(ra, pagesize);
+        i64 int_b = ROUNDDOWN(rb, pagesize);
+        int exact_sp = DetermineHostProtection(prot);
+        if (int_a < int_b) {
+          if (Mprotect(ToHost(int_a), (size_t)(int_b - int_a), exact_sp, "linear-int")) rc = -1;
+        }
+        i64 h_a = ROUNDDOWN(ra, pagesize);
+        if (ra != int_a) {
+          (void)Mprotect(ToHost(h_a), (size_t)pagesize,
+                         ComputeHostProtFor16kPage(s, h_a, pagesize), "linear-h");
+        }
+        if (rb != int_b) {
+          i64 t_a = ROUNDDOWN(rb, pagesize);
+          if (ra == int_a || t_a != h_a) {
+            (void)Mprotect(ToHost(t_a), (size_t)pagesize,
+                           ComputeHostProtFor16kPage(s, t_a, pagesize), "linear-t");
+          }
+        }
+      } else {
+        a = ROUNDDOWN(ranges.p[i].a, pagesize);
+        b = ranges.p[i].b;
+        if (Mprotect(ToHost(a), b - a, sysprot, "linear")) {
+          rc = -1;
+        }
       }
     }
     free(ranges.p);
@@ -1589,6 +1819,15 @@ i64 ConvertHostToGuestAddress(struct System *s, void *ha, u64 *out_pte) {
   base = (uintptr_t)ha & -4096;
   if ((g48 = FindGuestAddr(s, base, s->cr3, 1, out_pte)) != -1) {
     return ((i64)((u64)g48 << 16) >> 16) | ((uintptr_t)ha & 4095);
+  } else if (HasLinearMapping() && (uintptr_t)ha >= (uintptr_t)kSkew) {
+    i64 gv = ToGuest(ha);
+    if (out_pte) {
+      u64 lk = 0;
+      if (OrbiLookupLazyVma((u64)(gv & -4096), &lk)) {
+        *out_pte = lk | PAGE_V;
+      }
+    }
+    return gv;
   } else {
     return (uintptr_t)ha;
   }

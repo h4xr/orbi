@@ -2,6 +2,7 @@
 /build/
 /aot-cache/
 /run/
+/bin/orbi
 /bin/orbi-linux-*
 /bin/orbi-win*
 /bin/LICENSE.blink

@@ -109,6 +109,7 @@ static uint64_t g_brk_cur = 0x0000aaaad0000000ULL;
 static uint64_t g_mmap_cur = MMAP_AUTO_BASE;
 
 static char g_rootfs[PATH_MAX];
+static char g_upper_dir[PATH_MAX];
 static char g_cwd[PATH_MAX] = "/";
 static char g_exe_guest_path[PATH_MAX] = "/bin/exe";
 static char g_cmdline_buf[16384];
@@ -152,16 +153,67 @@ static pthread_mutex_t g_broker_mu = PTHREAD_MUTEX_INITIALIZER;
 #define POD_SHM_BYTES     65536ULL
 static uint8_t *g_pod_shm = NULL;
 
-/* Sparse Demand-Paged VMAs (supports Go 64MB PROT_NONE arenas & 16-20 TiB ASan shadows!) */
-#define MAX_LAZY_VMAS 2048
+/* Sparse Demand-Paged VMAs (supports Go 64MB PROT_NONE arenas, 16-20 TiB ASan shadows,
+ * and O(1) demand-paged MAP_PRIVATE shared libraries like 115MB libLLVM.so!) */
+#define MAX_LAZY_VMAS  2048
+#define MAX_LAZY_FILES 64
+struct HvfLazyFile {
+  char host_path[512];
+  size_t file_size;
+};
+static struct HvfLazyFile g_lazy_files[MAX_LAZY_FILES];
+static const uint8_t *g_lazy_file_maps[MAX_LAZY_FILES];
+static int g_lazy_file_cnt = 0;
+
 struct HvfLazyVma {
   uint64_t start;
   uint64_t end;
-  int prot; /* PROT_* (0 = PROT_NONE reservation) */
+  int prot;           /* PROT_* (0 = PROT_NONE reservation) */
+  int file_idx;       /* -1 = anonymous zero-fill; >= 0 = g_lazy_files index */
+  uint64_t file_off;  /* byte offset inside file at `start` */
+  uint64_t valid_end; /* guest VA end of file-backed bytes (>= valid_end zero-filled) */
 };
 static struct HvfLazyVma g_hvf_lazy_vmas[MAX_LAZY_VMAS];
 static int g_hvf_lazy_cnt = 0;
 static uint64_t g_hvf_sparse_cur = 0x0000200000000000ULL; /* 32 TiB+ 48-bit sparse arena */
+
+static int HvfRegisterLazyFileLocked(const char *host_path, size_t file_size) {
+  if (!host_path || !host_path[0] || file_size == 0) return -1;
+  for (int i = 0; i < g_lazy_file_cnt; ++i) {
+    if (g_lazy_files[i].file_size == file_size &&
+        strcmp(g_lazy_files[i].host_path, host_path) == 0) {
+      return i;
+    }
+  }
+  if (g_lazy_file_cnt >= MAX_LAZY_FILES) return -1;
+  int idx = g_lazy_file_cnt++;
+  snprintf(g_lazy_files[idx].host_path, sizeof(g_lazy_files[idx].host_path), "%s", host_path);
+  g_lazy_files[idx].file_size = file_size;
+  g_lazy_file_maps[idx] = NULL;
+  return idx;
+}
+
+static const uint8_t *HvfGetLazyFileMapLocked(int idx) {
+  if (idx < 0 || idx >= g_lazy_file_cnt) return NULL;
+  if (g_lazy_file_maps[idx]) return g_lazy_file_maps[idx];
+  int fd = open(g_lazy_files[idx].host_path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return NULL;
+  void *m = mmap(NULL, g_lazy_files[idx].file_size, PROT_READ, MAP_PRIVATE, fd, 0);
+  close(fd);
+  if (m == MAP_FAILED) return NULL;
+  g_lazy_file_maps[idx] = (const uint8_t *)m;
+  return g_lazy_file_maps[idx];
+}
+
+static void HvfResetLazyFilesLocked(void) {
+  for (int i = 0; i < g_lazy_file_cnt; ++i) {
+    if (g_lazy_file_maps[i]) {
+      munmap((void *)g_lazy_file_maps[i], g_lazy_files[i].file_size);
+      g_lazy_file_maps[i] = NULL;
+    }
+  }
+  g_lazy_file_cnt = 0;
+}
 
 struct HvfNamedVma {
   uint64_t start;
@@ -203,7 +255,8 @@ static const char *HvfLookupNamedVmaLocked(uint64_t start, uint64_t end) {
 }
 
 /* Carve [s, e) out of existing LazyVMAs (prot < 0 removes; prot >= 0 inserts/coalesces). */
-static void HvfRecordLazyVmaLocked(uint64_t start, size_t len, int prot) {
+static void HvfRecordLazyVmaExLocked(uint64_t start, size_t len, int prot,
+                                     int file_idx, uint64_t file_off, uint64_t valid_end) {
   uint64_t s = start & ~0xfffULL;
   uint64_t e = (start + len + 0xfffULL) & ~0xfffULL;
   if (e <= s) return;
@@ -213,41 +266,49 @@ static void HvfRecordLazyVmaLocked(uint64_t start, size_t len, int prot) {
     uint64_t ve = g_hvf_lazy_vmas[i].end;
     if (ve <= s || vs >= e) continue;
     if (vs >= s && ve <= e) {
-      /* Completely covered: remove entry i */
       memmove(&g_hvf_lazy_vmas[i], &g_hvf_lazy_vmas[i + 1],
               (size_t)(g_hvf_lazy_cnt - i - 1) * sizeof(struct HvfLazyVma));
       --g_hvf_lazy_cnt;
       --i;
     } else if (vs < s && ve > e) {
-      /* Split [vs, ve) into [vs, s) and [e, ve) */
-      int old_p = g_hvf_lazy_vmas[i].prot;
+      struct HvfLazyVma orig = g_hvf_lazy_vmas[i];
       g_hvf_lazy_vmas[i].end = s;
+      if (g_hvf_lazy_vmas[i].valid_end > s) g_hvf_lazy_vmas[i].valid_end = s;
       if (g_hvf_lazy_cnt < MAX_LAZY_VMAS) {
         memmove(&g_hvf_lazy_vmas[i + 2], &g_hvf_lazy_vmas[i + 1],
                 (size_t)(g_hvf_lazy_cnt - i - 1) * sizeof(struct HvfLazyVma));
-        g_hvf_lazy_vmas[i + 1] = (struct HvfLazyVma){e, ve, old_p};
+        g_hvf_lazy_vmas[i + 1] = (struct HvfLazyVma){
+            e, ve, orig.prot, orig.file_idx,
+            orig.file_idx >= 0 ? orig.file_off + (e - vs) : 0,
+            orig.valid_end};
         ++g_hvf_lazy_cnt;
         ++i;
       }
     } else if (vs < s) {
       g_hvf_lazy_vmas[i].end = s;
+      if (g_hvf_lazy_vmas[i].valid_end > s) g_hvf_lazy_vmas[i].valid_end = s;
     } else {
+      if (g_hvf_lazy_vmas[i].file_idx >= 0) {
+        g_hvf_lazy_vmas[i].file_off += (e - vs);
+      }
       g_hvf_lazy_vmas[i].start = e;
     }
   }
 
   if (prot < 0) return;
 
-  /* Coalesce with an immediately adjacent same-prot LazyVMA when possible */
-  for (int i = 0; i < g_hvf_lazy_cnt; ++i) {
-    if (g_hvf_lazy_vmas[i].prot != prot) continue;
-    if (g_hvf_lazy_vmas[i].end == s) {
-      g_hvf_lazy_vmas[i].end = e;
-      return;
-    }
-    if (g_hvf_lazy_vmas[i].start == e) {
-      g_hvf_lazy_vmas[i].start = s;
-      return;
+  /* Coalesce adjacent anonymous LazyVMAs with identical protection */
+  if (file_idx < 0) {
+    for (int i = 0; i < g_hvf_lazy_cnt; ++i) {
+      if (g_hvf_lazy_vmas[i].prot != prot || g_hvf_lazy_vmas[i].file_idx >= 0) continue;
+      if (g_hvf_lazy_vmas[i].end == s) {
+        g_hvf_lazy_vmas[i].end = e;
+        return;
+      }
+      if (g_hvf_lazy_vmas[i].start == e) {
+        g_hvf_lazy_vmas[i].start = s;
+        return;
+      }
     }
   }
 
@@ -256,7 +317,77 @@ static void HvfRecordLazyVmaLocked(uint64_t start, size_t len, int prot) {
             (MAX_LAZY_VMAS - 1) * sizeof(struct HvfLazyVma));
     g_hvf_lazy_cnt = MAX_LAZY_VMAS - 1;
   }
-  g_hvf_lazy_vmas[g_hvf_lazy_cnt++] = (struct HvfLazyVma){s, e, prot};
+  g_hvf_lazy_vmas[g_hvf_lazy_cnt++] =
+      (struct HvfLazyVma){s, e, prot, file_idx, file_off, valid_end};
+}
+
+static void HvfRecordLazyVmaLocked(uint64_t start, size_t len, int prot) {
+  HvfRecordLazyVmaExLocked(start, len, prot, -1, 0, 0);
+}
+
+/* Update permissions across [start, start+len) while preserving file backing on split slices! */
+static void HvfChprotLazyVmaLocked(uint64_t start, size_t len, int new_prot) {
+  uint64_t s = start & ~0xfffULL;
+  uint64_t e = (start + len + 0xfffULL) & ~0xfffULL;
+  if (e <= s) return;
+  bool any_hit = false;
+  for (int i = 0; i < g_hvf_lazy_cnt; ++i) {
+    uint64_t vs = g_hvf_lazy_vmas[i].start;
+    uint64_t ve = g_hvf_lazy_vmas[i].end;
+    if (ve <= s || vs >= e || g_hvf_lazy_vmas[i].prot < 0) continue;
+    any_hit = true;
+    if (vs >= s && ve <= e) {
+      g_hvf_lazy_vmas[i].prot = new_prot;
+    } else if (vs < s && ve > e) {
+      struct HvfLazyVma orig = g_hvf_lazy_vmas[i];
+      g_hvf_lazy_vmas[i].end = s;
+      if (g_hvf_lazy_vmas[i].valid_end > s) g_hvf_lazy_vmas[i].valid_end = s;
+      if (g_hvf_lazy_cnt + 2 <= MAX_LAZY_VMAS) {
+        memmove(&g_hvf_lazy_vmas[i + 3], &g_hvf_lazy_vmas[i + 1],
+                (size_t)(g_hvf_lazy_cnt - i - 1) * sizeof(struct HvfLazyVma));
+        g_hvf_lazy_vmas[i + 1] = (struct HvfLazyVma){
+            s, e, new_prot, orig.file_idx,
+            orig.file_idx >= 0 ? orig.file_off + (s - vs) : 0,
+            orig.valid_end < e ? orig.valid_end : e};
+        g_hvf_lazy_vmas[i + 2] = (struct HvfLazyVma){
+            e, ve, orig.prot, orig.file_idx,
+            orig.file_idx >= 0 ? orig.file_off + (e - vs) : 0,
+            orig.valid_end};
+        g_hvf_lazy_cnt += 2;
+        i += 2;
+      }
+    } else if (vs < s) {
+      struct HvfLazyVma orig = g_hvf_lazy_vmas[i];
+      g_hvf_lazy_vmas[i].end = s;
+      if (g_hvf_lazy_vmas[i].valid_end > s) g_hvf_lazy_vmas[i].valid_end = s;
+      if (g_hvf_lazy_cnt < MAX_LAZY_VMAS) {
+        memmove(&g_hvf_lazy_vmas[i + 2], &g_hvf_lazy_vmas[i + 1],
+                (size_t)(g_hvf_lazy_cnt - i - 1) * sizeof(struct HvfLazyVma));
+        g_hvf_lazy_vmas[i + 1] = (struct HvfLazyVma){
+            s, ve, new_prot, orig.file_idx,
+            orig.file_idx >= 0 ? orig.file_off + (s - vs) : 0,
+            orig.valid_end};
+        ++g_hvf_lazy_cnt;
+        ++i;
+      }
+    } else {
+      struct HvfLazyVma orig = g_hvf_lazy_vmas[i];
+      g_hvf_lazy_vmas[i].start = e;
+      if (g_hvf_lazy_vmas[i].file_idx >= 0) g_hvf_lazy_vmas[i].file_off += (e - vs);
+      if (g_hvf_lazy_cnt < MAX_LAZY_VMAS) {
+        memmove(&g_hvf_lazy_vmas[i + 1], &g_hvf_lazy_vmas[i],
+                (size_t)(g_hvf_lazy_cnt - i) * sizeof(struct HvfLazyVma));
+        g_hvf_lazy_vmas[i] = (struct HvfLazyVma){
+            vs, e, new_prot, orig.file_idx, orig.file_off,
+            orig.valid_end < e ? orig.valid_end : e};
+        ++g_hvf_lazy_cnt;
+        ++i;
+      }
+    }
+  }
+  if (!any_hit && (e - s) >= (256ULL << 20)) {
+    HvfRecordLazyVmaLocked(s, (size_t)(e - s), new_prot);
+  }
 }
 
 static bool HvfLookupLazyVmaLocked(uint64_t va_page, int *out_prot) {
@@ -268,6 +399,15 @@ static bool HvfLookupLazyVmaLocked(uint64_t va_page, int *out_prot) {
     }
   }
   return false;
+}
+
+static const struct HvfLazyVma *HvfFindLazyVmaLocked(uint64_t va_page) {
+  for (int i = g_hvf_lazy_cnt - 1; i >= 0; --i) {
+    if (va_page >= g_hvf_lazy_vmas[i].start && va_page < g_hvf_lazy_vmas[i].end) {
+      return g_hvf_lazy_vmas[i].prot >= 0 ? &g_hvf_lazy_vmas[i] : NULL;
+    }
+  }
+  return NULL;
 }
 
 /* Linux inotify -> macOS kqueue(EVFILT_VNODE) Watch Table */
@@ -650,17 +790,55 @@ static uint64_t FindUnmappedAreaLocked(uint64_t hint_va, size_t alen) {
   return res;
 }
 
+static bool HvfFaultInLazyClusterLocked(uint64_t va_page, int max_pages) {
+  const struct HvfLazyVma *lv = HvfFindLazyVmaLocked(va_page);
+  if (!lv || lv->prot <= 0) return false;
+  struct HvfLazyVma v = *lv;
+  const uint8_t *fmap = (v.file_idx >= 0) ? HvfGetLazyFileMapLocked(v.file_idx) : NULL;
+  size_t fsz = (v.file_idx >= 0 && v.file_idx < g_lazy_file_cnt)
+                   ? g_lazy_files[v.file_idx].file_size
+                   : 0;
+  uint64_t c_end = va_page + (uint64_t)max_pages * 4096ULL;
+  if (c_end > v.end) c_end = v.end;
+
+  for (uint64_t pva = va_page; pva < c_end; pva += 4096ULL) {
+    uint64_t *slot = GetL3SlotLocked(pva, false);
+    if (slot && ((*slot & 1) || (*slot & (1ULL << 55)))) {
+      if (pva == va_page) return true;
+      break;
+    }
+    MapGuestRangeLocked(pva, 4096, v.prot | PROT_WRITE);
+    if (fmap && pva < v.valid_end) {
+      uint64_t foff = v.file_off + (pva - v.start);
+      if (foff < fsz) {
+        size_t avail_v = (size_t)(v.valid_end - pva);
+        size_t copy_n = avail_v < 4096 ? avail_v : 4096;
+        if (copy_n > fsz - foff) copy_n = (size_t)(fsz - foff);
+        uint64_t *mslot = GetL3SlotLocked(pva, false);
+        if (mslot && (*mslot & 1)) {
+          uint64_t ipa = *mslot & 0xfffffffff000ULL;
+          uint8_t *hp = g_ram + (ipa - IPA_BASE);
+          memcpy(hp, fmap + foff, copy_n);
+          if (v.prot & PROT_EXEC) sys_icache_invalidate(hp, 4096);
+        }
+      }
+    }
+    if (!(v.prot & PROT_WRITE)) {
+      ProtectGuestRangeLocked(pva, 4096, v.prot);
+    }
+  }
+  return true;
+}
+
 static uint8_t *GuestVaToHost(uint64_t va) {
   va &= 0x0000ffffffffffffULL;
   pthread_mutex_lock(&g_mmu_mu);
   uint64_t *slot = GetL3SlotLocked(va & ~0xfffULL, false);
   if ((!slot || !(*slot & 1)) && !((slot && (*slot & (1ULL << 55))))) {
-    int lprot = 0;
     if ((va >= GUEST_STACK_TOP - GUEST_STACK_SIZE && va < GUEST_STACK_TOP)) {
       MapGuestRangeLocked(va & ~0xfffULL, 4096, PROT_READ | PROT_WRITE);
       slot = GetL3SlotLocked(va & ~0xfffULL, false);
-    } else if (HvfLookupLazyVmaLocked(va & ~0xfffULL, &lprot) && lprot > 0) {
-      MapGuestRangeLocked(va & ~0xfffULL, 4096, lprot);
+    } else if (HvfFaultInLazyClusterLocked(va & ~0xfffULL, 1)) {
       slot = GetL3SlotLocked(va & ~0xfffULL, false);
     }
   }
@@ -732,11 +910,74 @@ static void FlushGuestTlbOnVcpu(hv_vcpu_t vcpu, uint64_t resume_el0_pc, uint64_t
 }
 
 /* ==================== VFS Path & Linux Struct Translation ==================== */
-static int ResolvePathEx(int dirfd, const char *gpath, char *hout, size_t hcap, bool follow_last) {
+static const char *HostPathToGuestSub(const char *hp) {
+  if (g_upper_dir[0]) {
+    size_t ulen = strlen(g_upper_dir);
+    if (strncmp(hp, g_upper_dir, ulen) == 0 && (hp[ulen] == '\0' || hp[ulen] == '/')) {
+      return hp[ulen] ? (hp + ulen) : "/";
+    }
+  }
+  size_t rlen = strlen(g_rootfs);
+  if (strncmp(hp, g_rootfs, rlen) == 0 && (hp[rlen] == '\0' || hp[rlen] == '/')) {
+    return hp[rlen] ? (hp + rlen) : "/";
+  }
+  return NULL;
+}
+
+static void HvfOverlayMkdirParents(const char *fullpath, size_t prefixlen) {
+  char tmp[PATH_MAX];
+  size_t len = strlen(fullpath);
+  if (len >= sizeof(tmp)) return;
+  memcpy(tmp, fullpath, len + 1);
+  for (size_t i = prefixlen + 1; i < len; ++i) {
+    if (tmp[i] == '/') {
+      tmp[i] = '\0';
+      (void)mkdir(tmp, 0755);
+      tmp[i] = '/';
+    }
+  }
+}
+
+static bool HvfOverlayWhiteoutPath(const char *norm_guest, char wh[PATH_MAX]) {
+  if (!g_upper_dir[0] || !norm_guest || !norm_guest[0] || strcmp(norm_guest, "/") == 0)
+    return false;
+  const char *slash = strrchr(norm_guest, '/');
+  if (!slash || !slash[1]) return false;
+  size_t dirlen = (size_t)(slash - norm_guest);
+  int n = snprintf(wh, PATH_MAX, "%s%.*s/.wh.%s",
+                   g_upper_dir, (int)dirlen, norm_guest, slash + 1);
+  return n > 0 && n < PATH_MAX;
+}
+
+static void HvfOverlayCopyFile(const char *src, const char *dst, mode_t mode) {
+  if (clonefile(src, dst, 0) == 0) return;
+  struct stat st;
+  if (lstat(src, &st) == 0 && S_ISLNK(st.st_mode)) {
+    char lbuf[PATH_MAX];
+    ssize_t ln = readlink(src, lbuf, sizeof(lbuf) - 1);
+    if (ln >= 0) { lbuf[ln] = '\0'; (void)symlink(lbuf, dst); }
+    return;
+  }
+  int sfd = open(src, O_RDONLY);
+  if (sfd < 0) return;
+  int dfd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, mode & 07777);
+  if (dfd >= 0) {
+    char buf[32768];
+    ssize_t r;
+    while ((r = read(sfd, buf, sizeof(buf))) > 0) (void)!write(dfd, buf, (size_t)r);
+    close(dfd);
+  }
+  close(sfd);
+}
+
+/* mode: 0 = read-only, 1 = write/copy-up existing, 2 = create/overwrite (clear whiteout, no copy-up) */
+static int ResolvePathMode(int dirfd, const char *gpath, char *hout, size_t hcap,
+                           bool follow_last, int mode, char *out_norm_guest) {
   if (!gpath) return -EFAULT;
   if (strcmp(gpath, "/dev/null") == 0 || strcmp(gpath, "/dev/zero") == 0 ||
       strcmp(gpath, "/dev/urandom") == 0 || strcmp(gpath, "/dev/random") == 0) {
     snprintf(hout, hcap, "%s", gpath);
+    if (out_norm_guest) snprintf(out_norm_guest, PATH_MAX, "%s", gpath);
     return 0;
   }
   char logical[PATH_MAX];
@@ -748,10 +989,22 @@ static int ResolvePathEx(int dirfd, const char *gpath, char *hout, size_t hcap, 
   } else {
     char base_host[PATH_MAX];
     if (fcntl(dirfd, F_GETPATH, base_host) == -1) return -EBADF;
-    size_t rlen = strlen(g_rootfs);
-    const char *sub = (strncmp(base_host, g_rootfs, rlen) == 0) ? (base_host + rlen) : "/";
-    snprintf(logical, sizeof(logical), "%s/%s", sub[0] ? sub : "", gpath);
+    const char *sub = HostPathToGuestSub(base_host);
+    if (!sub) {
+      for (int v = 0; v < g_nvols; ++v) {
+        size_t hl = strlen(g_vols[v].host);
+        if (strncmp(base_host, g_vols[v].host, hl) == 0 &&
+            (base_host[hl] == '\0' || base_host[hl] == '/')) {
+          snprintf(logical, sizeof(logical), "%s%s/%s",
+                   g_vols[v].guest, base_host + hl, gpath);
+          goto have_logical;
+        }
+      }
+      sub = "/";
+    }
+    snprintf(logical, sizeof(logical), "%s/%s", strcmp(sub, "/") == 0 ? "" : sub, gpath);
   }
+have_logical:
 
   for (int hop = 0; hop < 16; ++hop) {
     char *segs[128];
@@ -773,7 +1026,6 @@ static int ResolvePathEx(int dirfd, const char *gpath, char *hout, size_t hcap, 
       size_t prev_pos = pos;
       pos += (size_t)snprintf(norm_guest + pos, sizeof(norm_guest) - pos, "/%s", segs[i]);
 
-      /* Check if inside a -v volume mount */
       bool in_vol = false;
       for (int v = 0; v < g_nvols; ++v) {
         size_t glen = strlen(g_vols[v].guest);
@@ -787,9 +1039,21 @@ static int ResolvePathEx(int dirfd, const char *gpath, char *hout, size_t hcap, 
 
       if (i == nseg - 1 && !follow_last) break;
 
-      char hcand[PATH_MAX], ltarget[PATH_MAX];
-      snprintf(hcand, sizeof(hcand), "%s%s", g_rootfs, norm_guest);
-      ssize_t ln = readlink(hcand, ltarget, sizeof(ltarget) - 1);
+      char hcand[PATH_MAX], ltarget[PATH_MAX], wh[PATH_MAX];
+      ssize_t ln = -1;
+      if (g_upper_dir[0]) {
+        struct stat ust, whst;
+        snprintf(hcand, sizeof(hcand), "%s%s", g_upper_dir, norm_guest);
+        if (lstat(hcand, &ust) == 0) {
+          ln = readlink(hcand, ltarget, sizeof(ltarget) - 1);
+        } else if (!(HvfOverlayWhiteoutPath(norm_guest, wh) && lstat(wh, &whst) == 0)) {
+          snprintf(hcand, sizeof(hcand), "%s%s", g_rootfs, norm_guest);
+          ln = readlink(hcand, ltarget, sizeof(ltarget) - 1);
+        }
+      } else {
+        snprintf(hcand, sizeof(hcand), "%s%s", g_rootfs, norm_guest);
+        ln = readlink(hcand, ltarget, sizeof(ltarget) - 1);
+      }
       if (ln > 0) {
         ltarget[ln] = '\0';
         char tail[PATH_MAX] = "";
@@ -810,6 +1074,7 @@ static int ResolvePathEx(int dirfd, const char *gpath, char *hout, size_t hcap, 
     if (restarted) continue;
 
     if (!norm_guest[0]) strcpy(norm_guest, "/");
+    if (out_norm_guest) snprintf(out_norm_guest, PATH_MAX, "%s", norm_guest);
     for (int v = 0; v < g_nvols; ++v) {
       size_t glen = strlen(g_vols[v].guest);
       if (strncmp(norm_guest, g_vols[v].guest, glen) == 0 &&
@@ -818,10 +1083,44 @@ static int ResolvePathEx(int dirfd, const char *gpath, char *hout, size_t hcap, 
         return g_vols[v].ro ? 1 : 0;
       }
     }
-    snprintf(hout, hcap, "%s%s", g_rootfs, strcmp(norm_guest, "/") == 0 ? "" : norm_guest);
+    const char *rsub = (strcmp(norm_guest, "/") == 0) ? "" : norm_guest;
+    if (!g_upper_dir[0]) {
+      snprintf(hout, hcap, "%s%s", g_rootfs, rsub);
+      return 0;
+    }
+
+    char upath[PATH_MAX], lpath[PATH_MAX], wh[PATH_MAX];
+    struct stat ust, lst, whst;
+    snprintf(upath, sizeof(upath), "%s%s", g_upper_dir, rsub);
+    snprintf(lpath, sizeof(lpath), "%s%s", g_rootfs, rsub);
+    bool has_wh = HvfOverlayWhiteoutPath(norm_guest, wh) && lstat(wh, &whst) == 0;
+    bool has_up = (lstat(upath, &ust) == 0);
+
+    if (mode == 0) {
+      if (has_up || has_wh) {
+        snprintf(hout, hcap, "%s", upath);
+      } else {
+        snprintf(hout, hcap, "%s", lpath);
+      }
+      return 0;
+    }
+
+    HvfOverlayMkdirParents(upath, strlen(g_upper_dir));
+    if (!has_up && !has_wh && mode == 1 && lstat(lpath, &lst) == 0) {
+      if (S_ISDIR(lst.st_mode)) (void)mkdir(upath, lst.st_mode & 07777);
+      else HvfOverlayCopyFile(lpath, upath, lst.st_mode);
+    }
+    if (has_wh && mode == 2) {
+      (void)unlink(wh);
+    }
+    snprintf(hout, hcap, "%s", upath);
     return 0;
   }
   return -40; /* Linux ELOOP */
+}
+
+static int ResolvePathEx(int dirfd, const char *gpath, char *hout, size_t hcap, bool follow_last) {
+  return ResolvePathMode(dirfd, gpath, hout, hcap, follow_last, 0, NULL);
 }
 
 static int CheckGuestFileAccess(const char *hp, int mode) {
@@ -873,9 +1172,9 @@ static void FormatGuestRelFromDirfd(int dirfd, const char *gpath, char *out, siz
   } else {
     char bh[PATH_MAX];
     if (fcntl(dirfd, F_GETPATH, bh) == 0) {
-      size_t rl = strlen(g_rootfs);
-      const char *sub = (strncmp(bh, g_rootfs, rl) == 0) ? (bh + rl) : "/";
-      snprintf(out, cap, "%s/%s", sub[0] ? sub : "", gpath);
+      const char *sub = HostPathToGuestSub(bh);
+      if (!sub) sub = "/";
+      snprintf(out, cap, "%s/%s", strcmp(sub, "/") == 0 ? "" : sub, gpath);
     } else {
       snprintf(out, cap, "/%s", gpath);
     }
@@ -937,16 +1236,26 @@ static int BrokerCall(int op, int dirfd, const char *gpath, int flags, int mode,
 }
 
 static void RunVfsBrokerLoop(int sock, const char *vol_rules) {
-  /* Lock Broker into VFS-only Seatbelt: ONLY container rootfs + volumes, ZERO HVF, ZERO network! */
+  /* Lock Broker into VFS-only Seatbelt: ONLY container rootfs (+ upper) + volumes, ZERO HVF, ZERO network! */
+  char root_rules[PATH_MAX * 2 + 256];
+  if (g_upper_dir[0]) {
+    snprintf(root_rules, sizeof(root_rules),
+             "(allow file-read* (subpath \"%s\"))\n"
+             "(allow file-read* file-write* (subpath \"%s\"))\n",
+             g_rootfs, g_upper_dir);
+  } else {
+    snprintf(root_rules, sizeof(root_rules),
+             "(allow file-read* file-write* (subpath \"%s\"))\n", g_rootfs);
+  }
   char bprof[8192];
   snprintf(bprof, sizeof(bprof),
       "(version 1)\n(deny default)\n"
       "(allow process-info*)\n(allow sysctl-read)\n"
       "(allow file-read-metadata (literal \"/\") (literal \"/private\"))\n"
-      "(allow file-read* file-write* (subpath \"%s\"))\n"
+      "%s"
       "%s"
       "(allow file-read* file-write* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/random\") (literal \"/dev/urandom\"))\n",
-      g_rootfs, vol_rules ? vol_rules : "");
+      root_rules, vol_rules ? vol_rules : "");
   char *serr = NULL;
   if (sandbox_init(bprof, 0, &serr) != 0) {
     fprintf(stderr, "[orbi-broker] Seatbelt init failed: %s\n", serr ? serr : "unknown");
@@ -961,10 +1270,18 @@ static void RunVfsBrokerLoop(int sock, const char *vol_rules) {
     struct BrokerResp resp;
     memset(&resp, 0, sizeof(resp));
     int send_fd = -1;
-    char hp[PATH_MAX];
+    char hp[PATH_MAX], ng[PATH_MAX];
     bool follow = (req.op != BROKER_OP_LSTAT && req.op != BROKER_OP_UNLINK &&
                    req.op != BROKER_OP_RMDIR && req.op != BROKER_OP_READLINK);
-    int rres = ResolvePathEx(-100, req.gpath, hp, sizeof(hp), follow);
+    bool is_wr_open = (req.op == BROKER_OP_OPEN &&
+                       (req.flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0);
+    int rmode = (req.op == BROKER_OP_MKDIR) ? 2
+                : (is_wr_open ? ((req.flags & O_CREAT) ? 2 : 1) : 0);
+    if (is_wr_open && !(req.flags & O_TRUNC)) {
+      /* Copy-up existing file if present, and clear whiteout if O_CREAT */
+      (void)ResolvePathMode(-100, req.gpath, hp, sizeof(hp), follow, 1, ng);
+    }
+    int rres = ResolvePathMode(-100, req.gpath, hp, sizeof(hp), follow, rmode, ng);
     if (rres < 0) {
       resp.rc = -1;
       resp.err = 13 /* EACCES */;
@@ -1175,6 +1492,9 @@ struct HvfEpoll {
 static pthread_mutex_t g_ep_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct HvfEpoll g_hvf_epolls[32];
 static DIR *g_dir_cache[HVF_MAX_GUEST_FD];
+static DIR *g_dir_lower_cache[HVF_MAX_GUEST_FD];
+static char *g_dir_overlay_sub[HVF_MAX_GUEST_FD];
+static uint8_t g_dir_phase[HVF_MAX_GUEST_FD];
 static int g_eventfd_wfd[HVF_MAX_GUEST_FD];
 
 static struct HvfEpoll *GetHvfEpollLocked(int kqfd) {
@@ -1225,6 +1545,15 @@ static void HvfEpollOnClose(int fd) {
     closedir(g_dir_cache[fd]);
     g_dir_cache[fd] = NULL;
   }
+  if (g_dir_lower_cache[fd]) {
+    closedir(g_dir_lower_cache[fd]);
+    g_dir_lower_cache[fd] = NULL;
+  }
+  if (g_dir_overlay_sub[fd]) {
+    free(g_dir_overlay_sub[fd]);
+    g_dir_overlay_sub[fd] = NULL;
+  }
+  g_dir_phase[fd] = 0;
   if (g_eventfd_wfd[fd] > 0) {
     close(g_eventfd_wfd[fd]);
     g_eventfd_wfd[fd] = 0;
@@ -1486,18 +1815,24 @@ static size_t FormatGuestMaps(char *buf, size_t cap, bool smaps) {
           uint64_t pte = l3[i3];
           if (!(pte & 1) || !(pte & (1ULL << 6))) continue; /* skip unmapped or EL1-only */
           uint64_t va = (i0 << 39) | (i1 << 30) | (i2 << 21) | (i3 << 12);
+          if (cur_prot != -1 && va < cur_end) continue;
           int prot = PROT_READ | ((pte & (1ULL << 7)) ? 0 : PROT_WRITE) |
                      ((pte & (1ULL << 54)) ? 0 : PROT_EXEC);
           const char *p_name = HvfLookupNamedVmaLocked(va, va + 4096);
           bool same_name = (cur_name == p_name) || (cur_name && p_name && strcmp(cur_name, p_name) == 0);
+          uint64_t span_end = va + 4096;
+          const struct HvfLazyVma *flv = HvfFindLazyVmaLocked(va);
+          if (flv && flv->file_idx >= 0 && flv->prot == prot && flv->end > span_end) {
+            span_end = flv->end;
+          }
           if (cur_prot == prot && va == cur_end && same_name) {
-            cur_end = va + 4096;
+            cur_end = span_end;
           } else {
             if (cur_prot != -1) {
               pos = EmitGuestMapLineLocked(buf, pos, cap, cur_start, cur_end, cur_prot, smaps);
             }
             cur_start = va;
-            cur_end = va + 4096;
+            cur_end = span_end;
             cur_prot = prot;
             cur_name = p_name;
           }
@@ -1859,9 +2194,12 @@ struct ForkSnapshotHdr {
   uint64_t sparse_cur;
   int lazy_cnt;
   struct HvfLazyVma lazy_vmas[MAX_LAZY_VMAS];
+  int lazy_file_cnt;
+  struct HvfLazyFile lazy_files[MAX_LAZY_FILES];
   int named_vma_cnt;
   struct HvfNamedVma named_vmas[256];
   char rootfs[PATH_MAX];
+  char upper_dir[PATH_MAX];
   char cwd[PATH_MAX];
   char self_bin[PATH_MAX];
   char exe_guest_path[PATH_MAX];
@@ -2709,7 +3047,8 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
         hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_TPIDR_EL0, &snap_t.tls_el0);
 
         char snap_file[PATH_MAX];
-        snprintf(snap_file, sizeof(snap_file), "%s/tmp/.orbi_fv_%d_XXXXXX", g_rootfs, getpid());
+        snprintf(snap_file, sizeof(snap_file), "%s/tmp/.orbi_fv_%d_XXXXXX",
+                 g_upper_dir[0] ? g_upper_dir : g_rootfs, getpid());
         int sfd = mkstemp(snap_file);
         if (sfd < 0) {
           atomic_store(&g_fv_pause_req, 0);
@@ -2740,9 +3079,12 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
         hdr->sparse_cur = g_hvf_sparse_cur;
         hdr->lazy_cnt = g_hvf_lazy_cnt;
         memcpy(hdr->lazy_vmas, g_hvf_lazy_vmas, sizeof(g_hvf_lazy_vmas));
+        hdr->lazy_file_cnt = g_lazy_file_cnt;
+        memcpy(hdr->lazy_files, g_lazy_files, sizeof(g_lazy_files));
         hdr->named_vma_cnt = g_named_vma_cnt;
         memcpy(hdr->named_vmas, g_named_vmas, sizeof(g_named_vmas));
         memcpy(hdr->rootfs, g_rootfs, sizeof(hdr->rootfs));
+        memcpy(hdr->upper_dir, g_upper_dir, sizeof(hdr->upper_dir));
         memcpy(hdr->cwd, g_cwd, sizeof(hdr->cwd));
         memcpy(hdr->self_bin, g_self_bin, sizeof(hdr->self_bin));
         memcpy(hdr->exe_guest_path, g_exe_guest_path, sizeof(hdr->exe_guest_path));
@@ -2888,33 +3230,78 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
         int r = BrokerCall(BROKER_OP_MKDIR, (int)a0, gp, 0, (int)a2, NULL, NULL, 0);
         return r < 0 ? -XlatErrnoToLinux(-r) : 0;
       }
-      if (ResolvePath((int)a0, gp, hp, sizeof(hp)) < 0) return -EACCES;
+      if (g_upper_dir[0]) {
+        struct stat est;
+        if (ResolvePathMode((int)a0, gp, hp, sizeof(hp), false, 0, NULL) >= 0 && lstat(hp, &est) == 0)
+          return -17 /* -EEXIST */;
+      }
+      int rres = ResolvePathMode((int)a0, gp, hp, sizeof(hp), true, 2, NULL);
+      if (rres < 0) return -EACCES;
+      if (rres == 1) return -EROFS;
       return mkdir(hp, (mode_t)a2) < 0 ? -XlatErrnoToLinux(errno) : 0;
     }
     case 35: { /* unlinkat */
-      char gp[PATH_MAX], hp[PATH_MAX];
+      char gp[PATH_MAX], hp[PATH_MAX], ng[PATH_MAX];
       if (ReadGuestStr(a1, gp, sizeof(gp)) < 0) return -EFAULT;
       if (g_broker_sock >= 0) {
         int r = BrokerCall((a2 & 0x200) ? BROKER_OP_RMDIR : BROKER_OP_UNLINK, (int)a0, gp, 0, 0, NULL, NULL, 0);
         return r < 0 ? -XlatErrnoToLinux(-r) : 0;
       }
-      if (ResolvePathEx((int)a0, gp, hp, sizeof(hp), false) < 0) return -EACCES;
+      int rres = ResolvePathMode((int)a0, gp, hp, sizeof(hp), false, 0, ng);
+      if (rres < 0) return -EACCES;
+      if (rres == 1) return -EROFS;
+      if (g_upper_dir[0] && strncmp(hp, g_upper_dir, strlen(g_upper_dir)) != 0 &&
+          strncmp(hp, g_rootfs, strlen(g_rootfs)) == 0) {
+        /* Target exists only in read-only lower base image -> record whiteout! */
+        struct stat lst;
+        if (lstat(hp, &lst) < 0) return -XlatErrnoToLinux(errno);
+        char wh[PATH_MAX];
+        if (HvfOverlayWhiteoutPath(ng, wh)) {
+          HvfOverlayMkdirParents(wh, strlen(g_upper_dir));
+          int wfd = open(wh, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+          if (wfd >= 0) close(wfd);
+        }
+        return 0;
+      }
       int r = (a2 & 0x200 /* AT_REMOVEDIR */) ? rmdir(hp) : unlink(hp);
+      if (r == 0 && g_upper_dir[0] && strncmp(hp, g_upper_dir, strlen(g_upper_dir)) == 0) {
+        char lcand[PATH_MAX], wh[PATH_MAX];
+        struct stat lst;
+        snprintf(lcand, sizeof(lcand), "%s%s", g_rootfs, strcmp(ng, "/") == 0 ? "" : ng);
+        if (lstat(lcand, &lst) == 0 && HvfOverlayWhiteoutPath(ng, wh)) {
+          HvfOverlayMkdirParents(wh, strlen(g_upper_dir));
+          int wfd = open(wh, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+          if (wfd >= 0) close(wfd);
+        }
+      }
       return r < 0 ? -XlatErrnoToLinux(errno) : 0;
     }
     case 36: { /* symlinkat */
       char target[PATH_MAX], gp[PATH_MAX], hp[PATH_MAX];
       if (ReadGuestStr(a0, target, sizeof(target)) < 0 || ReadGuestStr(a2, gp, sizeof(gp)) < 0) return -EFAULT;
-      if (ResolvePathEx((int)a1, gp, hp, sizeof(hp), false) < 0) return -EACCES;
+      int rres = ResolvePathMode((int)a1, gp, hp, sizeof(hp), false, 2, NULL);
+      if (rres < 0) return -EACCES;
+      if (rres == 1) return -EROFS;
       return symlink(target, hp) < 0 ? -XlatErrnoToLinux(errno) : 0;
     }
     case 38:   /* renameat */
     case 276: { /* renameat2 */
-      char gp1[PATH_MAX], gp2[PATH_MAX], hp1[PATH_MAX], hp2[PATH_MAX];
+      char gp1[PATH_MAX], gp2[PATH_MAX], hp1[PATH_MAX], hp2[PATH_MAX], ng1[PATH_MAX];
       if (ReadGuestStr(a1, gp1, sizeof(gp1)) < 0 || ReadGuestStr(a3, gp2, sizeof(gp2)) < 0) return -EFAULT;
-      if (ResolvePathEx((int)a0, gp1, hp1, sizeof(hp1), false) < 0 ||
-          ResolvePathEx((int)a2, gp2, hp2, sizeof(hp2), false) < 0) return -EACCES;
-      return rename(hp1, hp2) < 0 ? -XlatErrnoToLinux(errno) : 0;
+      if (ResolvePathMode((int)a0, gp1, hp1, sizeof(hp1), false, 1, ng1) < 0 ||
+          ResolvePathMode((int)a2, gp2, hp2, sizeof(hp2), false, 2, NULL) < 0) return -EACCES;
+      if (rename(hp1, hp2) < 0) return -XlatErrnoToLinux(errno);
+      if (g_upper_dir[0]) {
+        char lcand[PATH_MAX], wh[PATH_MAX];
+        struct stat lst;
+        snprintf(lcand, sizeof(lcand), "%s%s", g_rootfs, strcmp(ng1, "/") == 0 ? "" : ng1);
+        if (lstat(lcand, &lst) == 0 && HvfOverlayWhiteoutPath(ng1, wh)) {
+          HvfOverlayMkdirParents(wh, strlen(g_upper_dir));
+          int wfd = open(wh, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+          if (wfd >= 0) close(wfd);
+        }
+      }
+      return 0;
     }
     case 43:
     case 44: { /* statfs / fstatfs */
@@ -2955,8 +3342,8 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       struct stat st;
       if (stat(hp, &st) < 0) return -XlatErrnoToLinux(errno);
       if (!S_ISDIR(st.st_mode)) return -ENOTDIR;
-      size_t rlen = strlen(g_rootfs);
-      const char *sub = (strncmp(hp, g_rootfs, rlen) == 0) ? (hp + rlen) : "/";
+      const char *sub = HostPathToGuestSub(hp);
+      if (!sub) sub = "/";
       snprintf(g_cwd, sizeof(g_cwd), "%s", sub[0] ? sub : "/");
       return 0;
     }
@@ -2966,8 +3353,8 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       struct stat st;
       if (fstat((int)a0, &st) < 0) return -XlatErrnoToLinux(errno);
       if (!S_ISDIR(st.st_mode)) return -ENOTDIR;
-      size_t rlen = strlen(g_rootfs);
-      const char *sub = (strncmp(hp, g_rootfs, rlen) == 0) ? (hp + rlen) : "/";
+      const char *sub = HostPathToGuestSub(hp);
+      if (!sub) sub = "/";
       snprintf(g_cwd, sizeof(g_cwd), "%s", sub[0] ? sub : "/");
       return 0;
     }
@@ -2976,7 +3363,9 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
     case 452: { /* fchmodat / fchmodat2 */
       char gp[PATH_MAX], hp[PATH_MAX];
       if (ReadGuestStr(a1, gp, sizeof(gp)) < 0) return -EFAULT;
-      if (ResolvePath((int)a0, gp, hp, sizeof(hp)) < 0) return -ENOENT;
+      int rres = ResolvePathMode((int)a0, gp, hp, sizeof(hp), true, 1, NULL);
+      if (rres < 0) return -ENOENT;
+      if (rres == 1) return -EROFS;
       return chmod(hp, (mode_t)a2) < 0 ? -XlatErrnoToLinux(errno) : 0;
     }
     case 54:
@@ -3006,9 +3395,14 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
         int fd = BrokerCall(BROKER_OP_OPEN, (int)a0, gp, hflags, (int)a3, NULL, NULL, 0);
         return fd < 0 ? -XlatErrnoToLinux(-fd) : fd;
       }
-      int rres = ResolvePath((int)a0, gp, hp, sizeof(hp));
+      bool is_wr = (hflags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
+      if (is_wr && !(hflags & O_TRUNC)) {
+        (void)ResolvePathMode((int)a0, gp, hp, sizeof(hp), true, 1, NULL);
+      }
+      int rres = ResolvePathMode((int)a0, gp, hp, sizeof(hp), true,
+                                 is_wr ? ((hflags & O_CREAT) ? 2 : 1) : 0, NULL);
       if (rres < 0) return rres;
-      if (rres == 1 && (hflags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND))) {
+      if (rres == 1 && is_wr) {
         return -EROFS;
       }
       int fd = open(hp, hflags, (mode_t)a3);
@@ -3144,17 +3538,60 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
         return (int64_t)pos;
       }
       if (fd < 0 || fd >= HVF_MAX_GUEST_FD) return -EBADF;
-      if (!g_dir_cache[fd]) {
+      if (!g_dir_cache[fd] && g_dir_phase[fd] == 0) {
         int dup_fd = dup(fd);
         if (dup_fd < 0) return -EBADF;
         g_dir_cache[fd] = fdopendir(dup_fd);
         if (!g_dir_cache[fd]) { close(dup_fd); return -ENOTDIR; }
+        g_dir_phase[fd] = 1;
+        if (g_upper_dir[0]) {
+          char dpath[PATH_MAX];
+          size_t ulen = strlen(g_upper_dir);
+          if (fcntl(fd, F_GETPATH, dpath) == 0 &&
+              strncmp(dpath, g_upper_dir, ulen) == 0 &&
+              (dpath[ulen] == '\0' || dpath[ulen] == '/')) {
+            const char *rsub = dpath + ulen;
+            char ldir[PATH_MAX];
+            snprintf(ldir, sizeof(ldir), "%s%s", g_rootfs, rsub);
+            struct stat lst;
+            if (stat(ldir, &lst) == 0 && S_ISDIR(lst.st_mode)) {
+              g_dir_lower_cache[fd] = opendir(ldir);
+              g_dir_overlay_sub[fd] = strdup(rsub);
+            }
+          }
+        }
       }
       uint8_t *kbuf = (uint8_t *)malloc(a2);
       if (!kbuf) return -ENOMEM;
       size_t pos = 0;
       struct dirent *de;
-      while ((de = readdir(g_dir_cache[fd])) != NULL) {
+      while (g_dir_phase[fd] == 1 && g_dir_cache[fd] &&
+             (de = readdir(g_dir_cache[fd])) != NULL) {
+        if (strncmp(de->d_name, ".wh.", 4) == 0) continue;
+        size_t nlen = strlen(de->d_name) + 1;
+        size_t reclen = (19 + nlen + 7) & ~7ULL;
+        if (pos + reclen > a2) break;
+        *(uint64_t *)(kbuf + pos + 0) = de->d_ino ? de->d_ino : 1;
+        *(int64_t  *)(kbuf + pos + 8) = (int64_t)(pos + reclen);
+        *(uint16_t *)(kbuf + pos + 16) = (uint16_t)reclen;
+        kbuf[pos + 18] = de->d_type;
+        memcpy(kbuf + pos + 19, de->d_name, nlen);
+        pos += reclen;
+      }
+      if (g_dir_phase[fd] == 1 && (!g_dir_cache[fd] || pos == 0)) {
+        if (g_dir_lower_cache[fd]) g_dir_phase[fd] = 2;
+      }
+      while (g_dir_phase[fd] == 2 && g_dir_lower_cache[fd] &&
+             (de = readdir(g_dir_lower_cache[fd])) != NULL) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        if (strncmp(de->d_name, ".wh.", 4) == 0) continue;
+        if (g_dir_overlay_sub[fd]) {
+          char ucand[PATH_MAX], whcand[PATH_MAX];
+          struct stat st;
+          snprintf(ucand, sizeof(ucand), "%s%s/%s", g_upper_dir, g_dir_overlay_sub[fd], de->d_name);
+          snprintf(whcand, sizeof(whcand), "%s%s/.wh.%s", g_upper_dir, g_dir_overlay_sub[fd], de->d_name);
+          if (lstat(ucand, &st) == 0 || lstat(whcand, &st) == 0) continue;
+        }
         size_t nlen = strlen(de->d_name) + 1;
         size_t reclen = (19 + nlen + 7) & ~7ULL;
         if (pos + reclen > a2) break;
@@ -4797,7 +5234,8 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       /* Process fork/vfork: 100% fork-free via posix_spawn(--fork-resume) + unlinked snapshot file!
          XNU vm_map_fork is NEVER called on Stage-2 mapped memory (g_ram also has VM_INHERIT_NONE). */
       char snap_path[PATH_MAX];
-      snprintf(snap_path, sizeof(snap_path), "%s/tmp/.mb_fork_XXXXXX", g_rootfs);
+      snprintf(snap_path, sizeof(snap_path), "%s/tmp/.mb_fork_XXXXXX",
+               g_upper_dir[0] ? g_upper_dir : g_rootfs);
       int sfd = mkstemp(snap_path);
       if (sfd < 0) {
         free(nt);
@@ -4832,9 +5270,12 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       hdr->sparse_cur = g_hvf_sparse_cur;
       hdr->lazy_cnt = g_hvf_lazy_cnt;
       memcpy(hdr->lazy_vmas, g_hvf_lazy_vmas, sizeof(g_hvf_lazy_vmas));
+      hdr->lazy_file_cnt = g_lazy_file_cnt;
+      memcpy(hdr->lazy_files, g_lazy_files, sizeof(g_lazy_files));
       hdr->named_vma_cnt = g_named_vma_cnt;
       memcpy(hdr->named_vmas, g_named_vmas, sizeof(g_named_vmas));
       memcpy(hdr->rootfs, g_rootfs, sizeof(g_rootfs));
+      memcpy(hdr->upper_dir, g_upper_dir, sizeof(g_upper_dir));
       memcpy(hdr->cwd, g_cwd, sizeof(g_cwd));
       memcpy(hdr->self_bin, g_self_bin, sizeof(g_self_bin));
       memcpy(hdr->exe_guest_path, g_exe_guest_path, sizeof(g_exe_guest_path));
@@ -4991,6 +5432,7 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       g_mmap_cur = MMAP_AUTO_BASE;
       g_hvf_sparse_cur = 0x0000200000000000ULL;
       g_hvf_lazy_cnt = 0;
+      HvfResetLazyFilesLocked();
       g_named_vma_cnt = 0;
       g_l0_ipa = AllocPtTableLocked();
       g_k_l0_ipa = AllocPtTableLocked();
@@ -5221,6 +5663,45 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
         *need_tlb_flush = true;
         return (int64_t)sva;
       }
+      /* Demand-page MAP_PRIVATE regular files >= 128 KiB (e.g. 115 MiB libLLVM.so,
+       * libc.so, libstdc++.so, libasan.so, cygrpc.so) with 64 KiB cluster fault-in! */
+      if (!(a3 & 0x20 /* MAP_ANONYMOUS */) && !(a3 & 0x01 /* MAP_SHARED */) &&
+          (int)a4 >= 0 && alen >= (128ULL << 10) && ((uint64_t)a5 & 0xfffULL) == 0) {
+        char fhp[PATH_MAX];
+        struct stat fst;
+        if (fcntl((int)a4, F_GETPATH, fhp) == 0 && fstat((int)a4, &fst) == 0 &&
+            S_ISREG(fst.st_mode) && fst.st_size > 0) {
+          pthread_mutex_lock(&g_mmu_mu);
+          int fidx = HvfRegisterLazyFileLocked(fhp, (size_t)fst.st_size);
+          if (fidx >= 0 && HvfGetLazyFileMapLocked(fidx) != NULL) {
+            uint64_t lva;
+            if (a3 & 0x10 /* MAP_FIXED */) {
+              lva = req_va & ~0xfffULL;
+              if (lva < 0x10000ULL) { pthread_mutex_unlock(&g_mmu_mu); return -22 /* -EINVAL */; }
+              UnmapGuestRangeLocked(lva, alen);
+            } else if (a3 & 0x100000 /* MAP_FIXED_NOREPLACE */) {
+              lva = req_va & ~0xfffULL;
+              if (lva < 0x10000ULL || FirstGuestConflictEndLocked(lva, alen) != 0) {
+                pthread_mutex_unlock(&g_mmu_mu);
+                return -17 /* -EEXIST */;
+              }
+            } else {
+              lva = FindUnmappedAreaLocked(req_va, alen);
+            }
+            size_t rl = strlen(g_rootfs);
+            const char *gp_name = (strncmp(fhp, g_rootfs, rl) == 0) ? (fhp + rl) : fhp;
+            HvfRecordNamedVmaLocked(lva, alen, gp_name);
+            HvfRecordLazyVmaExLocked(lva, alen, (int)a2, fidx, (uint64_t)a5, lva + (uint64_t)a1);
+            if ((int)a2 != 0) {
+              (void)HvfFaultInLazyClusterLocked(lva, 4);
+            }
+            pthread_mutex_unlock(&g_mmu_mu);
+            *need_tlb_flush = true;
+            return (int64_t)lva;
+          }
+          pthread_mutex_unlock(&g_mmu_mu);
+        }
+      }
       pthread_mutex_lock(&g_mmu_mu);
       uint64_t va;
       if (a3 & 0x10 /* MAP_FIXED */) {
@@ -5287,18 +5768,7 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
       pthread_mutex_lock(&g_mmu_mu);
       uint64_t mva = a0 & 0x0000ffffffffffffULL & ~0xfffULL;
       size_t plen = ((size_t)a1 + 0xfffULL) & ~0xfffULL;
-      /* Update any overlapping LazyVMA slices within [mva, mva + plen) */
-      bool has_lazy_overlap = false;
-      for (int i = 0; i < g_hvf_lazy_cnt; ++i) {
-        if (g_hvf_lazy_vmas[i].prot >= 0 &&
-            mva < g_hvf_lazy_vmas[i].end && mva + plen > g_hvf_lazy_vmas[i].start) {
-          has_lazy_overlap = true;
-          break;
-        }
-      }
-      if (plen >= (256ULL << 20) || has_lazy_overlap) {
-        HvfRecordLazyVmaLocked(mva, plen, (int)a2);
-      }
+      HvfChprotLazyVmaLocked(mva, plen, (int)a2);
       ProtectGuestRangeLocked(a0, (size_t)a1, (int)a2);
       pthread_mutex_unlock(&g_mmu_mu);
       *need_tlb_flush = true;
@@ -5334,7 +5804,8 @@ static int64_t DispatchArm64LinuxSyscall(hv_vcpu_t vcpu, struct VcpuThreadArgs *
     }
     case 279: { /* memfd_create(uname, flags) */
       char tmpl[PATH_MAX];
-      snprintf(tmpl, sizeof(tmpl), "%s/tmp/.orbi_memfd_XXXXXX", g_rootfs);
+      snprintf(tmpl, sizeof(tmpl), "%s/tmp/.orbi_memfd_XXXXXX",
+               g_upper_dir[0] ? g_upper_dir : g_rootfs);
       int mfd = mkstemp(tmpl);
       if (mfd < 0) return -XlatErrnoToLinux(errno);
       unlink(tmpl);
@@ -5555,29 +6026,40 @@ static void *VcpuWorkerLoop(void *arg) {
         hv_vcpu_set_reg(vcpu, HV_REG_CPSR, spsr_el1 & 0xf0000000ULL);
         hv_vcpu_set_reg(vcpu, HV_REG_PC, elr_el1 + 4ULL);
         continue;
-      } else if (ec1 == 0x24 /* Data Abort from EL0 — demand-grow stack & sparse LazyVMAs! */) {
+      } else if (ec1 == 0x24 /* Data Abort from EL0 — demand-grow stack & sparse/file LazyVMAs! */) {
         hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_FAR_EL1, &far_el1);
         uint64_t ufar = far_el1 & 0x0000ffffffffffffULL;
-        if (ufar >= GUEST_STACK_TOP - GUEST_STACK_SIZE && ufar < GUEST_STACK_TOP) {
+        int dfsc = (int)(esr_el1 & 0x3f);
+        bool is_trans_fault = (dfsc >= 0x04 && dfsc <= 0x07);
+        bool wnr = ((esr_el1 >> 6) & 1ULL) != 0;
+        if (is_trans_fault && ufar >= GUEST_STACK_TOP - GUEST_STACK_SIZE && ufar < GUEST_STACK_TOP) {
           pthread_mutex_lock(&g_mmu_mu);
           MapGuestRangeLocked(ufar & ~0xfffULL, 4096, PROT_READ | PROT_WRITE);
           pthread_mutex_unlock(&g_mmu_mu);
-          FlushGuestTlbOnVcpu(vcpu, elr_el1, spsr_el1);
+          atomic_thread_fence(memory_order_seq_cst);
+          hv_vcpu_set_reg(vcpu, HV_REG_CPSR, spsr_el1 & 0xf0000000ULL);
+          hv_vcpu_set_reg(vcpu, HV_REG_PC, elr_el1);
           continue;
         }
         int lazy_prot = 0;
-        pthread_mutex_lock(&g_mmu_mu);
-        bool is_lazy = HvfLookupLazyVmaLocked(ufar & ~0xfffULL, &lazy_prot);
-        if (is_lazy && lazy_prot != 0) {
-          MapGuestRangeLocked(ufar & ~0xfffULL, 4096, lazy_prot);
+        bool is_lazy = false;
+        bool faulted_in = false;
+        if (is_trans_fault) {
+          pthread_mutex_lock(&g_mmu_mu);
+          is_lazy = HvfLookupLazyVmaLocked(ufar & ~0xfffULL, &lazy_prot);
+          if (is_lazy && lazy_prot != 0 && !(wnr && !(lazy_prot & PROT_WRITE))) {
+            faulted_in = HvfFaultInLazyClusterLocked(ufar & ~0xfffULL, 64);
+          }
+          pthread_mutex_unlock(&g_mmu_mu);
         }
-        pthread_mutex_unlock(&g_mmu_mu);
-        if (is_lazy && lazy_prot != 0) {
-          FlushGuestTlbOnVcpu(vcpu, elr_el1, spsr_el1);
+        if (faulted_in) {
+          atomic_thread_fence(memory_order_seq_cst);
+          hv_vcpu_set_reg(vcpu, HV_REG_CPSR, spsr_el1 & 0xf0000000ULL);
+          hv_vcpu_set_reg(vcpu, HV_REG_PC, elr_el1);
           continue;
         }
-        int dfsc = (int)(esr_el1 & 0x3f);
-        int scode = ((is_lazy && lazy_prot == 0) || (dfsc >= 0x0c && dfsc <= 0x0f))
+        int scode = ((is_lazy && (lazy_prot == 0 || (wnr && !(lazy_prot & PROT_WRITE)))) ||
+                     (dfsc >= 0x0c && dfsc <= 0x0f))
                         ? 2 /* SEGV_ACCERR */
                         : 1 /* SEGV_MAPERR */;
         if (DeliverSyncFaultSignal(vcpu, targ, 11 /* SIGSEGV */, scode, ufar, &elr_el1, &spsr_el1)) {
@@ -5597,8 +6079,26 @@ static void *VcpuWorkerLoop(void *arg) {
         uint64_t faddr = far_el1 & 0x0000ffffffffffffULL;
         if (ec1 == 0x20 /* Instruction Abort from EL0 */) {
           int ifsc = (int)(esr_el1 & 0x3f);
+          if (ifsc >= 0x04 && ifsc <= 0x07) {
+            int lprot = 0;
+            bool ok_exec = false, is_l = false;
+            pthread_mutex_lock(&g_mmu_mu);
+            is_l = HvfLookupLazyVmaLocked(faddr & ~0xfffULL, &lprot);
+            if (is_l && (lprot & PROT_EXEC)) {
+              ok_exec = HvfFaultInLazyClusterLocked(faddr & ~0xfffULL, 64);
+            }
+            pthread_mutex_unlock(&g_mmu_mu);
+            if (ok_exec) {
+              atomic_thread_fence(memory_order_seq_cst);
+              hv_vcpu_set_reg(vcpu, HV_REG_CPSR, spsr_el1 & 0xf0000000ULL);
+              hv_vcpu_set_reg(vcpu, HV_REG_PC, elr_el1);
+              continue;
+            }
+            if (is_l) fcode = 2 /* SEGV_ACCERR */;
+          } else {
+            fcode = (ifsc >= 0x0c && ifsc <= 0x0f) ? 2 : 1;
+          }
           fsig = 11;
-          fcode = (ifsc >= 0x0c && ifsc <= 0x0f) ? 2 : 1;
         } else if (ec1 == 0x22 /* PC alignment */ || ec1 == 0x26 /* SP alignment */) {
           fsig = 7 /* SIGBUS */;
           fcode = 1 /* BUS_ADRALN */;
@@ -5650,7 +6150,9 @@ static void LoadElfImage(const char *host_or_guest_path, const char *guest_vma_n
                          uint64_t *out_phdr, uint16_t *out_phent, uint16_t *out_phnum,
                          char *out_interp, size_t interp_cap) {
   int fd = -1;
-  if (g_broker_sock >= 0 && strncmp(host_or_guest_path, g_rootfs, strlen(g_rootfs)) != 0) {
+  if (g_broker_sock >= 0 &&
+      strncmp(host_or_guest_path, g_rootfs, strlen(g_rootfs)) != 0 &&
+      (!g_upper_dir[0] || strncmp(host_or_guest_path, g_upper_dir, strlen(g_upper_dir)) != 0)) {
     fd = BrokerCall(BROKER_OP_OPEN, -100, host_or_guest_path, O_RDONLY, 0, NULL, NULL, 0);
   } else {
     fd = open(host_or_guest_path, O_RDONLY);
@@ -5686,8 +6188,27 @@ static void LoadElfImage(const char *host_or_guest_path, const char *guest_vma_n
                  ((ph->p_flags & 2) ? PROT_WRITE : 0) |
                  ((ph->p_flags & 1) ? PROT_EXEC : 0);
 
-      pthread_mutex_lock(&g_mmu_mu);
       size_t seg_span = (size_t)((seg_va & 0xfffULL) + ph->p_memsz);
+      if (!(ph->p_flags & 2 /* PF_W */) && ph->p_filesz >= (256ULL << 10) &&
+          ((seg_va & 0xfffULL) == (ph->p_offset & 0xfffULL)) && g_broker_sock < 0) {
+        uint64_t lva = seg_va & ~0xfffULL;
+        uint64_t foff = ph->p_offset & ~0xfffULL;
+        size_t alen = (seg_span + 0xfffULL) & ~0xfffULL;
+        pthread_mutex_lock(&g_mmu_mu);
+        int fidx = HvfRegisterLazyFileLocked(host_or_guest_path, (size_t)st.st_size);
+        if (fidx >= 0 && HvfGetLazyFileMapLocked(fidx) != NULL) {
+          if (guest_vma_name && guest_vma_name[0]) {
+            HvfRecordNamedVmaLocked(lva, alen, guest_vma_name);
+          }
+          HvfRecordLazyVmaExLocked(lva, alen, prot, fidx, foff, seg_va + ph->p_filesz);
+          if (prot != 0) (void)HvfFaultInLazyClusterLocked(lva, 4);
+          pthread_mutex_unlock(&g_mmu_mu);
+          continue;
+        }
+        pthread_mutex_unlock(&g_mmu_mu);
+      }
+
+      pthread_mutex_lock(&g_mmu_mu);
       MapGuestRangeLocked(seg_va, seg_span, prot | PROT_WRITE);
       if (guest_vma_name && guest_vma_name[0]) {
         HvfRecordNamedVmaLocked(seg_va, seg_span, guest_vma_name);
@@ -5784,9 +6305,16 @@ static void EnterSeatbeltIfConfigured(void) {
 
   char fs_rules[8192] = "";
   if (g_broker_sock < 0) {
-    snprintf(fs_rules, sizeof(fs_rules),
-             "(allow file-read* file-write* (subpath \"%s\"))\n%s%s",
-             g_rootfs, vol_rules, rr_rules);
+    if (g_upper_dir[0]) {
+      snprintf(fs_rules, sizeof(fs_rules),
+               "(allow file-read* (subpath \"%s\"))\n"
+               "(allow file-read* file-write* (subpath \"%s\"))\n%s%s",
+               g_rootfs, g_upper_dir, vol_rules, rr_rules);
+    } else {
+      snprintf(fs_rules, sizeof(fs_rules),
+               "(allow file-read* file-write* (subpath \"%s\"))\n%s%s",
+               g_rootfs, vol_rules, rr_rules);
+    }
   } else {
     snprintf(fs_rules, sizeof(fs_rules), "%s", rr_rules);
   }
@@ -5831,6 +6359,7 @@ static void EnterSeatbeltIfConfigured(void) {
       gpu_rules, g_self_bin, g_self_bin, fs_rules, net_rules);
 
   unsetenv("ORBI_SANDBOX");
+  unsetenv("ORBI_UPPER_DIR");
   unsetenv("ORBI_ALLOW_NET");
   unsetenv("ORBI_PORT");
   unsetenv("ORBI_MEM_MB");
@@ -5922,9 +6451,13 @@ int main(int argc, char **argv) {
     g_hvf_sparse_cur = hdr->sparse_cur;
     g_hvf_lazy_cnt = hdr->lazy_cnt;
     memcpy(g_hvf_lazy_vmas, hdr->lazy_vmas, sizeof(g_hvf_lazy_vmas));
+    g_lazy_file_cnt = hdr->lazy_file_cnt;
+    memcpy(g_lazy_files, hdr->lazy_files, sizeof(g_lazy_files));
+    memset(g_lazy_file_maps, 0, sizeof(g_lazy_file_maps));
     g_named_vma_cnt = hdr->named_vma_cnt;
     memcpy(g_named_vmas, hdr->named_vmas, sizeof(g_named_vmas));
     snprintf(g_rootfs, sizeof(g_rootfs), "%s", branch_rfs);
+    memcpy(g_upper_dir, hdr->upper_dir, sizeof(g_upper_dir));
     memcpy(g_cwd, hdr->cwd, sizeof(g_cwd));
     memcpy(g_self_bin, hdr->self_bin, sizeof(g_self_bin));
     memcpy(g_exe_guest_path, hdr->exe_guest_path, sizeof(g_exe_guest_path));
@@ -5998,9 +6531,13 @@ int main(int argc, char **argv) {
     g_hvf_sparse_cur = hdr->sparse_cur;
     g_hvf_lazy_cnt = hdr->lazy_cnt;
     memcpy(g_hvf_lazy_vmas, hdr->lazy_vmas, sizeof(g_hvf_lazy_vmas));
+    g_lazy_file_cnt = hdr->lazy_file_cnt;
+    memcpy(g_lazy_files, hdr->lazy_files, sizeof(g_lazy_files));
+    memset(g_lazy_file_maps, 0, sizeof(g_lazy_file_maps));
     g_named_vma_cnt = hdr->named_vma_cnt;
     memcpy(g_named_vmas, hdr->named_vmas, sizeof(g_named_vmas));
     memcpy(g_rootfs, hdr->rootfs, sizeof(g_rootfs));
+    memcpy(g_upper_dir, hdr->upper_dir, sizeof(g_upper_dir));
     memcpy(g_cwd, hdr->cwd, sizeof(g_cwd));
     memcpy(g_self_bin, hdr->self_bin, sizeof(g_self_bin));
     memcpy(g_exe_guest_path, hdr->exe_guest_path, sizeof(g_exe_guest_path));
@@ -6082,6 +6619,15 @@ int main(int argc, char **argv) {
   if (!realpath(root_arg ? root_arg : "/", g_rootfs)) {
     perror("realpath(rootfs)");
     return 1;
+  }
+  const char *upper_arg = getenv("ORBI_UPPER_DIR");
+  if (upper_arg && upper_arg[0]) {
+    if (!realpath(upper_arg, g_upper_dir)) {
+      snprintf(g_upper_dir, sizeof(g_upper_dir), "%s", upper_arg);
+    }
+    char utmp[PATH_MAX];
+    snprintf(utmp, sizeof(utmp), "%s/tmp", g_upper_dir);
+    (void)mkdir(utmp, 01777);
   }
 
   const char *wdir = getenv("ORBI_WORKDIR");

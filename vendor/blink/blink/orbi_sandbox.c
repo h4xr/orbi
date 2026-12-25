@@ -37,35 +37,69 @@ atomic_int g_orbi_fv_quiesce = 0;
 #include <pthread.h>
 #include <sched.h>
 
+#define ORBI_MAX_LAZY_VMAS 2048
 struct OrbiLazyVma {
   int64_t start;
   int64_t end;
-  uint64_t key; /* UINT64_MAX = unmapped tombstone */
+  uint64_t key;
 };
 static pthread_mutex_t g_lazy_vma_mu = PTHREAD_MUTEX_INITIALIZER;
-static struct OrbiLazyVma g_lazy_vmas[256];
+static struct OrbiLazyVma g_lazy_vmas[ORBI_MAX_LAZY_VMAS];
 static int g_lazy_vma_cnt = 0;
-static int64_t g_sparse_cursor = 0x30000000000LL;
+static int64_t g_sparse_cursor = 0x520000000000LL;
 
 int64_t OrbiAllocSparseAddr(int64_t size) {
   pthread_mutex_lock(&g_lazy_vma_mu);
   int64_t aligned = (size + 0xffffLL) & ~0xffffLL;
-  int64_t va = g_sparse_cursor;
-  g_sparse_cursor = (g_sparse_cursor + aligned + 0x10000LL + 0xffffLL) & ~0xffffLL;
+  int64_t va = (g_sparse_cursor + 0xffffLL) & ~0xffffLL;
+  g_sparse_cursor = (va + aligned + 0x10000LL + 0xffffLL) & ~0xffffLL;
   pthread_mutex_unlock(&g_lazy_vma_mu);
   return va;
 }
 
 void OrbiRecordLazyVma(int64_t start, int64_t size, uint64_t pte_key) {
+  int64_t s = start & ~4095LL;
+  int64_t e = (start + size + 4095LL) & ~4095LL;
+  if (e <= s) return;
   pthread_mutex_lock(&g_lazy_vma_mu);
-  if (g_lazy_vma_cnt >= 256) {
-    memmove(&g_lazy_vmas[0], &g_lazy_vmas[1], 255 * sizeof(struct OrbiLazyVma));
-    g_lazy_vma_cnt = 255;
+  for (int i = 0; i < g_lazy_vma_cnt; ++i) {
+    int64_t vs = g_lazy_vmas[i].start;
+    int64_t ve = g_lazy_vmas[i].end;
+    if (ve <= s || vs >= e) continue;
+    if (vs >= s && ve <= e) {
+      memmove(&g_lazy_vmas[i], &g_lazy_vmas[i + 1],
+              (size_t)(g_lazy_vma_cnt - i - 1) * sizeof(struct OrbiLazyVma));
+      --g_lazy_vma_cnt;
+      --i;
+    } else if (vs < s && ve > e) {
+      uint64_t ok = g_lazy_vmas[i].key;
+      g_lazy_vmas[i].end = s;
+      if (g_lazy_vma_cnt < ORBI_MAX_LAZY_VMAS) {
+        memmove(&g_lazy_vmas[i + 2], &g_lazy_vmas[i + 1],
+                (size_t)(g_lazy_vma_cnt - i - 1) * sizeof(struct OrbiLazyVma));
+        g_lazy_vmas[i + 1] = (struct OrbiLazyVma){e, ve, ok};
+        ++g_lazy_vma_cnt;
+        ++i;
+      }
+    } else if (vs < s) {
+      g_lazy_vmas[i].end = s;
+    } else {
+      g_lazy_vmas[i].start = e;
+    }
   }
-  g_lazy_vmas[g_lazy_vma_cnt].start = start;
-  g_lazy_vmas[g_lazy_vma_cnt].end = start + size;
-  g_lazy_vmas[g_lazy_vma_cnt].key = pte_key;
-  ++g_lazy_vma_cnt;
+  if (pte_key != UINT64_MAX) {
+    for (int i = 0; i < g_lazy_vma_cnt; ++i) {
+      if (g_lazy_vmas[i].key != pte_key) continue;
+      if (g_lazy_vmas[i].end == s) { g_lazy_vmas[i].end = e; pthread_mutex_unlock(&g_lazy_vma_mu); return; }
+      if (g_lazy_vmas[i].start == e) { g_lazy_vmas[i].start = s; pthread_mutex_unlock(&g_lazy_vma_mu); return; }
+    }
+    if (g_lazy_vma_cnt >= ORBI_MAX_LAZY_VMAS) {
+      memmove(&g_lazy_vmas[0], &g_lazy_vmas[1],
+              (ORBI_MAX_LAZY_VMAS - 1) * sizeof(struct OrbiLazyVma));
+      g_lazy_vma_cnt = ORBI_MAX_LAZY_VMAS - 1;
+    }
+    g_lazy_vmas[g_lazy_vma_cnt++] = (struct OrbiLazyVma){s, e, pte_key};
+  }
   pthread_mutex_unlock(&g_lazy_vma_mu);
 }
 
@@ -84,6 +118,37 @@ bool OrbiLookupLazyVma(uint64_t page, uint64_t *out_key) {
   }
   pthread_mutex_unlock(&g_lazy_vma_mu);
   return found;
+}
+
+bool OrbiHasLazyVmaOverlap(int64_t start, int64_t size) {
+  int64_t s = start & ~4095LL;
+  int64_t e = (start + size + 4095LL) & ~4095LL;
+  bool hit = false;
+  pthread_mutex_lock(&g_lazy_vma_mu);
+  for (int i = 0; i < g_lazy_vma_cnt; ++i) {
+    if (s < g_lazy_vmas[i].end && e > g_lazy_vmas[i].start) {
+      hit = true;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&g_lazy_vma_mu);
+  return hit;
+}
+
+void OrbiClearLazyVmasOnExec(void) {
+  pthread_mutex_lock(&g_lazy_vma_mu);
+  if (HasLinearMapping()) {
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps < 4096) ps = 4096;
+    for (int i = 0; i < g_lazy_vma_cnt; ++i) {
+      int64_t a = (g_lazy_vmas[i].start + ps - 1) & ~(ps - 1);
+      int64_t b = g_lazy_vmas[i].end & ~(ps - 1);
+      if (a < b) (void)munmap(ToHost(a), (size_t)(b - a));
+    }
+  }
+  g_lazy_vma_cnt = 0;
+  g_sparse_cursor = 0x520000000000LL;
+  pthread_mutex_unlock(&g_lazy_vma_mu);
 }
 
 void OrbiOnSocketChaosReplayActive(bool enable) {
@@ -305,6 +370,20 @@ void OrbiEnterSandboxIfConfigured(const char *rootfs_prefix) {
              "  (subpath \"/System/Volumes/Preboot\"))\n");
   }
 
+  char root_fs_rule[PATH_MAX * 2 + 256];
+  const char *upper_env = getenv("ORBI_UPPER_DIR");
+  char real_upper[PATH_MAX] = "";
+  if (upper_env && upper_env[0] && realpath(upper_env, real_upper)) {
+    snprintf(root_fs_rule, sizeof(root_fs_rule),
+             "(allow file-read* (subpath \"%s\"))\n"
+             "(allow file-read* file-write* (subpath \"%s\"))\n",
+             real_root, real_upper);
+  } else {
+    snprintf(root_fs_rule, sizeof(root_fs_rule),
+             "(allow file-read* file-write* (subpath \"%s\"))\n",
+             real_root);
+  }
+
   char profile[12288];
   snprintf(profile, sizeof(profile),
       "(version 1)\n"
@@ -317,7 +396,7 @@ void OrbiEnterSandboxIfConfigured(const char *rootfs_prefix) {
       "(allow signal (target children))\n"
       "%s"
       "(allow file-read-metadata (literal \"/\") (literal \"/private\"))\n"
-      "(allow file-read* file-write* (subpath \"%s\"))\n"
+      "%s"
       "%s"
       "(allow file-read* file-write*\n"
       "  (literal \"/dev/null\")\n"
@@ -326,10 +405,11 @@ void OrbiEnterSandboxIfConfigured(const char *rootfs_prefix) {
       "  (literal \"/dev/urandom\")\n"
       "  (literal \"/dev/tty\"))\n"
       "%s",
-      gpu_rules, real_root, vol_rules, net_rules);
+      gpu_rules, root_fs_rule, vol_rules, net_rules);
 
   // Scrub ORBI_* control vars before handing off to guest environment
   unsetenv("ORBI_SANDBOX");
+  unsetenv("ORBI_UPPER_DIR");
   unsetenv("ORBI_ALLOW_NET");
   unsetenv("ORBI_PORT");
   unsetenv("ORBI_MEM_MB");

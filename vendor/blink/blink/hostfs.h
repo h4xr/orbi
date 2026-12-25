@@ -13,6 +13,9 @@ struct HostfsInfo {
     DIR *dirstream;
     struct sockaddr *socketaddr;
   };
+  DIR *lower_dirstream;
+  char *overlay_rel;
+  bool reading_lower;
   socklen_t socketaddrlen;
   struct sockaddr *socketpeeraddr;
   socklen_t socketpeeraddrlen;

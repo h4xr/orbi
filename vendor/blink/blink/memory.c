@@ -281,7 +281,11 @@ MapError:
       }
       LOCK(&m->system->mmap_lock);
       if (IsFullyUnmapped(m->system, (i64)page, 4096)) {
-        (void)ReserveVirtual(m->system, (i64)page, 4096, lkey & ~(u64)PAGE_RSRV, -1, 0, false, true);
+        if (HasLinearMapping()) {
+          (void)OrbiBindLinearPte(m->system, (i64)page, lkey & ~(u64)PAGE_RSRV);
+        } else {
+          (void)ReserveVirtual(m->system, (i64)page, 4096, lkey & ~(u64)PAGE_RSRV, -1, 0, false, true);
+        }
       }
       UNLOCK(&m->system->mmap_lock);
       goto TryAgain;

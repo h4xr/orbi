@@ -23,9 +23,12 @@ void OrbiInitLimitsFromEnv(void);
 void OrbiEnterSandboxIfConfigured(const char *rootfs_prefix);
 void OrbiChaosPoint(void);
 
-/* Demand-paged sparse VMAs for AddressSanitizer / TSan / >=256MB MAP_NORESERVE */
+/* Demand-paged sparse VMAs for AddressSanitizer / TSan / >=64MB MAP_NORESERVE */
 int64_t OrbiAllocSparseAddr(int64_t size);
 void OrbiRecordLazyVma(int64_t start, int64_t size, uint64_t pte_key);
 bool OrbiLookupLazyVma(uint64_t page, uint64_t *out_key);
+bool OrbiHasLazyVmaOverlap(int64_t start, int64_t size);
+void OrbiClearLazyVmasOnExec(void);
+int OrbiBindLinearPte(struct System *s, int64_t page, uint64_t lkey);
 
 #endif /* BLINK_ORBI_SANDBOX_H_ */

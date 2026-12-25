@@ -254,6 +254,7 @@ static int Exec(char *execfn, char *prog, char **argv, char **envp) {
 #endif
     unassert(!m->sysdepth);
     unassert(!m->pagelocks.i);
+    OrbiClearLazyVmasOnExec();
     unassert(!FreeVirtual(old->system, -0x800000000000, 0x1000000000000));
     for (i = 1; i <= 64; ++i) {
       if (Read64(old->system->hands[i - 1].handler) == SIG_IGN_LINUX) {
@@ -297,7 +298,11 @@ _Noreturn static void PrintVersion(void) {
 
 static void GetOpts(int argc, char *argv[]) {
   int opt;
-  FLAG_nolinear = !CanHaveLinearMemory() || (getpagesize() != 4096);
+  const char *wm_early = getenv("ORBI_WEAK_MEMORY");
+  const char *nl_early = getenv("ORBI_NOLINEAR");
+  FLAG_nolinear = !CanHaveLinearMemory() ||
+                  (wm_early && strcmp(wm_early, "1") == 0) ||
+                  (nl_early && strcmp(nl_early, "1") == 0);
 #ifndef DISABLE_OVERLAYS
   FLAG_overlays = getenv("BLINK_OVERLAYS");
   if (!FLAG_overlays)

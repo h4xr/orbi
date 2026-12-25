@@ -144,6 +144,45 @@ static i64 LoadElfLoadSegment(struct Machine *m, const char *path, void *image,
     exit(EXIT_FAILURE_EXEC_FAILED);
   }
   if (skew != (offset & (pagesize - 1))) {
+    if (HasLinearMapping()) {
+      i64 orig_vaddr = Read64(phdr->vaddr) + aslr;
+      i64 orig_offset = Read64(phdr->offset);
+      i64 orig_filesz = Read64(phdr->filesz);
+      i64 map_start = start;
+      if (start < last_end) {
+        overprot = prot | *last_prot;
+        unassert(!ProtectVirtual(m->system, start, pagesize, overprot | PROT_WRITE, false));
+        map_start = last_end;
+        consumed = map_start >= end;
+      }
+      if (map_start < end) {
+        if (ReserveVirtual(s, map_start, end - map_start, key | PAGE_RW, -1, 0, 0, true) == -1) {
+          ERRF("failed to map skewed elf segment");
+          exit(EXIT_FAILURE_EXEC_FAILED);
+        }
+      }
+      if (orig_filesz > 0) {
+        memcpy(ToHost(orig_vaddr), (const u8 *)image + orig_offset, (size_t)orig_filesz);
+        unassert(AddFileMap(m->system, ROUNDDOWN(orig_vaddr, 4096),
+                            ROUNDUP((orig_vaddr & 4095) + orig_filesz, 4096),
+                            path, ROUNDDOWN(orig_offset, 4096)));
+      }
+      if (map_start < end && !(prot & PROT_WRITE)) {
+        unassert(!ProtectVirtual(m->system, map_start, end - map_start, prot, false));
+      }
+      if (start < last_end && !(overprot & PROT_WRITE)) {
+        unassert(!ProtectVirtual(m->system, start, pagesize, overprot, false));
+      }
+      *last_prot = consumed ? overprot : prot;
+      s->brk = MAX(s->brk, end);
+      if (flags & PF_X_) {
+        if (!s->codesize) {
+          s->codestart = orig_vaddr;
+          s->codesize = memsz;
+        }
+      }
+      return end;
+    }
     WriteErrorString(
         "p_vaddr p_offset skew unequal w.r.t. page size; try either "
         "(1) rebuilding your program using the linker flags: -static "
